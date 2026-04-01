@@ -7,7 +7,7 @@ It records the available prompt commands and what each one does.
 ## Review Output Rule
 
 - Any code review report must be saved under `docs/code-review`.
-- Any story review report must be saved under `docs/story-review`.
+- Any story/plan review report must be saved under `docs/story-review`.
 - Review filenames must be prefixed with `codex-`.
 - If it's the code review of a story, add story-{storyId} in the name.
 
