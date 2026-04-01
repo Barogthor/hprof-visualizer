@@ -20,6 +20,7 @@ use hprof_parser::jvm_to_java;
 
 use crate::{
     EngineConfig, HprofError,
+    field_utils::{extract_int, extract_obj_ref_id, field_value},
     mutex_ext::MutexExt,
     cache::lru::{EVICTION_TARGET, EVICTION_TRIGGER},
     engine::{
@@ -144,20 +145,17 @@ pub(crate) fn resolve_inline_value(
     let raw = Engine::read_instance(hfile, object_id)?;
     let fields =
         crate::resolver::decode_fields(&raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
-    fields
-        .iter()
-        .find(|f| f.name == "value")
-        .map(|f| match &f.value {
-            crate::engine::FieldValue::Bool(b) => b.to_string(),
-            crate::engine::FieldValue::Char(c) => format!("'{c}'"),
-            crate::engine::FieldValue::Byte(n) => n.to_string(),
-            crate::engine::FieldValue::Short(n) => n.to_string(),
-            crate::engine::FieldValue::Int(n) => n.to_string(),
-            crate::engine::FieldValue::Long(n) => n.to_string(),
-            crate::engine::FieldValue::Float(n) => format!("{n}"),
-            crate::engine::FieldValue::Double(n) => format!("{n}"),
-            _ => "?".to_string(),
-        })
+    field_value(&fields, "value").map(|v| match &v {
+        crate::engine::FieldValue::Bool(b) => b.to_string(),
+        crate::engine::FieldValue::Char(c) => format!("'{c}'"),
+        crate::engine::FieldValue::Byte(n) => n.to_string(),
+        crate::engine::FieldValue::Short(n) => n.to_string(),
+        crate::engine::FieldValue::Int(n) => n.to_string(),
+        crate::engine::FieldValue::Long(n) => n.to_string(),
+        crate::engine::FieldValue::Float(n) => format!("{n}"),
+        crate::engine::FieldValue::Double(n) => format!("{n}"),
+        _ => "?".to_string(),
+    })
 }
 
 /// Truncates a string for inline display (max 80 chars).
@@ -395,28 +393,14 @@ impl Engine {
         fields: &[crate::engine::FieldInfo],
     ) -> Option<ThreadState> {
         // JDK <19: direct threadStatus field
-        if let Some(state) = fields.iter().find_map(|f| {
-            if f.name == "threadStatus"
-                && let crate::engine::FieldValue::Int(v) = f.value
-            {
-                Some(thread_state_from_status(v))
-            } else {
-                None
-            }
-        }) {
-            return Some(state);
+        if let Some(v) = extract_int(fields, "threadStatus") {
+            return Some(thread_state_from_status(v));
         }
 
         // JDK 19+: holder → FieldHolder.threadStatus
-        let holder_id = fields.iter().find_map(|f| {
-            if f.name == "holder"
-                && let crate::engine::FieldValue::ObjectRef { id, .. } = f.value
-            {
-                Some(id)
-            } else {
-                None
-            }
-        })?;
+        let holder_id =
+            extract_obj_ref_id(fields, "holder")
+                .filter(|id| *id != 0)?;
         let holder_raw = Self::read_instance(hfile, holder_id)?;
         let holder_fields = crate::resolver::decode_fields(
             &holder_raw,
@@ -424,15 +408,8 @@ impl Engine {
             hfile.id_size(),
             hfile.records_bytes(),
         );
-        holder_fields.iter().find_map(|f| {
-            if f.name == "threadStatus"
-                && let crate::engine::FieldValue::Int(v) = f.value
-            {
-                Some(thread_state_from_status(v))
-            } else {
-                None
-            }
-        })
+        extract_int(&holder_fields, "threadStatus")
+            .map(thread_state_from_status)
     }
 
     /// Reads an instance, accessible to sibling modules.
@@ -451,14 +428,9 @@ impl Engine {
             hfile.id_size(),
             hfile.records_bytes(),
         );
-        let value_id = fields.iter().find_map(|f| {
-            if f.name == "value"
-                && let crate::engine::FieldValue::ObjectRef { id, .. } = f.value
-            {
-                return Some(id);
-            }
-            None
-        })?;
+        let value_id =
+            extract_obj_ref_id(&fields, "value")
+                .filter(|id| *id != 0)?;
         let (elem_type, bytes) = hfile.find_prim_array(value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))
     }
@@ -494,15 +466,9 @@ impl Engine {
         hfile: &HprofFile,
         fields: &[crate::engine::FieldInfo],
     ) -> Option<String> {
-        let name_obj_id = fields.iter().find_map(|f| {
-            if f.name == "name"
-                && let crate::engine::FieldValue::ObjectRef { id, .. } = f.value
-            {
-                Some(id)
-            } else {
-                None
-            }
-        })?;
+        let name_obj_id =
+            extract_obj_ref_id(fields, "name")
+                .filter(|id| *id != 0)?;
         let str_raw = Self::read_instance(hfile, name_obj_id)?;
         let str_fields = crate::resolver::decode_fields(
             &str_raw,
@@ -510,15 +476,9 @@ impl Engine {
             hfile.id_size(),
             hfile.records_bytes(),
         );
-        let value_id = str_fields.iter().find_map(|f| {
-            if f.name == "value"
-                && let crate::engine::FieldValue::ObjectRef { id, .. } = f.value
-            {
-                Some(id)
-            } else {
-                None
-            }
-        })?;
+        let value_id =
+            extract_obj_ref_id(&str_fields, "value")
+                .filter(|id| *id != 0)?;
         let (elem_type, bytes) = Self::read_prim_array(hfile, value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))
     }
@@ -1074,14 +1034,9 @@ impl NavigationEngine for Engine {
             self.id_size(),
             self.hfile.records_bytes(),
         );
-        let value_id = fields.iter().find_map(|f| {
-            if f.name == "value"
-                && let crate::engine::FieldValue::ObjectRef { id, .. } = f.value
-            {
-                return Some(id);
-            }
-            None
-        })?;
+        let value_id =
+            extract_obj_ref_id(&fields, "value")
+                .filter(|id| *id != 0)?;
         let (elem_type, bytes) = self.hfile.find_prim_array(value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))
     }
