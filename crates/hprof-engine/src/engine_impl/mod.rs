@@ -20,6 +20,7 @@ use hprof_parser::jvm_to_java;
 
 use crate::{
     EngineConfig, HprofError,
+    mutex_ext::MutexExt,
     cache::lru::{EVICTION_TARGET, EVICTION_TRIGGER},
     engine::{
         CollectionPage, FieldInfo, FieldValue, FrameInfo, LineNumber, NavigationEngine, ThreadInfo,
@@ -611,7 +612,7 @@ impl Engine {
     /// `hfile.resolve_string()`; subsequent calls return
     /// the cached `Arc<str>`.
     fn cached_resolve_string(&self, sref: &hprof_parser::HprofStringRef) -> Arc<str> {
-        let mut cache = self.string_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.string_cache.lock_or_recover();
         if let Some(cached) = cache.get(&sref.id) {
             return Arc::clone(cached);
         }
@@ -684,7 +685,7 @@ impl Engine {
     fn drain_walker(&self, collection_id: u64) {
         // Phase 1: drain messages from walker handle
         let (messages, should_remove) = {
-            let walkers = self.walkers.lock().unwrap_or_else(|e| e.into_inner());
+            let walkers = self.walkers.lock_or_recover();
             let Some(handle) = walkers.get(&collection_id) else {
                 return;
             };
@@ -703,7 +704,7 @@ impl Engine {
         // Remove handle if walker completed or
         // disconnected
         if should_remove {
-            let mut walkers = self.walkers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut walkers = self.walkers.lock_or_recover();
             let removed = walkers.remove(&collection_id);
             // Log unexpected termination (disconnect
             // without Complete)
@@ -733,7 +734,7 @@ impl Engine {
         // Walker checkpoints may be dropped by record()
         // if an on-demand walk already extended the
         // skip-index further. This is expected.
-        let mut guard = self.skip_indexes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.skip_indexes.lock_or_recover();
         for msg in &messages {
             match msg {
                 crate::pagination::WalkMessage::Batch { checkpoints } => {
@@ -762,7 +763,7 @@ impl Engine {
     pub fn spawn_walker(&self, collection_id: u64) {
         use crate::pagination::{MAX_WALKERS, walk_collection_background};
 
-        let mut walkers = self.walkers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut walkers = self.walkers.lock_or_recover();
 
         // Dedup: already has a walker
         if walkers.contains_key(&collection_id) {
@@ -771,7 +772,7 @@ impl Engine {
 
         // Already complete: skip re-walk
         {
-            let si_guard = self.skip_indexes.lock().unwrap_or_else(|e| e.into_inner());
+            let si_guard = self.skip_indexes.lock_or_recover();
             if let Some(si) = si_guard.get(&collection_id)
                 && si.is_complete()
             {
@@ -805,7 +806,7 @@ impl Engine {
 
     /// Cancels an active walker, joining its thread.
     pub fn cancel_walker(&self, collection_id: u64) {
-        let mut walkers = self.walkers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut walkers = self.walkers.lock_or_recover();
         if let Some(mut handle) = walkers.remove(&collection_id) {
             handle.cancel();
             if let Some(jh) = handle.join_handle.take() {
@@ -817,7 +818,7 @@ impl Engine {
     /// Returns the walker progress for the given
     /// collection, or `None` if no walker is active.
     pub fn walker_progress(&self, collection_id: u64) -> Option<usize> {
-        let walkers = self.walkers.lock().unwrap_or_else(|e| e.into_inner());
+        let walkers = self.walkers.lock_or_recover();
         walkers.get(&collection_id).map(|h| h.progress())
     }
 }
@@ -1052,7 +1053,7 @@ impl NavigationEngine for Engine {
 
         // Phase 2: existing pagination (acquires
         // skip_indexes lock independently)
-        let mut guard = self.skip_indexes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.skip_indexes.lock_or_recover();
         let si = if offset > 0 {
             Some(
                 guard
@@ -1120,7 +1121,7 @@ impl NavigationEngine for Engine {
 
     fn drain_walkers(&self) {
         let ids: Vec<u64> = {
-            let walkers = self.walkers.lock().unwrap_or_else(|e| e.into_inner());
+            let walkers = self.walkers.lock_or_recover();
             walkers.keys().copied().collect()
         };
         for id in ids {
