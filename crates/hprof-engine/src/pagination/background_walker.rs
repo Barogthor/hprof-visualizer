@@ -13,8 +13,8 @@ use rustc_hash::FxHashSet;
 
 use hprof_parser::HprofFile;
 
-use crate::engine::FieldValue;
 use crate::engine_impl::Engine;
+use crate::field_utils::extract_obj_ref_id;
 use crate::resolver::decode_fields;
 
 use super::skip_index::{SKIP_INTERVAL, SkipCheckpoint};
@@ -152,18 +152,6 @@ pub(crate) fn walk_collection_background(
     }
 }
 
-/// Extracts the `next` field ID from decoded fields.
-fn extract_next_id(fields: &[crate::engine::FieldInfo]) -> u64 {
-    fields
-        .iter()
-        .find(|f| f.name == "next")
-        .and_then(|f| match f.value {
-            FieldValue::ObjectRef { id, .. } => Some(id),
-            _ => None,
-        })
-        .unwrap_or(0)
-}
-
 /// Background walk for HashMap / LinkedHashMap /
 /// ConcurrentHashMap.
 fn walk_hash_map(
@@ -176,18 +164,12 @@ fn walk_hash_map(
 ) {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let table_id = fields.iter().find_map(|f| {
-        if f.name == "table"
-            && let FieldValue::ObjectRef { id, .. } = f.value
-        {
-            return Some(id);
-        }
-        None
-    });
-    let Some(table_arr_id) = table_id else { return };
-    if table_arr_id == 0 {
+    let Some(table_arr_id) =
+        extract_obj_ref_id(&fields, "table")
+            .filter(|id| *id != 0)
+    else {
         return;
-    }
+    };
     let Some((_class_id, table_elements)) = hfile.find_object_array(table_arr_id) else {
         return;
     };
@@ -215,7 +197,7 @@ fn walk_hash_map(
                     hfile.id_size(),
                     hfile.records_bytes(),
                 );
-                let next_id = extract_next_id(&head_fields);
+                let next_id = extract_obj_ref_id(&head_fields, "next").unwrap_or(0);
                 if next_id != 0 && !hfile.index.contains_offset(&next_id) {
                     depth1_ids.push(next_id);
                 }
@@ -269,7 +251,7 @@ fn walk_hash_map(
                 hfile.id_size(),
                 hfile.records_bytes(),
             );
-            node_id = extract_next_id(&node_fields);
+            node_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
             entry_count += 1;
             progress.store(entry_count, Ordering::Relaxed);
 
@@ -303,17 +285,9 @@ fn walk_linked_list(
 ) {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let mut node_id = fields
-        .iter()
-        .find_map(|f| {
-            if f.name == "first"
-                && let FieldValue::ObjectRef { id, .. } = f.value
-            {
-                return Some(id);
-            }
-            None
-        })
-        .unwrap_or(0);
+    let mut node_id =
+        extract_obj_ref_id(&fields, "first")
+            .unwrap_or(0);
 
     if node_id == 0 {
         return;
@@ -349,7 +323,7 @@ fn walk_linked_list(
             hfile.id_size(),
             hfile.records_bytes(),
         );
-        node_id = extract_next_id(&node_fields);
+        node_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
         entry_count += 1;
         progress.store(entry_count, Ordering::Relaxed);
 
@@ -382,15 +356,12 @@ fn walk_hash_set(
 ) {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let map_id = fields.iter().find_map(|f| {
-        if f.name == "map"
-            && let FieldValue::ObjectRef { id, .. } = f.value
-        {
-            return Some(id);
-        }
-        None
-    });
-    let Some(map_id) = map_id else { return };
+    let Some(map_id) =
+        extract_obj_ref_id(&fields, "map")
+            .filter(|id| *id != 0)
+    else {
+        return;
+    };
 
     let Some(map_raw) = Engine::read_instance_public(hfile, map_id) else {
         return;
