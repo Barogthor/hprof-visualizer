@@ -36,6 +36,7 @@ pub mod cache;
 mod engine;
 mod engine_impl;
 mod field_utils;
+mod mutex_ext;
 mod pagination;
 pub(crate) mod resolver;
 
