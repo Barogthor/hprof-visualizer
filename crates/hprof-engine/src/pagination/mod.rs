@@ -11,6 +11,9 @@ use hprof_parser::{HprofFile, ObjectArrayMeta, RawInstance};
 
 use crate::engine::{CollectionPage, EntryInfo, FieldValue};
 use crate::engine_impl::Engine;
+use crate::field_utils::{
+    extract_int, extract_obj_ref_id, field_value,
+};
 use crate::resolver::decode_fields;
 
 pub(crate) use background_walker::{
@@ -184,24 +187,11 @@ fn extract_array_list(
 ) -> Option<CollectionPage> {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let mut size: Option<u64> = None;
-    let mut element_data_id: Option<u64> = None;
-
-    for f in &fields {
-        if (f.name == "size" || f.name == "elementCount")
-            && let FieldValue::Int(v) = f.value
-        {
-            size = Some(v.max(0) as u64);
-        }
-        if f.name == "elementData"
-            && let FieldValue::ObjectRef { id, .. } = f.value
-        {
-            element_data_id = Some(id);
-        }
-    }
-
-    let total = size?;
-    let arr_id = element_data_id?;
+    let total = extract_int(&fields, "size")
+        .or_else(|| extract_int(&fields, "elementCount"))
+        .map(|v| v.max(0) as u64)?;
+    let arr_id = extract_obj_ref_id(&fields, "elementData")
+        .filter(|id| *id != 0)?;
     let meta = hfile.find_object_array_meta(arr_id)?;
     // Clamp total to the actual backing array capacity
     // to guard against corrupt dumps where size >
@@ -225,25 +215,16 @@ fn extract_hash_map(
 ) -> Option<CollectionPage> {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let mut size: Option<u64> = None;
-    let mut table_id: Option<u64> = None;
-    let val_field_name = if concurrent { "val" } else { "value" };
+    let val_field_name =
+        if concurrent { "val" } else { "value" };
 
-    for f in &fields {
-        if matches!(f.name.as_str(), "size" | "elementCount" | "count")
-            && let FieldValue::Int(v) = f.value
-        {
-            size = Some(v.max(0) as u64);
-        }
-        if f.name == "table"
-            && let FieldValue::ObjectRef { id, .. } = f.value
-        {
-            table_id = Some(id);
-        }
-    }
-
-    let total = size?;
-    let table_arr_id = table_id?;
+    let total = extract_int(&fields, "size")
+        .or_else(|| extract_int(&fields, "elementCount"))
+        .or_else(|| extract_int(&fields, "count"))
+        .map(|v| v.max(0) as u64)?;
+    let table_arr_id =
+        extract_obj_ref_id(&fields, "table")
+            .filter(|id| *id != 0)?;
     let (_class_id, table_elements) = hfile.find_object_array(table_arr_id)?;
 
     // Determine start position via skip-index checkpoint
@@ -309,16 +290,15 @@ fn extract_hash_map(
                     break;
                 }
                 if let Some(nr) = Engine::read_instance_public(hfile, node_id) {
-                    let nf =
-                        decode_fields(&nr, &hfile.index, hfile.id_size(), hfile.records_bytes());
-                    node_id = nf
-                        .iter()
-                        .find(|f| f.name == "next")
-                        .and_then(|f| match f.value {
-                            FieldValue::ObjectRef { id, .. } => Some(id),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
+                    let nf = decode_fields(
+                        &nr,
+                        &hfile.index,
+                        hfile.id_size(),
+                        hfile.records_bytes(),
+                    );
+                    node_id =
+                        extract_obj_ref_id(&nf, "next")
+                            .unwrap_or(0);
                 } else {
                     node_id = 0;
                 }
@@ -362,24 +342,16 @@ fn extract_hash_map(
                     hfile.id_size(),
                     hfile.records_bytes(),
                 );
-                let key = node_fields
-                    .iter()
-                    .find(|f| f.name == "key")
-                    .map(|f| f.value.clone())
+                let key = field_value(&node_fields, "key")
                     .unwrap_or(FieldValue::Null);
-                let value = node_fields
-                    .iter()
-                    .find(|f| f.name == val_field_name)
-                    .map(|f| f.value.clone())
-                    .unwrap_or(FieldValue::Null);
-                let next_id = node_fields
-                    .iter()
-                    .find(|f| f.name == "next")
-                    .and_then(|f| match f.value {
-                        FieldValue::ObjectRef { id, .. } => Some(id),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
+                let value =
+                    field_value(&node_fields, val_field_name)
+                        .unwrap_or(FieldValue::Null);
+                let next_id = extract_obj_ref_id(
+                    &node_fields,
+                    "next",
+                )
+                .unwrap_or(0);
                 all_entries.push((key, value));
                 node_id = next_id;
             } else {
@@ -481,24 +453,16 @@ fn extract_hash_map_full(
                     hfile.id_size(),
                     hfile.records_bytes(),
                 );
-                let key = node_fields
-                    .iter()
-                    .find(|f| f.name == "key")
-                    .map(|f| f.value.clone())
+                let key = field_value(&node_fields, "key")
                     .unwrap_or(FieldValue::Null);
-                let value = node_fields
-                    .iter()
-                    .find(|f| f.name == val_field_name)
-                    .map(|f| f.value.clone())
-                    .unwrap_or(FieldValue::Null);
-                let next_id = node_fields
-                    .iter()
-                    .find(|f| f.name == "next")
-                    .and_then(|f| match f.value {
-                        FieldValue::ObjectRef { id, .. } => Some(id),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
+                let value =
+                    field_value(&node_fields, val_field_name)
+                        .unwrap_or(FieldValue::Null);
+                let next_id = extract_obj_ref_id(
+                    &node_fields,
+                    "next",
+                )
+                .unwrap_or(0);
                 all_entries.push((key, value));
                 node_id = next_id;
             } else {
@@ -552,14 +516,8 @@ fn extract_hash_set(
 ) -> Option<CollectionPage> {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let map_id = fields.iter().find_map(|f| {
-        if f.name == "map"
-            && let FieldValue::ObjectRef { id, .. } = f.value
-        {
-            return Some(id);
-        }
-        None
-    })?;
+    let map_id = extract_obj_ref_id(&fields, "map")
+        .filter(|id| *id != 0)?;
 
     let map_raw = Engine::read_instance_public(hfile, map_id)?;
     let page = extract_hash_map(hfile, &map_raw, offset, limit, false, skip_index)?;
@@ -598,24 +556,11 @@ fn extract_linked_list(
 ) -> Option<CollectionPage> {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let mut size: Option<u64> = None;
-    let mut first_id: Option<u64> = None;
-
-    for f in &fields {
-        if f.name == "size"
-            && let FieldValue::Int(v) = f.value
-        {
-            size = Some(v.max(0) as u64);
-        }
-        if f.name == "first"
-            && let FieldValue::ObjectRef { id, .. } = f.value
-        {
-            first_id = Some(id);
-        }
-    }
-
-    let total = size?;
-    let mut node_id = first_id.unwrap_or(0);
+    let total = extract_int(&fields, "size")
+        .map(|v| v.max(0) as u64)?;
+    let mut node_id =
+        extract_obj_ref_id(&fields, "first")
+            .unwrap_or(0);
 
     // Determine start position via skip-index checkpoint
     let mut checkpoint_index: usize = 0;
@@ -667,20 +612,15 @@ fn extract_linked_list(
                 hfile.id_size(),
                 hfile.records_bytes(),
             );
-            let item = node_fields
-                .iter()
-                .find(|f| f.name == "item")
-                .map(|f| f.value.clone())
-                .unwrap_or(FieldValue::Null);
+            let item =
+                field_value(&node_fields, "item")
+                    .unwrap_or(FieldValue::Null);
             items.push(item);
-            node_id = node_fields
-                .iter()
-                .find(|f| f.name == "next")
-                .and_then(|f| match f.value {
-                    FieldValue::ObjectRef { id, .. } => Some(id),
-                    _ => None,
-                })
-                .unwrap_or(0);
+            node_id = extract_obj_ref_id(
+                &node_fields,
+                "next",
+            )
+            .unwrap_or(0);
         } else {
             break;
         }
