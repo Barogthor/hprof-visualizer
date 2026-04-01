@@ -266,10 +266,13 @@ fn extract_hash_map(
                     resume_node_id = Some(*node_id);
                 }
             }
-            _ => unreachable!(
-                "unexpected checkpoint variant \
-                 in extract_hash_map"
-            ),
+            _ => {
+                dbg_log!(
+                    "mismatched checkpoint variant \
+                     in extract_hash_map"
+                );
+                return None;
+            }
         }
     }
 
@@ -625,10 +628,13 @@ fn extract_linked_list(
                 node_id = *cp_node;
                 checkpoint_index = ci;
             }
-            _ => unreachable!(
-                "unexpected checkpoint variant \
-                 in extract_linked_list"
-            ),
+            _ => {
+                dbg_log!(
+                    "mismatched checkpoint variant \
+                     in extract_linked_list"
+                );
+                return None;
+            }
         }
     }
 
