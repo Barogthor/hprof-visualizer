@@ -1018,7 +1018,11 @@ impl NavigationEngine for Engine {
             Some(
                 guard
                     .entry(collection_id)
-                    .or_insert_with(|| crate::pagination::SkipIndex::new(100)),
+                    .or_insert_with(|| {
+                        crate::pagination::SkipIndex::new(
+                            crate::pagination::SKIP_INTERVAL,
+                        )
+                    }),
             )
         } else {
             guard.get_mut(&collection_id)
