@@ -4,10 +4,7 @@ use crate::engine::{FieldInfo, FieldValue};
 
 /// Returns the value of the first field matching `name`,
 /// or `None` if no such field exists.
-pub(crate) fn field_value(
-    fields: &[FieldInfo],
-    name: &str,
-) -> Option<FieldValue> {
+pub(crate) fn field_value(fields: &[FieldInfo], name: &str) -> Option<FieldValue> {
     fields
         .iter()
         .find(|f| f.name == name)
@@ -18,10 +15,7 @@ pub(crate) fn field_value(
 ///
 /// Returns `Some(id)` if the field exists and is
 /// `ObjectRef`, otherwise `None`.
-pub(crate) fn extract_obj_ref_id(
-    fields: &[FieldInfo],
-    name: &str,
-) -> Option<u64> {
+pub(crate) fn extract_obj_ref_id(fields: &[FieldInfo], name: &str) -> Option<u64> {
     match field_value(fields, name) {
         Some(FieldValue::ObjectRef { id, .. }) => Some(id),
         _ => None,
@@ -31,10 +25,7 @@ pub(crate) fn extract_obj_ref_id(
 /// Extracts an `i32` from the named field.
 ///
 /// Returns `None` if the field is missing or not `Int`.
-pub(crate) fn extract_int(
-    fields: &[FieldInfo],
-    name: &str,
-) -> Option<i32> {
+pub(crate) fn extract_int(fields: &[FieldInfo], name: &str) -> Option<i32> {
     match field_value(fields, name) {
         Some(FieldValue::Int(v)) => Some(v),
         _ => None,

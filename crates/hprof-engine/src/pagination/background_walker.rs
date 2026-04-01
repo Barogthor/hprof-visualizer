@@ -164,10 +164,7 @@ fn walk_hash_map(
 ) {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let Some(table_arr_id) =
-        extract_obj_ref_id(&fields, "table")
-            .filter(|id| *id != 0)
-    else {
+    let Some(table_arr_id) = extract_obj_ref_id(&fields, "table").filter(|id| *id != 0) else {
         return;
     };
     let Some((_class_id, table_elements)) = hfile.find_object_array(table_arr_id) else {
@@ -285,9 +282,7 @@ fn walk_linked_list(
 ) {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let mut node_id =
-        extract_obj_ref_id(&fields, "first")
-            .unwrap_or(0);
+    let mut node_id = extract_obj_ref_id(&fields, "first").unwrap_or(0);
 
     if node_id == 0 {
         return;
@@ -356,10 +351,7 @@ fn walk_hash_set(
 ) {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let Some(map_id) =
-        extract_obj_ref_id(&fields, "map")
-            .filter(|id| *id != 0)
-    else {
+    let Some(map_id) = extract_obj_ref_id(&fields, "map").filter(|id| *id != 0) else {
         return;
     };
 

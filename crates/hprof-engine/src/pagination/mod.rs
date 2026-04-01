@@ -11,9 +11,7 @@ use hprof_parser::{HprofFile, ObjectArrayMeta, RawInstance};
 
 use crate::engine::{CollectionPage, EntryInfo, FieldValue};
 use crate::engine_impl::Engine;
-use crate::field_utils::{
-    extract_int, extract_obj_ref_id, field_value,
-};
+use crate::field_utils::{extract_int, extract_obj_ref_id, field_value};
 use crate::resolver::decode_fields;
 
 pub(crate) use background_walker::{
@@ -190,8 +188,7 @@ fn extract_array_list(
     let total = extract_int(&fields, "size")
         .or_else(|| extract_int(&fields, "elementCount"))
         .map(|v| v.max(0) as u64)?;
-    let arr_id = extract_obj_ref_id(&fields, "elementData")
-        .filter(|id| *id != 0)?;
+    let arr_id = extract_obj_ref_id(&fields, "elementData").filter(|id| *id != 0)?;
     let meta = hfile.find_object_array_meta(arr_id)?;
     // Clamp total to the actual backing array capacity
     // to guard against corrupt dumps where size >
@@ -215,16 +212,13 @@ fn extract_hash_map(
 ) -> Option<CollectionPage> {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let val_field_name =
-        if concurrent { "val" } else { "value" };
+    let val_field_name = if concurrent { "val" } else { "value" };
 
     let total = extract_int(&fields, "size")
         .or_else(|| extract_int(&fields, "elementCount"))
         .or_else(|| extract_int(&fields, "count"))
         .map(|v| v.max(0) as u64)?;
-    let table_arr_id =
-        extract_obj_ref_id(&fields, "table")
-            .filter(|id| *id != 0)?;
+    let table_arr_id = extract_obj_ref_id(&fields, "table").filter(|id| *id != 0)?;
     let (_class_id, table_elements) = hfile.find_object_array(table_arr_id)?;
 
     // Determine start position via skip-index checkpoint
@@ -290,15 +284,9 @@ fn extract_hash_map(
                     break;
                 }
                 if let Some(nr) = Engine::read_instance_public(hfile, node_id) {
-                    let nf = decode_fields(
-                        &nr,
-                        &hfile.index,
-                        hfile.id_size(),
-                        hfile.records_bytes(),
-                    );
-                    node_id =
-                        extract_obj_ref_id(&nf, "next")
-                            .unwrap_or(0);
+                    let nf =
+                        decode_fields(&nr, &hfile.index, hfile.id_size(), hfile.records_bytes());
+                    node_id = extract_obj_ref_id(&nf, "next").unwrap_or(0);
                 } else {
                     node_id = 0;
                 }
@@ -342,16 +330,9 @@ fn extract_hash_map(
                     hfile.id_size(),
                     hfile.records_bytes(),
                 );
-                let key = field_value(&node_fields, "key")
-                    .unwrap_or(FieldValue::Null);
-                let value =
-                    field_value(&node_fields, val_field_name)
-                        .unwrap_or(FieldValue::Null);
-                let next_id = extract_obj_ref_id(
-                    &node_fields,
-                    "next",
-                )
-                .unwrap_or(0);
+                let key = field_value(&node_fields, "key").unwrap_or(FieldValue::Null);
+                let value = field_value(&node_fields, val_field_name).unwrap_or(FieldValue::Null);
+                let next_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
                 all_entries.push((key, value));
                 node_id = next_id;
             } else {
@@ -453,16 +434,9 @@ fn extract_hash_map_full(
                     hfile.id_size(),
                     hfile.records_bytes(),
                 );
-                let key = field_value(&node_fields, "key")
-                    .unwrap_or(FieldValue::Null);
-                let value =
-                    field_value(&node_fields, val_field_name)
-                        .unwrap_or(FieldValue::Null);
-                let next_id = extract_obj_ref_id(
-                    &node_fields,
-                    "next",
-                )
-                .unwrap_or(0);
+                let key = field_value(&node_fields, "key").unwrap_or(FieldValue::Null);
+                let value = field_value(&node_fields, val_field_name).unwrap_or(FieldValue::Null);
+                let next_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
                 all_entries.push((key, value));
                 node_id = next_id;
             } else {
@@ -516,8 +490,7 @@ fn extract_hash_set(
 ) -> Option<CollectionPage> {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let map_id = extract_obj_ref_id(&fields, "map")
-        .filter(|id| *id != 0)?;
+    let map_id = extract_obj_ref_id(&fields, "map").filter(|id| *id != 0)?;
 
     let map_raw = Engine::read_instance_public(hfile, map_id)?;
     let page = extract_hash_map(hfile, &map_raw, offset, limit, false, skip_index)?;
@@ -556,11 +529,8 @@ fn extract_linked_list(
 ) -> Option<CollectionPage> {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let total = extract_int(&fields, "size")
-        .map(|v| v.max(0) as u64)?;
-    let mut node_id =
-        extract_obj_ref_id(&fields, "first")
-            .unwrap_or(0);
+    let total = extract_int(&fields, "size").map(|v| v.max(0) as u64)?;
+    let mut node_id = extract_obj_ref_id(&fields, "first").unwrap_or(0);
 
     // Determine start position via skip-index checkpoint
     let mut checkpoint_index: usize = 0;
@@ -612,15 +582,9 @@ fn extract_linked_list(
                 hfile.id_size(),
                 hfile.records_bytes(),
             );
-            let item =
-                field_value(&node_fields, "item")
-                    .unwrap_or(FieldValue::Null);
+            let item = field_value(&node_fields, "item").unwrap_or(FieldValue::Null);
             items.push(item);
-            node_id = extract_obj_ref_id(
-                &node_fields,
-                "next",
-            )
-            .unwrap_or(0);
+            node_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
         } else {
             break;
         }

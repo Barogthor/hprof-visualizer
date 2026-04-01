@@ -20,13 +20,13 @@ use hprof_parser::jvm_to_java;
 
 use crate::{
     EngineConfig, HprofError,
-    field_utils::{extract_int, extract_obj_ref_id, field_value},
-    mutex_ext::MutexExt,
     cache::lru::{EVICTION_TARGET, EVICTION_TRIGGER},
     engine::{
         CollectionPage, FieldInfo, FieldValue, FrameInfo, LineNumber, NavigationEngine, ThreadInfo,
         ThreadState, VariableInfo, VariableValue,
     },
+    field_utils::{extract_int, extract_obj_ref_id, field_value},
+    mutex_ext::MutexExt,
 };
 
 /// Java collection class name suffixes used for entry count detection.
@@ -398,9 +398,7 @@ impl Engine {
         }
 
         // JDK 19+: holder → FieldHolder.threadStatus
-        let holder_id =
-            extract_obj_ref_id(fields, "holder")
-                .filter(|id| *id != 0)?;
+        let holder_id = extract_obj_ref_id(fields, "holder").filter(|id| *id != 0)?;
         let holder_raw = Self::read_instance(hfile, holder_id)?;
         let holder_fields = crate::resolver::decode_fields(
             &holder_raw,
@@ -408,8 +406,7 @@ impl Engine {
             hfile.id_size(),
             hfile.records_bytes(),
         );
-        extract_int(&holder_fields, "threadStatus")
-            .map(thread_state_from_status)
+        extract_int(&holder_fields, "threadStatus").map(thread_state_from_status)
     }
 
     /// Reads an instance, accessible to sibling modules.
@@ -428,9 +425,7 @@ impl Engine {
             hfile.id_size(),
             hfile.records_bytes(),
         );
-        let value_id =
-            extract_obj_ref_id(&fields, "value")
-                .filter(|id| *id != 0)?;
+        let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
         let (elem_type, bytes) = hfile.find_prim_array(value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))
     }
@@ -466,9 +461,7 @@ impl Engine {
         hfile: &HprofFile,
         fields: &[crate::engine::FieldInfo],
     ) -> Option<String> {
-        let name_obj_id =
-            extract_obj_ref_id(fields, "name")
-                .filter(|id| *id != 0)?;
+        let name_obj_id = extract_obj_ref_id(fields, "name").filter(|id| *id != 0)?;
         let str_raw = Self::read_instance(hfile, name_obj_id)?;
         let str_fields = crate::resolver::decode_fields(
             &str_raw,
@@ -476,9 +469,7 @@ impl Engine {
             hfile.id_size(),
             hfile.records_bytes(),
         );
-        let value_id =
-            extract_obj_ref_id(&str_fields, "value")
-                .filter(|id| *id != 0)?;
+        let value_id = extract_obj_ref_id(&str_fields, "value").filter(|id| *id != 0)?;
         let (elem_type, bytes) = Self::read_prim_array(hfile, value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))
     }
@@ -1015,15 +1006,9 @@ impl NavigationEngine for Engine {
         // skip_indexes lock independently)
         let mut guard = self.skip_indexes.lock_or_recover();
         let si = if offset > 0 {
-            Some(
-                guard
-                    .entry(collection_id)
-                    .or_insert_with(|| {
-                        crate::pagination::SkipIndex::new(
-                            crate::pagination::SKIP_INTERVAL,
-                        )
-                    }),
-            )
+            Some(guard.entry(collection_id).or_insert_with(|| {
+                crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL)
+            }))
         } else {
             guard.get_mut(&collection_id)
         };
@@ -1038,9 +1023,7 @@ impl NavigationEngine for Engine {
             self.id_size(),
             self.hfile.records_bytes(),
         );
-        let value_id =
-            extract_obj_ref_id(&fields, "value")
-                .filter(|id| *id != 0)?;
+        let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
         let (elem_type, bytes) = self.hfile.find_prim_array(value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))
     }
