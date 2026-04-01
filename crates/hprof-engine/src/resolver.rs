@@ -13,8 +13,9 @@ use crate::engine::{FieldInfo, FieldValue};
 
 /// Decodes instance field bytes into a list of [`FieldInfo`] values.
 ///
-/// Field order follows the hprof convention: superclass fields first,
-/// subclass fields last. Unknown field types produce a break in decoding
+/// Field order matches the HotSpot `INSTANCE_DUMP` byte layout:
+/// subclass (leaf) fields first, superclass fields last.
+/// Unknown field types produce a break in decoding
 /// (safe fallback — cannot determine byte width).
 ///
 /// `_records_bytes` is kept for call-site compatibility.
