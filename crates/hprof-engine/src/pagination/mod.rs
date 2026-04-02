@@ -5,6 +5,7 @@
 //! to the appropriate extractor.
 
 mod background_walker;
+mod chain_walker;
 mod skip_index;
 
 use hprof_parser::{
