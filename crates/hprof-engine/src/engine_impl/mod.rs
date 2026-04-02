@@ -484,6 +484,7 @@ impl Engine {
 /// - `0x0010 | 0x0020` (bits 4-5) → WAITING / TIMED_WAITING
 /// - `0x0001` (bit 0) → NEW
 /// - `0x0002` (bit 1) → TERMINATED
+///
 /// JVMTI thread state bitmasks.
 ///
 /// See `jdk.internal.misc.VM.toThreadState(int)`.

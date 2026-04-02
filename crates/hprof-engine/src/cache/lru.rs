@@ -5,6 +5,7 @@
 //! is managed externally by `Engine` via `MemoryCounter`.
 
 use crate::engine::FieldInfo;
+use crate::mutex_ext::MutexExt;
 use hprof_api::MemorySize;
 use lru::LruCache;
 use std::sync::Mutex;
@@ -39,8 +40,7 @@ impl ObjectCache {
     /// Returns `None` on cache miss.
     pub fn get(&self, id: u64) -> Option<Vec<FieldInfo>> {
         self.0
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .get(&id)
             .map(|(fields, _)| fields.clone())
     }
@@ -55,7 +55,7 @@ impl ObjectCache {
     /// to keep `MemoryCounter` consistent.
     pub fn insert(&self, id: u64, fields: Vec<FieldInfo>) -> usize {
         let mem = compute_fields_size(&fields);
-        let old = self.0.lock().unwrap().put(id, (fields, mem));
+        let old = self.0.lock_or_recover().put(id, (fields, mem));
         debug_assert!(
             old.is_none(),
             "ObjectCache: re-inserting existing id {id:#x} \
@@ -67,24 +67,23 @@ impl ObjectCache {
     /// Evicts the least recently used entry, returning
     /// its precomputed size in bytes, or `None` if empty.
     pub fn evict_lru(&self) -> Option<usize> {
-        self.0.lock().unwrap().pop_lru().map(|(_, (_, size))| size)
+        self.0.lock_or_recover().pop_lru().map(|(_, (_, size))| size)
     }
 
     /// Returns `true` if the cache contains no entries.
     pub fn is_empty(&self) -> bool {
-        self.0.lock().unwrap().is_empty()
+        self.0.lock_or_recover().is_empty()
     }
 
     /// Returns the number of cached entries.
     pub fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.0.lock_or_recover().len()
     }
 
     /// Returns the sum of precomputed sizes for all cached entries.
     pub fn total_bytes(&self) -> usize {
         self.0
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .iter()
             .map(|(_, (_, size))| *size)
             .sum()
