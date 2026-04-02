@@ -20,6 +20,7 @@ pub(crate) use object_metadata::{
 use std::collections::HashMap as StdHashMap;
 use std::sync::Mutex;
 
+use lru::LruCache;
 use rustc_hash::FxHashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -77,7 +78,7 @@ pub struct Engine {
     object_cache: crate::cache::ObjectCache,
     /// Skip-indexes for variable-size collection pagination.
     /// Lazily created when `offset > 0` is requested.
-    skip_indexes: Mutex<StdHashMap<u64, crate::pagination::SkipIndex>>,
+    skip_indexes: Mutex<LruCache<u64, crate::pagination::SkipIndex>>,
     /// Active background walkers keyed by collection ID.
     walkers: Mutex<StdHashMap<u64, crate::pagination::WalkerHandle>>,
     /// On-demand cache for resolved hprof string refs.
@@ -111,7 +112,7 @@ impl Engine {
             thread_cache,
             memory_counter: counter,
             object_cache: crate::cache::ObjectCache::new(),
-            skip_indexes: Mutex::new(StdHashMap::new()),
+            skip_indexes: Mutex::new(LruCache::unbounded()),
             walkers: Mutex::new(StdHashMap::new()),
             string_cache: Mutex::new(FxHashMap::default()),
         })
@@ -146,7 +147,7 @@ impl Engine {
             thread_cache,
             memory_counter: counter,
             object_cache: crate::cache::ObjectCache::new(),
-            skip_indexes: Mutex::new(StdHashMap::new()),
+            skip_indexes: Mutex::new(LruCache::unbounded()),
             walkers: Mutex::new(StdHashMap::new()),
             string_cache: Mutex::new(FxHashMap::default()),
         })
@@ -381,11 +382,16 @@ impl Engine {
         for msg in &messages {
             match msg {
                 crate::pagination::WalkMessage::Batch { checkpoints } => {
-                    let si = guard.entry(collection_id).or_insert_with(|| {
-                        crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL)
-                    });
-                    for (idx, cp) in checkpoints {
-                        si.record(*idx, cp.clone());
+                    if guard.get_mut(&collection_id).is_none() {
+                        guard.put(
+                            collection_id,
+                            crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
+                        );
+                    }
+                    if let Some(si) = guard.get_mut(&collection_id) {
+                        for (idx, cp) in checkpoints {
+                            si.record(*idx, cp.clone());
+                        }
                     }
                 }
                 crate::pagination::WalkMessage::Complete => {
@@ -415,7 +421,7 @@ impl Engine {
 
         // Already complete: skip re-walk
         {
-            let si_guard = self.skip_indexes.lock_or_recover();
+            let mut si_guard = self.skip_indexes.lock_or_recover();
             if let Some(si) = si_guard.get(&collection_id)
                 && si.is_complete()
             {
@@ -633,9 +639,7 @@ impl NavigationEngine for Engine {
                 // Evict oldest skip-index entry to
                 // reclaim memory.
                 let mut si_guard = self.skip_indexes.lock_or_recover();
-                if let Some(&oldest_key) = si_guard.keys().next() {
-                    si_guard.remove(&oldest_key);
-                }
+                si_guard.pop_lru();
                 drop(si_guard);
                 if self.memory_counter.usage_ratio() < EVICTION_TARGET {
                     break;
@@ -704,9 +708,13 @@ impl NavigationEngine for Engine {
         // skip_indexes lock independently)
         let mut guard = self.skip_indexes.lock_or_recover();
         let si = if offset > 0 {
-            Some(guard.entry(collection_id).or_insert_with(|| {
-                crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL)
-            }))
+            if guard.get_mut(&collection_id).is_none() {
+                guard.put(
+                    collection_id,
+                    crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
+                );
+            }
+            guard.get_mut(&collection_id)
         } else {
             guard.get_mut(&collection_id)
         };

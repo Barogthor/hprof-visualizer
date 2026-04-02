@@ -2168,14 +2168,16 @@ mod lru_eviction_tests {
         // Seed skip-index map with multiple entries.
         {
             let mut guard = engine.skip_indexes.lock_or_recover();
-            guard.insert(
+            guard.put(
                 0xAAA,
                 crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
             );
-            guard.insert(
+            guard.put(
                 0xBBB,
                 crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
             );
+            // Touch AAA so BBB becomes LRU.
+            let _ = guard.get(&0xAAA);
         }
 
         let before = engine.skip_indexes.lock_or_recover().len();
@@ -2185,9 +2187,16 @@ mod lru_eviction_tests {
         engine.expand_object(0xAAA).expect("expand must succeed");
 
         let after = engine.skip_indexes.lock_or_recover().len();
+        assert_eq!(after, 1, "exactly one skip-index should be evicted");
+
+        let mut guard = engine.skip_indexes.lock_or_recover();
         assert!(
-            after < before,
-            "skip-index entries should be evicted under memory pressure"
+            guard.get(&0xAAA).is_some(),
+            "most recently used skip-index must be retained"
+        );
+        assert!(
+            guard.get(&0xBBB).is_none(),
+            "least recently used skip-index must be evicted first"
         );
     }
 }
