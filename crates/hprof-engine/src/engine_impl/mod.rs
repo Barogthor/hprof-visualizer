@@ -14,7 +14,11 @@ use std::sync::Arc;
 use hprof_api::{NullProgressObserver, ParseProgressObserver, ProgressNotifier};
 use rayon::prelude::*;
 
-use hprof_parser::{HprofFile, IdSize, PreciseIndex, RawInstance, StaticValue};
+use hprof_parser::{
+    HprofFile, IdSize, PreciseIndex, RawInstance, StaticValue,
+    PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE, PRIM_TYPE_CHAR, PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT,
+    PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_OBJECT_REF, PRIM_TYPE_SHORT,
+};
 
 use hprof_parser::jvm_to_java;
 
@@ -86,15 +90,11 @@ pub(crate) fn collection_entry_count(
 /// Returns the byte size of a field given its type code.
 pub(crate) fn field_byte_size(type_code: u8, id_size: IdSize) -> usize {
     match type_code {
-        2 => id_size.as_usize(),
-        4 => 1,
-        5 => 2,
-        6 => 4,
-        7 => 8,
-        8 => 1,
-        9 => 2,
-        10 => 4,
-        11 => 8,
+        PRIM_TYPE_OBJECT_REF => id_size.as_usize(),
+        PRIM_TYPE_BOOLEAN | PRIM_TYPE_BYTE => 1,
+        PRIM_TYPE_CHAR | PRIM_TYPE_SHORT => 2,
+        PRIM_TYPE_FLOAT | PRIM_TYPE_INT => 4,
+        PRIM_TYPE_DOUBLE | PRIM_TYPE_LONG => 8,
         _ => 0,
     }
 }
@@ -103,14 +103,14 @@ pub(crate) fn field_byte_size(type_code: u8, id_size: IdSize) -> usize {
 /// element type code.
 pub(crate) fn prim_array_type_name(elem_type: u8) -> &'static str {
     match elem_type {
-        4 => "boolean",
-        5 => "char",
-        6 => "float",
-        7 => "double",
-        8 => "byte",
-        9 => "short",
-        10 => "int",
-        11 => "long",
+        PRIM_TYPE_BOOLEAN => "boolean",
+        PRIM_TYPE_CHAR => "char",
+        PRIM_TYPE_FLOAT => "float",
+        PRIM_TYPE_DOUBLE => "double",
+        PRIM_TYPE_BYTE => "byte",
+        PRIM_TYPE_SHORT => "short",
+        PRIM_TYPE_INT => "int",
+        PRIM_TYPE_LONG => "long",
         _ => "unknown",
     }
 }
