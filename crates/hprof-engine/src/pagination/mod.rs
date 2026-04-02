@@ -7,7 +7,10 @@
 mod background_walker;
 mod skip_index;
 
-use hprof_parser::{HprofFile, ObjectArrayMeta, RawInstance};
+use hprof_parser::{
+    HprofFile, ObjectArrayMeta, RawInstance, PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE, PRIM_TYPE_CHAR,
+    PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT, PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_SHORT,
+};
 
 use crate::engine::{CollectionPage, EntryInfo, FieldValue};
 use crate::engine_impl::Engine;
@@ -808,14 +811,14 @@ fn id_to_field_value(id: u64, hfile: &HprofFile) -> FieldValue {
 /// Returns element byte size for a primitive array type.
 fn prim_elem_size(elem_type: u8) -> Option<usize> {
     match elem_type {
-        4 => Some(1),  // boolean
-        5 => Some(2),  // char
-        6 => Some(4),  // float
-        7 => Some(8),  // double
-        8 => Some(1),  // byte
-        9 => Some(2),  // short
-        10 => Some(4), // int
-        11 => Some(8), // long
+        PRIM_TYPE_BOOLEAN => Some(1),
+        PRIM_TYPE_CHAR => Some(2),
+        PRIM_TYPE_FLOAT => Some(4),
+        PRIM_TYPE_DOUBLE => Some(8),
+        PRIM_TYPE_BYTE => Some(1),
+        PRIM_TYPE_SHORT => Some(2),
+        PRIM_TYPE_INT => Some(4),
+        PRIM_TYPE_LONG => Some(8),
         _ => None,
     }
 }
@@ -826,18 +829,18 @@ fn decode_prim_value(elem_type: u8, bytes: &[u8]) -> FieldValue {
     use std::io::Cursor;
     let mut c = Cursor::new(bytes);
     match elem_type {
-        4 => FieldValue::Bool(c.read_u8().unwrap_or(0) != 0),
-        5 => {
+        PRIM_TYPE_BOOLEAN => FieldValue::Bool(c.read_u8().unwrap_or(0) != 0),
+        PRIM_TYPE_CHAR => {
             let code = c.read_u16::<BigEndian>().unwrap_or(0);
             let ch = char::from_u32(code as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
             FieldValue::Char(ch)
         }
-        6 => FieldValue::Float(c.read_f32::<BigEndian>().unwrap_or(0.0)),
-        7 => FieldValue::Double(c.read_f64::<BigEndian>().unwrap_or(0.0)),
-        8 => FieldValue::Byte(c.read_i8().unwrap_or(0)),
-        9 => FieldValue::Short(c.read_i16::<BigEndian>().unwrap_or(0)),
-        10 => FieldValue::Int(c.read_i32::<BigEndian>().unwrap_or(0)),
-        11 => FieldValue::Long(c.read_i64::<BigEndian>().unwrap_or(0)),
+        PRIM_TYPE_FLOAT => FieldValue::Float(c.read_f32::<BigEndian>().unwrap_or(0.0)),
+        PRIM_TYPE_DOUBLE => FieldValue::Double(c.read_f64::<BigEndian>().unwrap_or(0.0)),
+        PRIM_TYPE_BYTE => FieldValue::Byte(c.read_i8().unwrap_or(0)),
+        PRIM_TYPE_SHORT => FieldValue::Short(c.read_i16::<BigEndian>().unwrap_or(0)),
+        PRIM_TYPE_INT => FieldValue::Int(c.read_i32::<BigEndian>().unwrap_or(0)),
+        PRIM_TYPE_LONG => FieldValue::Long(c.read_i64::<BigEndian>().unwrap_or(0)),
         _ => FieldValue::Null,
     }
 }
