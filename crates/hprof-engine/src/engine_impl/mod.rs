@@ -790,6 +790,115 @@ impl NavigationEngine for Engine {
     }
 }
 
+use crate::hprof_accessor::HprofAccessor;
+
+impl HprofAccessor for Engine {
+    fn class_name(&self, class_object_id: u64) -> Option<&str> {
+        self.hfile
+            .index
+            .class_names_by_id
+            .get(&class_object_id)
+            .map(|s| s.as_str())
+    }
+
+    fn field_name(&self, name_string_id: u64) -> Option<&str> {
+        self.hfile
+            .index
+            .field_names
+            .get(&name_string_id)
+            .map(|s| s.as_str())
+    }
+
+    fn class_dump(&self, class_object_id: u64) -> Option<&hprof_parser::ClassDumpInfo> {
+        self.hfile.index.class_dumps.get(&class_object_id)
+    }
+
+    fn class_by_serial(&self, class_serial: u32) -> Option<&hprof_parser::ClassDef> {
+        self.hfile.index.classes.get(&class_serial)
+    }
+
+    fn read_instance(&self, obj_id: u64) -> Option<RawInstance> {
+        Self::read_instance(&self.hfile, obj_id)
+    }
+
+    fn find_object_array(&self, id: u64) -> Option<(u64, Vec<u64>)> {
+        self.hfile.find_object_array(id)
+    }
+
+    fn find_object_array_meta(&self, id: u64) -> Option<hprof_parser::ObjectArrayMeta> {
+        self.hfile.find_object_array_meta(id)
+    }
+
+    fn find_prim_array(&self, id: u64) -> Option<(u8, Vec<u8>)> {
+        self.hfile.find_prim_array(id)
+    }
+
+    fn batch_find_instances(&self, ids: &[u64]) -> hprof_parser::BatchResult {
+        self.hfile.batch_find_instances(ids)
+    }
+
+    fn contains_offset(&self, id: &u64) -> bool {
+        self.hfile.index.contains_offset(id)
+    }
+
+    fn insert_offset_batch(&self, offsets: &rustc_hash::FxHashMap<u64, u64>) {
+        self.hfile.index.insert_offset_batch(offsets)
+    }
+
+    fn id_size(&self) -> IdSize {
+        self.hfile.id_size()
+    }
+
+    fn thread_count(&self) -> usize {
+        self.hfile.index.threads.len()
+    }
+
+    fn threads_iter(&self) -> Box<dyn Iterator<Item = (&u32, &hprof_parser::HprofThread)> + '_> {
+        Box::new(self.hfile.index.threads.iter())
+    }
+
+    fn thread_object_id(&self, serial: u32) -> Option<u64> {
+        self.hfile.index.thread_object_ids.get(&serial).copied()
+    }
+
+    fn stack_trace_frame_ids(&self, trace_serial: u32) -> Option<&[u64]> {
+        self.hfile
+            .index
+            .stack_traces
+            .get(&trace_serial)
+            .map(|t| t.frame_ids.as_slice())
+    }
+
+    fn stack_frame(&self, frame_id: u64) -> Option<&hprof_parser::StackFrame> {
+        self.hfile.index.stack_frames.get(&frame_id)
+    }
+
+    fn has_java_frame_roots(&self, frame_id: u64) -> bool {
+        self.hfile.index.java_frame_roots.contains_key(&frame_id)
+    }
+
+    fn java_frame_roots(&self, frame_id: u64) -> Option<&[u64]> {
+        self.hfile
+            .index
+            .java_frame_roots
+            .get(&frame_id)
+            .map(|v| v.as_slice())
+    }
+
+    fn resolve_hprof_string(&self, string_id: u64) -> Option<String> {
+        self.hfile
+            .index
+            .strings
+            .get(&string_id)
+            .map(|sref| self.hfile.resolve_string(sref))
+    }
+
+    fn index_memory_size(&self) -> usize {
+        use hprof_api::MemorySize;
+        self.hfile.index.memory_size()
+    }
+}
+
 #[cfg(test)]
 impl Engine {
     pub(crate) fn skip_index_count(&self) -> usize {
