@@ -193,7 +193,7 @@ impl Engine {
 impl Engine {
     /// Resolves display metadata for an object reference.
     fn enrich_object_ref_parts(&self, object_id: u64) -> (String, Option<u64>, Option<String>) {
-        let meta = resolve_object_metadata(&self.hfile, object_id);
+        let meta = resolve_object_metadata(self, object_id);
         (meta.class_name, meta.entry_count, meta.inline_value)
     }
 
@@ -664,30 +664,44 @@ impl NavigationEngine for Engine {
         fields
     }
 
-    fn get_page(&self, collection_id: u64, offset: usize, limit: usize) -> Option<CollectionPage> {
+    fn get_page(
+        &self,
+        collection_id: u64,
+        offset: usize,
+        limit: usize,
+    ) -> Option<CollectionPage> {
         // Phase 1: drain walker (acquires+releases
         // both walkers AND skip_indexes locks).
         // Intentional two-phase approach for deadlock
-        // prevention. TOCTOU between phases is safe —
+        // prevention. TOCTOU between phases is safe --
         // both skip-index operations are monotonically
         // additive and record() is idempotent.
         self.drain_walker(collection_id);
 
         // Phase 2: existing pagination (acquires
         // skip_indexes lock independently)
-        let mut guard = self.skip_indexes.lock_or_recover();
+        let mut guard =
+            self.skip_indexes.lock_or_recover();
         let si = if offset > 0 {
             if guard.get_mut(&collection_id).is_none() {
                 guard.put(
                     collection_id,
-                    crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
+                    crate::pagination::SkipIndex::new(
+                        crate::pagination::SKIP_INTERVAL,
+                    ),
                 );
             }
             guard.get_mut(&collection_id)
         } else {
             guard.get_mut(&collection_id)
         };
-        crate::pagination::get_page(&self.hfile, collection_id, offset, limit, si)
+        crate::pagination::get_page(
+            self,
+            collection_id,
+            crate::pagination::PaginationContext::new(
+                offset, limit, si,
+            ),
+        )
     }
 
     fn resolve_string(&self, object_id: u64) -> Option<String> {
@@ -790,6 +804,15 @@ impl HprofAccessor for Engine {
 
     fn find_object_array_meta(&self, id: u64) -> Option<hprof_parser::ObjectArrayMeta> {
         self.hfile.find_object_array_meta(id)
+    }
+
+    fn read_object_array_element(
+        &self,
+        meta: &hprof_parser::ObjectArrayMeta,
+        index: u32,
+    ) -> Option<u64> {
+        self.hfile
+            .read_object_array_element(meta, index)
     }
 
     fn find_prim_array(&self, id: u64) -> Option<(u8, Vec<u8>)> {

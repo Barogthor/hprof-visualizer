@@ -6,11 +6,9 @@
 
 use std::collections::HashSet;
 
-use hprof_parser::HprofFile;
-
 use crate::engine::FieldValue;
-use crate::engine_impl::Engine;
 use crate::field_utils::{extract_obj_ref_id, field_value};
+use crate::hprof_accessor::HprofAccessor;
 use crate::resolver::decode_fields;
 
 use super::skip_index::{SkipCheckpoint, SkipIndex};
@@ -26,7 +24,7 @@ pub(super) type KvEntry = (FieldValue, FieldValue);
 /// Returns the entries collected from this chain.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn walk_hashmap_chain(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     start_node_id: u64,
     current_slot: usize,
     val_field_name: &str,
@@ -43,13 +41,17 @@ pub(super) fn walk_hashmap_chain(
         if !visited.insert(node_id) {
             break;
         }
-        let Some(node_raw) = Engine::read_instance_public(hfile, node_id) else {
+        let Some(node_raw) =
+            accessor.read_instance(node_id)
+        else {
             break;
         };
 
         if let Some(si) = skip_index.as_deref_mut() {
             si.record(
-                checkpoint_base + entries_so_far + result.len(),
+                checkpoint_base
+                    + entries_so_far
+                    + result.len(),
                 SkipCheckpoint::HashMapSlot {
                     slot_index: current_slot,
                     node_id,
@@ -57,7 +59,8 @@ pub(super) fn walk_hashmap_chain(
             );
         }
 
-        let node_fields = decode_fields(&node_raw, hfile);
+        let node_fields =
+            decode_fields(&node_raw, accessor);
 
         let key = field_value(&node_fields, "key").unwrap_or(FieldValue::Null);
         if matches!(key, FieldValue::Null) {
@@ -102,7 +105,7 @@ pub(super) fn walk_hashmap_chain(
 /// Returns the target `node_id` if found, or 0 if the
 /// chain ended before reaching it.
 pub(super) fn seek_to_checkpoint_node(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     mut node_id: u64,
     target: u64,
     visited: &mut HashSet<u64>,
@@ -111,9 +114,13 @@ pub(super) fn seek_to_checkpoint_node(
         if !visited.insert(node_id) {
             break;
         }
-        if let Some(nr) = Engine::read_instance_public(hfile, node_id) {
-            let nf = decode_fields(&nr, hfile);
-            node_id = extract_obj_ref_id(&nf, "next").unwrap_or(0);
+        if let Some(nr) =
+            accessor.read_instance(node_id)
+        {
+            let nf = decode_fields(&nr, accessor);
+            node_id =
+                extract_obj_ref_id(&nf, "next")
+                    .unwrap_or(0);
         } else {
             node_id = 0;
         }
@@ -126,7 +133,7 @@ pub(super) fn seek_to_checkpoint_node(
 /// Returns the collected items and the final `node_id`
 /// (0 if the chain ended normally).
 pub(super) fn walk_linked_list_chain(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     mut node_id: u64,
     visited: &mut HashSet<u64>,
     mut skip_index: Option<&mut SkipIndex>,
@@ -144,7 +151,9 @@ pub(super) fn walk_linked_list_chain(
         if !visited.insert(node_id) {
             break;
         }
-        let Some(node_raw) = Engine::read_instance_public(hfile, node_id) else {
+        let Some(node_raw) =
+            accessor.read_instance(node_id)
+        else {
             node_id = 0;
             break;
         };
@@ -156,7 +165,8 @@ pub(super) fn walk_linked_list_chain(
             );
         }
 
-        let node_fields = decode_fields(&node_raw, hfile);
+        let node_fields =
+            decode_fields(&node_raw, accessor);
         let item = field_value(&node_fields, "item").unwrap_or(FieldValue::Null);
         if matches!(item, FieldValue::Null) {
             dbg_log!(

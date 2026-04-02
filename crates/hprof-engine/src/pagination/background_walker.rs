@@ -744,7 +744,14 @@ mod tests {
         let hfile = hfile_from_bytes(&build_hashmap(200, 1));
 
         // Full sequential walk (ground truth)
-        let full = super::super::get_page(&hfile, 0x100, 0, 200, None).unwrap();
+        let full = super::super::get_page(
+            &hfile,
+            0x100,
+            super::super::PaginationContext::new(
+                0, 200, None,
+            ),
+        )
+        .unwrap();
         assert_eq!(full.entries.len(), 200);
 
         // Walk with background walker
@@ -759,7 +766,14 @@ mod tests {
 
         // Paginate WITH skip-index from
         // checkpoint 100
-        let resumed = super::super::get_page(&hfile, 0x100, 100, 100, Some(&mut si)).unwrap();
+        let resumed = super::super::get_page(
+            &hfile,
+            0x100,
+            super::super::PaginationContext::new(
+                100, 100, Some(&mut si),
+            ),
+        )
+        .unwrap();
 
         // Verify entries match ground truth
         for (i, entry) in resumed.entries.iter().enumerate() {

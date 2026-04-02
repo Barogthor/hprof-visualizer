@@ -6,9 +6,10 @@
 //! and `pagination::id_to_field_value`.
 
 use hprof_parser::{
-    HprofFile, IdSize, PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE, PRIM_TYPE_CHAR, PRIM_TYPE_DOUBLE,
-    PRIM_TYPE_FLOAT, PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_OBJECT_REF, PRIM_TYPE_SHORT,
-    RawInstance,
+    IdSize, PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE,
+    PRIM_TYPE_CHAR, PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT,
+    PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_OBJECT_REF,
+    PRIM_TYPE_SHORT, RawInstance,
 };
 
 use crate::hprof_accessor::HprofAccessor;
@@ -86,18 +87,18 @@ pub(crate) fn prim_array_type_name(elem_type: u8) -> &'static str {
 /// classes.
 pub(crate) fn resolve_inline_value(
     class_name: &str,
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     object_id: u64,
 ) -> Option<String> {
     if class_name == "java.lang.String" {
-        let raw = hfile.read_instance(object_id)?;
+        let raw = accessor.read_instance(object_id)?;
         let fields =
-            crate::resolver::decode_fields(&raw, hfile);
+            crate::resolver::decode_fields(&raw, accessor);
         let value_id =
             extract_obj_ref_id(&fields, "value")
                 .filter(|id| *id != 0)?;
         let (elem_type, bytes) =
-            hfile.find_prim_array(value_id)?;
+            accessor.find_prim_array(value_id)?;
         let s = decode_prim_array_as_string(
             elem_type, &bytes,
         );
@@ -119,8 +120,9 @@ pub(crate) fn resolve_inline_value(
     ) {
         return None;
     }
-    let raw = hfile.read_instance(object_id)?;
-    let fields = crate::resolver::decode_fields(&raw, hfile);
+    let raw = accessor.read_instance(object_id)?;
+    let fields =
+        crate::resolver::decode_fields(&raw, accessor);
     field_value(&fields, "value").map(|v| match &v {
         FieldValue::Bool(b) => b.to_string(),
         FieldValue::Char(c) => format!("'{c}'"),
@@ -176,15 +178,21 @@ pub(crate) fn decode_prim_array_as_string(elem_type: u8, bytes: &[u8]) -> String
 /// 2. Object array -> `Object[]` + element count
 /// 3. Primitive array -> `type[]` + element count
 /// 4. Fallback -> `Object` with no extra info
-pub(crate) fn resolve_object_metadata(hfile: &HprofFile, object_id: u64) -> ObjectMetadata {
+pub(crate) fn resolve_object_metadata(
+    accessor: &dyn HprofAccessor,
+    object_id: u64,
+) -> ObjectMetadata {
     // 1. Instance
-    if let Some(raw) = hfile.read_instance(object_id) {
-        let class_name = hfile
+    if let Some(raw) = accessor.read_instance(object_id) {
+        let class_name = accessor
             .class_name(raw.class_object_id)
             .map(|s| s.to_string())
             .unwrap_or_else(|| "Object".to_string());
-        let entry_count = collection_entry_count(&raw, hfile);
-        let inline_value = resolve_inline_value(&class_name, hfile, object_id);
+        let entry_count =
+            collection_entry_count(&raw, accessor);
+        let inline_value = resolve_inline_value(
+            &class_name, accessor, object_id,
+        );
         return ObjectMetadata {
             class_name,
             entry_count,
@@ -192,7 +200,9 @@ pub(crate) fn resolve_object_metadata(hfile: &HprofFile, object_id: u64) -> Obje
         };
     }
     // 2. Object array
-    if let Some(meta) = hfile.find_object_array_meta(object_id) {
+    if let Some(meta) =
+        accessor.find_object_array_meta(object_id)
+    {
         return ObjectMetadata {
             class_name: "Object[]".to_string(),
             entry_count: Some(meta.num_elements as u64),
@@ -200,10 +210,14 @@ pub(crate) fn resolve_object_metadata(hfile: &HprofFile, object_id: u64) -> Obje
         };
     }
     // 3. Primitive array
-    if let Some((etype, bytes)) = hfile.find_prim_array(object_id) {
+    if let Some((etype, bytes)) =
+        accessor.find_prim_array(object_id)
+    {
         let type_name = prim_array_type_name(etype);
-        let esz = field_byte_size(etype, hfile.id_size());
-        let cnt = if esz > 0 { bytes.len() / esz } else { 0 };
+        let esz =
+            field_byte_size(etype, accessor.id_size());
+        let cnt =
+            if esz > 0 { bytes.len() / esz } else { 0 };
         return ObjectMetadata {
             class_name: format!("{type_name}[]"),
             entry_count: Some(cnt as u64),

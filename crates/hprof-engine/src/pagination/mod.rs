@@ -9,13 +9,16 @@ mod chain_walker;
 mod skip_index;
 
 use hprof_parser::{
-    HprofFile, ObjectArrayMeta, PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE, PRIM_TYPE_CHAR,
-    PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT, PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_SHORT, RawInstance,
+    PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE, PRIM_TYPE_CHAR,
+    PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT, PRIM_TYPE_INT,
+    PRIM_TYPE_LONG, PRIM_TYPE_SHORT, RawInstance,
 };
 
 use crate::engine::{CollectionPage, EntryInfo, FieldValue};
-use crate::engine_impl::Engine;
-use crate::field_utils::{extract_int, extract_obj_ref_id, find_collection_size};
+use crate::field_utils::{
+    extract_int, extract_obj_ref_id, find_collection_size,
+};
+use crate::hprof_accessor::HprofAccessor;
 use crate::resolver::decode_fields;
 
 pub(crate) use background_walker::{
@@ -50,37 +53,59 @@ impl MapKind {
 
 /// Groups common pagination parameters to reduce
 /// function argument count.
-struct PaginationContext<'a> {
-    offset: usize,
-    limit: usize,
-    skip_index: Option<&'a mut SkipIndex>,
+pub(crate) struct PaginationContext<'a> {
+    pub(crate) offset: usize,
+    pub(crate) limit: usize,
+    pub(crate) skip_index: Option<&'a mut SkipIndex>,
+}
+
+impl<'a> PaginationContext<'a> {
+    pub(crate) fn new(
+        offset: usize,
+        limit: usize,
+        skip_index: Option<&'a mut SkipIndex>,
+    ) -> Self {
+        Self {
+            offset,
+            limit,
+            skip_index,
+        }
+    }
 }
 
 /// Extractor function signature for collection types.
-type ExtractorFn = fn(&HprofFile, &RawInstance, PaginationContext<'_>) -> Option<CollectionPage>;
+type ExtractorFn = fn(
+    &dyn HprofAccessor,
+    &RawInstance,
+    PaginationContext<'_>,
+) -> Option<CollectionPage>;
 
 fn extract_array_list_with_si(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     raw: &RawInstance,
     ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
-    extract_array_list(hfile, raw, ctx.offset, ctx.limit)
+    extract_array_list(
+        accessor, raw, ctx.offset, ctx.limit,
+    )
 }
 
 fn extract_standard_map(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     raw: &RawInstance,
     ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
-    extract_hash_map(hfile, raw, MapKind::Standard, ctx)
+    extract_hash_map(accessor, raw, MapKind::Standard, ctx)
 }
 
 fn extract_concurrent_map(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     raw: &RawInstance,
     ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
-    extract_hash_map(hfile, raw, MapKind::Concurrent, ctx)
+    extract_hash_map(
+        accessor, raw, MapKind::Concurrent, ctx,
+    )
 }
 
 /// Maps collection short names to their extractor.
@@ -104,16 +129,20 @@ const COLLECTION_EXTRACTORS: &[(&str, ExtractorFn)] = &[
 /// Returns a page from the collection identified by
 /// `collection_id`, or `None` if unsupported/not found.
 pub(crate) fn get_page(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     collection_id: u64,
-    offset: usize,
-    limit: usize,
-    skip_index: Option<&mut SkipIndex>,
+    ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
+    let offset = ctx.offset;
+    let limit = ctx.limit;
+
     // Try as Object[] or primitive[] first
-    if let Some(page) = try_object_array(hfile, collection_id, offset, limit) {
+    if let Some(page) =
+        try_object_array(accessor, collection_id, offset, limit)
+    {
         dbg_log!(
-            "get_page(0x{:X}, {}, {}): Object[] → {} entries",
+            "get_page(0x{:X}, {}, {}): \
+             Object[] -> {} entries",
             collection_id,
             offset,
             limit,
@@ -121,9 +150,12 @@ pub(crate) fn get_page(
         );
         return Some(page);
     }
-    if let Some(page) = try_prim_array(hfile, collection_id, offset, limit) {
+    if let Some(page) =
+        try_prim_array(accessor, collection_id, offset, limit)
+    {
         dbg_log!(
-            "get_page(0x{:X}, {}, {}): prim[] → {} entries",
+            "get_page(0x{:X}, {}, {}): \
+             prim[] -> {} entries",
             collection_id,
             offset,
             limit,
@@ -133,48 +165,46 @@ pub(crate) fn get_page(
     }
 
     // Resolve as instance and dispatch by class name
-    let raw = match Engine::read_instance_public(hfile, collection_id) {
+    let raw = match accessor.read_instance(collection_id) {
         Some(r) => r,
         None => {
-            dbg_log!("get_page(0x{:X}): instance not found", collection_id);
-            return None;
-        }
-    };
-    let class_name = match hfile.index.class_names_by_id.get(&raw.class_object_id) {
-        Some(cn) => cn,
-        None => {
             dbg_log!(
-                "get_page(0x{:X}): class_name missing \
-                 for class_obj=0x{:X}",
-                collection_id,
-                raw.class_object_id
+                "get_page(0x{:X}): instance not found",
+                collection_id
             );
             return None;
         }
     };
-    let short = class_name.rsplit('.').next().unwrap_or(class_name.as_str());
+    let class_name =
+        match accessor.class_name(raw.class_object_id) {
+            Some(cn) => cn,
+            None => {
+                dbg_log!(
+                    "get_page(0x{:X}): class_name \
+                     missing for class_obj=0x{:X}",
+                    collection_id,
+                    raw.class_object_id
+                );
+                return None;
+            }
+        };
+    let short = class_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(class_name);
 
-    match_extractor(
-        short,
-        hfile,
-        &raw,
-        PaginationContext {
-            offset,
-            limit,
-            skip_index,
-        },
-    )
+    match_extractor(short, accessor, &raw, ctx)
 }
 
 fn match_extractor(
     short_name: &str,
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     raw: &RawInstance,
     ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
     for &(name, extractor) in COLLECTION_EXTRACTORS {
         if short_name.eq_ignore_ascii_case(name) {
-            return extractor(hfile, raw, ctx);
+            return extractor(accessor, raw, ctx);
         }
     }
     None
@@ -185,23 +215,29 @@ fn match_extractor(
 /// Uses O(1) positional reads via [`ObjectArrayMeta`]
 /// instead of deserializing all elements.
 fn try_object_array(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     array_id: u64,
     offset: usize,
     limit: usize,
 ) -> Option<CollectionPage> {
-    let meta = hfile.find_object_array_meta(array_id)?;
-    paginate_object_array(&meta, meta.num_elements as u64, offset, limit, hfile)
+    let meta = accessor.find_object_array_meta(array_id)?;
+    paginate_object_array(
+        &meta,
+        meta.num_elements as u64,
+        offset,
+        limit,
+        accessor,
+    )
 }
 
 /// Extracts a page from a `PrimArrayDump` directly.
 fn try_prim_array(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     array_id: u64,
     offset: usize,
     limit: usize,
 ) -> Option<CollectionPage> {
-    let (elem_type, bytes) = hfile.find_prim_array(array_id)?;
+    let (elem_type, bytes) = accessor.find_prim_array(array_id)?;
     let Some(elem_size) = prim_elem_size(elem_type) else {
         return Some(CollectionPage {
             entries: vec![],
@@ -239,23 +275,28 @@ fn try_prim_array(
 /// Reads the `elementData` Object[] and `size` int,
 /// then paginates.
 fn extract_array_list(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     raw: &RawInstance,
     offset: usize,
     limit: usize,
 ) -> Option<CollectionPage> {
-    let fields = decode_fields(raw, hfile);
+    let fields = decode_fields(raw, accessor);
 
     let total = extract_int(&fields, "size")
         .or_else(|| extract_int(&fields, "elementCount"))
         .map(|v| v.max(0) as u64)?;
-    let arr_id = extract_obj_ref_id(&fields, "elementData").filter(|id| *id != 0)?;
-    let meta = hfile.find_object_array_meta(arr_id)?;
-    // Clamp total to the actual backing array capacity
-    // to guard against corrupt dumps where size >
-    // num_elements.
-    let effective_total = total.min(meta.num_elements as u64);
-    paginate_object_array(&meta, effective_total, offset, limit, hfile)
+    let arr_id = extract_obj_ref_id(&fields, "elementData")
+        .filter(|id| *id != 0)?;
+    let meta = accessor.find_object_array_meta(arr_id)?;
+    let effective_total =
+        total.min(meta.num_elements as u64);
+    paginate_object_array(
+        &meta,
+        effective_total,
+        offset,
+        limit,
+        accessor,
+    )
 }
 
 /// Walks `table` Node[] for HashMap / ConcurrentHashMap.
@@ -264,7 +305,7 @@ fn extract_array_list(
 /// resumes from the nearest checkpoint instead of walking
 /// from slot 0. Records new checkpoints during traversal.
 fn extract_hash_map(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     raw: &RawInstance,
     map_kind: MapKind,
     ctx: PaginationContext<'_>,
@@ -272,12 +313,14 @@ fn extract_hash_map(
     let offset = ctx.offset;
     let limit = ctx.limit;
     let mut skip_index = ctx.skip_index;
-    let fields = decode_fields(raw, hfile);
+    let fields = decode_fields(raw, accessor);
 
     let val_field_name = map_kind.val_field_name();
     let total = find_collection_size(&fields)?;
-    let table_arr_id = extract_obj_ref_id(&fields, "table").filter(|id| *id != 0)?;
-    let (_class_id, table_elements) = hfile.find_object_array(table_arr_id)?;
+    let table_arr_id = extract_obj_ref_id(&fields, "table")
+        .filter(|id| *id != 0)?;
+    let (_class_id, table_elements) =
+        accessor.find_object_array(table_arr_id)?;
 
     // Determine start position via skip-index checkpoint
     let mut checkpoint_index: usize = 0;
@@ -309,14 +352,20 @@ fn extract_hash_map(
         }
     }
 
-    preresolve_head_ids(hfile, &table_elements[start_slot..]);
+    preresolve_head_ids(
+        accessor,
+        &table_elements[start_slot..],
+    );
 
     let adjusted_offset = offset - checkpoint_index;
     let target_count = adjusted_offset + limit;
-    let mut all_entries: Vec<(FieldValue, FieldValue)> = Vec::new();
+    let mut all_entries: Vec<(FieldValue, FieldValue)> =
+        Vec::new();
     let mut visited = std::collections::HashSet::new();
 
-    for (slot_rel, &slot_id) in table_elements[start_slot..].iter().enumerate() {
+    for (slot_rel, &slot_id) in
+        table_elements[start_slot..].iter().enumerate()
+    {
         let current_slot = start_slot + slot_rel;
         if slot_id == 0 {
             continue;
@@ -325,10 +374,15 @@ fn extract_hash_map(
 
         // Resume from checkpoint if needed
         if let Some(target) = resume_node_id.take() {
-            node_id = seek_to_checkpoint_node(hfile, node_id, target, &mut visited);
+            node_id = seek_to_checkpoint_node(
+                accessor,
+                node_id,
+                target,
+                &mut visited,
+            );
             if node_id == 0 {
                 return extract_hash_map_full(
-                    hfile,
+                    accessor,
                     &table_elements,
                     total,
                     offset,
@@ -340,7 +394,7 @@ fn extract_hash_map(
         }
 
         let chain = walk_hashmap_chain(
-            hfile,
+            accessor,
             node_id,
             current_slot,
             val_field_name,
@@ -363,7 +417,9 @@ fn extract_hash_map(
         si.mark_complete();
     }
 
-    preresolve_kv_page(hfile, &all_entries, adjusted_offset, limit);
+    preresolve_kv_page(
+        accessor, &all_entries, adjusted_offset, limit,
+    );
 
     paginate_kv_entries(
         &all_entries,
@@ -377,7 +433,7 @@ fn extract_hash_map(
 /// Full walk fallback for HashMap when checkpoint resume
 /// fails.
 fn extract_hash_map_full(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     table_elements: &[u64],
     total: u64,
     offset: usize,
@@ -385,18 +441,21 @@ fn extract_hash_map_full(
     val_field_name: &str,
     mut skip_index: Option<&mut SkipIndex>,
 ) -> Option<CollectionPage> {
-    preresolve_head_ids(hfile, table_elements);
+    preresolve_head_ids(accessor, table_elements);
 
     let target_count = offset + limit;
-    let mut all_entries: Vec<(FieldValue, FieldValue)> = Vec::new();
+    let mut all_entries: Vec<(FieldValue, FieldValue)> =
+        Vec::new();
     let mut visited = std::collections::HashSet::new();
 
-    for (current_slot, &slot_id) in table_elements.iter().enumerate() {
+    for (current_slot, &slot_id) in
+        table_elements.iter().enumerate()
+    {
         if slot_id == 0 {
             continue;
         }
         let chain = walk_hashmap_chain(
-            hfile,
+            accessor,
             slot_id,
             current_slot,
             val_field_name,
@@ -418,29 +477,39 @@ fn extract_hash_map_full(
         si.mark_complete();
     }
 
-    preresolve_kv_page(hfile, &all_entries, offset, limit);
-    paginate_kv_entries(&all_entries, total, offset, limit, 0)
+    preresolve_kv_page(
+        accessor, &all_entries, offset, limit,
+    );
+    paginate_kv_entries(
+        &all_entries, total, offset, limit, 0,
+    )
 }
 
 /// Batch pre-resolves uncached table head node IDs
 /// when the number of uncached heads exceeds
 /// [`BATCH_THRESHOLD`].
-fn preresolve_head_ids(hfile: &HprofFile, table_slice: &[u64]) {
+fn preresolve_head_ids(
+    accessor: &dyn HprofAccessor,
+    table_slice: &[u64],
+) {
     let uncached: Vec<u64> = table_slice
         .iter()
         .copied()
-        .filter(|&id| id != 0 && !hfile.index.contains_offset(&id))
+        .filter(|&id| {
+            id != 0 && !accessor.contains_offset(&id)
+        })
         .collect();
     if uncached.len() >= BATCH_THRESHOLD {
-        let batch = hfile.batch_find_instances(&uncached);
-        hfile.index.insert_offset_batch(&batch.offsets);
+        let batch =
+            accessor.batch_find_instances(&uncached);
+        accessor.insert_offset_batch(&batch.offsets);
     }
 }
 
 /// Batch pre-resolves uncached key/value object IDs
 /// for the visible page window.
 fn preresolve_kv_page(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     entries: &[(FieldValue, FieldValue)],
     adjusted_offset: usize,
     limit: usize,
@@ -454,33 +523,39 @@ fn preresolve_kv_page(
         .iter()
         .flat_map(|(k, v)| [k, v])
         .filter_map(|fv| match fv {
-            FieldValue::ObjectRef { id, .. } if *id != 0 => Some(*id),
+            FieldValue::ObjectRef { id, .. }
+                if *id != 0 =>
+            {
+                Some(*id)
+            }
             _ => None,
         })
-        .filter(|id| !hfile.index.contains_offset(id))
+        .filter(|id| !accessor.contains_offset(id))
         .collect();
     if !obj_ids.is_empty() {
-        let batch = hfile.batch_find_instances(&obj_ids);
-        hfile.index.insert_offset_batch(&batch.offsets);
+        let batch =
+            accessor.batch_find_instances(&obj_ids);
+        accessor.insert_offset_batch(&batch.offsets);
     }
 }
 
 /// HashSet delegates to its backing HashMap `map` field.
 fn extract_hash_set(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     raw: &RawInstance,
     ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
     let offset = ctx.offset;
     let limit = ctx.limit;
     let skip_index = ctx.skip_index;
-    let fields = decode_fields(raw, hfile);
+    let fields = decode_fields(raw, accessor);
 
-    let map_id = extract_obj_ref_id(&fields, "map").filter(|id| *id != 0)?;
+    let map_id = extract_obj_ref_id(&fields, "map")
+        .filter(|id| *id != 0)?;
 
-    let map_raw = Engine::read_instance_public(hfile, map_id)?;
+    let map_raw = accessor.read_instance(map_id)?;
     let page = extract_hash_map(
-        hfile,
+        accessor,
         &map_raw,
         MapKind::Standard,
         PaginationContext {
@@ -516,14 +591,14 @@ fn extract_hash_set(
 /// walking from the head. Records new checkpoints
 /// during traversal for future page requests.
 fn extract_linked_list(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     raw: &RawInstance,
     ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
     let offset = ctx.offset;
     let limit = ctx.limit;
     let mut skip_index = ctx.skip_index;
-    let fields = decode_fields(raw, hfile);
+    let fields = decode_fields(raw, accessor);
 
     let total = extract_int(&fields, "size").map(|v| v.max(0) as u64)?;
     let mut node_id = extract_obj_ref_id(&fields, "first").unwrap_or(0);
@@ -555,7 +630,7 @@ fn extract_linked_list(
     let mut visited = std::collections::HashSet::new();
 
     let (items, final_node_id) = walk_linked_list_chain(
-        hfile,
+        accessor,
         node_id,
         &mut visited,
         skip_index.as_deref_mut(),
@@ -581,11 +656,13 @@ fn extract_linked_list(
                 FieldValue::ObjectRef { id, .. } if *id != 0 => Some(*id),
                 _ => None,
             })
-            .filter(|id| !hfile.index.contains_offset(id))
+            .filter(|id| !accessor.contains_offset(id))
             .collect();
         if !obj_ids.is_empty() {
-            let batch = hfile.batch_find_instances(&obj_ids);
-            hfile.index.insert_offset_batch(&batch.offsets);
+            let batch =
+                accessor.batch_find_instances(&obj_ids);
+            accessor
+                .insert_offset_batch(&batch.offsets);
         }
     }
 
@@ -623,29 +700,27 @@ fn extract_linked_list(
 /// instance offsets before resolving individual elements,
 /// avoiding per-element segment scans.
 fn paginate_object_array(
-    meta: &ObjectArrayMeta,
+    meta: &hprof_parser::ObjectArrayMeta,
     total: u64,
     offset: usize,
     limit: usize,
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
 ) -> Option<CollectionPage> {
     let clamped = (offset as u64).min(total) as usize;
     let remaining = (total - clamped as u64) as usize;
     let actual = limit.min(remaining);
 
-    // Step 1: Read all page IDs once via O(1) positional access.
-    // id=0 represents a null reference; stored at position i for
-    // index preservation. Failed reads (should not occur within
-    // bounds) also map to 0.
+    // Step 1: Read all page IDs via O(1) positional
+    // access. id=0 represents null; failed reads map to 0.
     let element_ids: Vec<u64> = (0..actual)
         .map(|i| {
             let idx = (clamped + i) as u32;
-            hfile
+            accessor
                 .read_object_array_element(meta, idx)
                 .unwrap_or_else(|| {
                     dbg_log!(
                         "read_object_array_element \
-                     returned None at idx {}",
+                         returned None at idx {}",
                         idx
                     );
                     0
@@ -653,27 +728,30 @@ fn paginate_object_array(
         })
         .collect();
 
-    // Step 2: Batch pre-resolve uncached non-null instance IDs.
+    // Step 2: Batch pre-resolve uncached non-null IDs.
     let uncached: Vec<u64> = element_ids
         .iter()
         .copied()
-        .filter(|&id| id != 0 && !hfile.index.contains_offset(&id))
+        .filter(|&id| {
+            id != 0 && !accessor.contains_offset(&id)
+        })
         .collect();
 
     if !uncached.is_empty() {
-        let batch = hfile.batch_find_instances(&uncached);
-        hfile.index.insert_offset_batch(&batch.offsets);
+        let batch =
+            accessor.batch_find_instances(&uncached);
+        accessor.insert_offset_batch(&batch.offsets);
     }
 
     // Step 3: Resolve all elements (batch-found IDs now
-    // hit O(1) offset path; no second mmap read needed).
+    // hit O(1) offset path).
     let entries: Vec<EntryInfo> = element_ids
         .into_iter()
         .enumerate()
         .map(|(i, id)| EntryInfo {
             index: clamped + i,
             key: None,
-            value: id_to_field_value(id, hfile),
+            value: id_to_field_value(id, accessor),
         })
         .collect();
 
@@ -720,11 +798,17 @@ fn paginate_kv_entries(
 }
 
 /// Converts an object ID to a `FieldValue`.
-fn id_to_field_value(id: u64, hfile: &HprofFile) -> FieldValue {
+fn id_to_field_value(
+    id: u64,
+    accessor: &dyn HprofAccessor,
+) -> FieldValue {
     if id == 0 {
         return FieldValue::Null;
     }
-    let meta = crate::engine_impl::resolve_object_metadata(hfile, id);
+    let meta =
+        crate::engine_impl::resolve_object_metadata(
+            accessor, id,
+        );
     FieldValue::ObjectRef {
         id,
         class_name: meta.class_name,

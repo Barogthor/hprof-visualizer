@@ -162,6 +162,13 @@ mod tests {
         fn find_object_array_meta(&self, _: u64) -> Option<hprof_parser::ObjectArrayMeta> {
             None
         }
+        fn read_object_array_element(
+            &self,
+            _meta: &hprof_parser::ObjectArrayMeta,
+            _index: u32,
+        ) -> Option<u64> {
+            None
+        }
         fn find_prim_array(&self, _: u64) -> Option<(u8, Vec<u8>)> {
             None
         }
