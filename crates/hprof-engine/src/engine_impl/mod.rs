@@ -38,7 +38,11 @@ use crate::{
     mutex_ext::MutexExt,
 };
 
-/// Java collection class name suffixes used for entry count detection.
+/// Collection short names used for entry count detection.
+///
+/// Must stay in sync with `COLLECTION_EXTRACTORS` in
+/// `pagination/mod.rs`. Includes types detected but not
+/// yet paginated (TreeMap, TreeSet, etc.).
 const COLLECTION_CLASS_SUFFIXES: &[&str] = &[
     "HashMap",
     "LinkedHashMap",

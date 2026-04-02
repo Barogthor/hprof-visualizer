@@ -48,6 +48,63 @@ impl MapKind {
     }
 }
 
+/// Extractor function signature for collection types.
+type ExtractorFn = fn(
+    &HprofFile,
+    &RawInstance,
+    usize,
+    usize,
+    Option<&mut SkipIndex>,
+) -> Option<CollectionPage>;
+
+fn extract_array_list_with_si(
+    hfile: &HprofFile,
+    raw: &RawInstance,
+    offset: usize,
+    limit: usize,
+    _si: Option<&mut SkipIndex>,
+) -> Option<CollectionPage> {
+    extract_array_list(hfile, raw, offset, limit)
+}
+
+fn extract_standard_map(
+    hfile: &HprofFile,
+    raw: &RawInstance,
+    offset: usize,
+    limit: usize,
+    si: Option<&mut SkipIndex>,
+) -> Option<CollectionPage> {
+    extract_hash_map(hfile, raw, offset, limit, MapKind::Standard, si)
+}
+
+fn extract_concurrent_map(
+    hfile: &HprofFile,
+    raw: &RawInstance,
+    offset: usize,
+    limit: usize,
+    si: Option<&mut SkipIndex>,
+) -> Option<CollectionPage> {
+    extract_hash_map(hfile, raw, offset, limit, MapKind::Concurrent, si)
+}
+
+/// Maps collection short names to their extractor.
+///
+/// Must stay in sync with `COLLECTION_CLASS_SUFFIXES`
+/// in `engine_impl/mod.rs` (that list is a superset —
+/// it includes types detected for entry count but not
+/// yet paginated).
+const COLLECTION_EXTRACTORS: &[(&str, ExtractorFn)] = &[
+    ("ArrayList", extract_array_list_with_si),
+    ("CopyOnWriteArrayList", extract_array_list_with_si),
+    ("Vector", extract_array_list_with_si),
+    ("HashMap", extract_standard_map),
+    ("LinkedHashMap", extract_standard_map),
+    ("ConcurrentHashMap", extract_concurrent_map),
+    ("HashSet", extract_hash_set),
+    ("LinkedHashSet", extract_hash_set),
+    ("LinkedList", extract_linked_list),
+];
+
 /// Returns a page from the collection identified by
 /// `collection_id`, or `None` if unsupported/not found.
 pub(crate) fn get_page(
@@ -112,33 +169,11 @@ fn match_extractor(
     limit: usize,
     skip_index: Option<&mut SkipIndex>,
 ) -> Option<CollectionPage> {
-    if short_name.eq_ignore_ascii_case("ArrayList")
-        || short_name.eq_ignore_ascii_case("CopyOnWriteArrayList")
-        || short_name.eq_ignore_ascii_case("Vector")
-    {
-        return extract_array_list(hfile, raw, offset, limit);
+    for &(name, extractor) in COLLECTION_EXTRACTORS {
+        if short_name.eq_ignore_ascii_case(name) {
+            return extractor(hfile, raw, offset, limit, skip_index);
+        }
     }
-    if short_name.eq_ignore_ascii_case("HashMap")
-        || short_name.eq_ignore_ascii_case("LinkedHashMap")
-    {
-        return extract_hash_map(hfile, raw, offset, limit, MapKind::Standard, skip_index);
-    }
-    if short_name.eq_ignore_ascii_case("ConcurrentHashMap") {
-        // TODO(11.6-4.3d): HprofTestBuilder cannot construct a ConcurrentHashMap
-        // (segments structure too complex). Batch pre-resolution is inherited via
-        // the shared extract_hash_map code path (MapKind::Concurrent). Manual test
-        // required to verify batch behaviour on a real dump with ≥16 entries.
-        return extract_hash_map(hfile, raw, offset, limit, MapKind::Concurrent, skip_index);
-    }
-    if short_name.eq_ignore_ascii_case("HashSet")
-        || short_name.eq_ignore_ascii_case("LinkedHashSet")
-    {
-        return extract_hash_set(hfile, raw, offset, limit, skip_index);
-    }
-    if short_name.eq_ignore_ascii_case("LinkedList") {
-        return extract_linked_list(hfile, raw, offset, limit, skip_index);
-    }
-    // Unsupported collection type
     None
 }
 
