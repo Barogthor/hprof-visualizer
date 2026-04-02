@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use hprof_api::ParseProgressObserver;
-use hprof_engine::NavigationEngine;
+use hprof_engine::EngineMetrics;
 use hprof_tui::keymap::KeymapPreset;
 use indicatif::MultiProgress;
 

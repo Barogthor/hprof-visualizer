@@ -42,8 +42,9 @@ mod pagination;
 pub(crate) mod resolver;
 
 pub use engine::{
-    CollectionPage, EntryInfo, FieldInfo, FieldValue, FrameInfo, LineNumber, NavigationEngine,
-    ThreadInfo, ThreadState, VariableInfo, VariableValue,
+    CollectionBrowser, CollectionPage, EngineMetrics, EntryInfo, FieldInfo, FieldValue, FrameInfo,
+    LineNumber, NavigationEngine, ObjectInspector, ThreadInfo, ThreadNavigation, ThreadState,
+    VariableInfo, VariableValue,
 };
 pub use engine_impl::Engine;
 

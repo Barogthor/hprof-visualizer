@@ -1,6 +1,7 @@
 use hprof_engine::{
-    CollectionPage, EntryInfo, FieldInfo, FieldValue, FrameInfo, LineNumber, NavigationEngine,
-    ThreadInfo, ThreadState, VariableInfo, VariableValue,
+    CollectionBrowser, CollectionPage, EngineMetrics, EntryInfo, FieldInfo, FieldValue, FrameInfo,
+    LineNumber, NavigationEngine, ObjectInspector, ThreadInfo, ThreadNavigation, ThreadState,
+    VariableInfo, VariableValue,
 };
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -196,10 +197,7 @@ impl StubEngine {
     }
 }
 
-impl NavigationEngine for StubEngine {
-    fn warnings(&self) -> &[String] {
-        &[]
-    }
+impl ThreadNavigation for StubEngine {
     fn list_threads(&self) -> Vec<ThreadInfo> {
         self.threads.clone()
     }
@@ -221,6 +219,9 @@ impl NavigationEngine for StubEngine {
             .cloned()
             .unwrap_or_default()
     }
+}
+
+impl ObjectInspector for StubEngine {
     fn expand_object(&self, oid: u64) -> Option<Vec<FieldInfo>> {
         if let Some(result) = self.expand_results.get(&oid) {
             return result.clone();
@@ -250,6 +251,12 @@ impl NavigationEngine for StubEngine {
             .cloned()
             .unwrap_or_default()
     }
+    fn resolve_string(&self, _: u64) -> Option<String> {
+        Some("value".to_string())
+    }
+}
+
+impl CollectionBrowser for StubEngine {
     fn get_page(&self, collection_id: u64, offset: usize, limit: usize) -> Option<CollectionPage> {
         match collection_id {
             888 => {
@@ -313,7 +320,6 @@ impl NavigationEngine for StubEngine {
                     has_more: end < total as usize,
                 })
             }
-            // 1 entry: ObjectRef with entry_count == 0 (empty collection inside collection)
             891 => {
                 let total: u64 = 1;
                 let end = (offset + limit).min(total as usize);
@@ -339,20 +345,14 @@ impl NavigationEngine for StubEngine {
             _ => None,
         }
     }
-    fn resolve_string(&self, _: u64) -> Option<String> {
-        Some("value".to_string())
-    }
+}
+
+impl EngineMetrics for StubEngine {
     fn memory_used(&self) -> usize {
         0
     }
     fn memory_budget(&self) -> u64 {
         u64::MAX
-    }
-    fn indexing_ratio(&self) -> f64 {
-        100.0
-    }
-    fn is_fully_indexed(&self) -> bool {
-        true
     }
     fn skeleton_bytes(&self) -> usize {
         0
@@ -360,7 +360,18 @@ impl NavigationEngine for StubEngine {
     fn cache_bytes(&self) -> usize {
         0
     }
+    fn indexing_ratio(&self) -> f64 {
+        100.0
+    }
+    fn is_fully_indexed(&self) -> bool {
+        true
+    }
+    fn warnings(&self) -> &[String] {
+        &[]
+    }
 }
+
+impl NavigationEngine for StubEngine {}
 
 fn make_frame(frame_id: u64) -> FrameInfo {
     FrameInfo {

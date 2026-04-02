@@ -2286,7 +2286,6 @@ fn budget_e2e_through_engine() {
 
 #[test]
 fn skip_index_lazy_creation_via_engine() {
-    use crate::engine::NavigationEngine;
     use hprof_parser::HprofTestBuilder;
 
     let id_size: u32 = 8;
@@ -2378,7 +2377,6 @@ fn skip_index_lazy_creation_via_engine() {
 
 mod walker_integration {
     use super::*;
-    use crate::engine::NavigationEngine;
     use hprof_parser::HprofTestBuilder;
 
     fn build_hashmap_bytes(n: usize) -> Vec<u8> {

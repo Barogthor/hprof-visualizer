@@ -34,8 +34,9 @@ use crate::{
     EngineConfig, HprofError,
     cache::lru::{EVICTION_TARGET, EVICTION_TRIGGER},
     engine::{
-        CollectionPage, FieldInfo, FieldValue, FrameInfo, LineNumber, NavigationEngine, ThreadInfo,
-        ThreadState, VariableInfo, VariableValue,
+        CollectionBrowser, CollectionPage, EngineMetrics, FieldInfo, FieldValue, FrameInfo,
+        LineNumber, NavigationEngine, ObjectInspector, ThreadInfo, ThreadNavigation, ThreadState,
+        VariableInfo, VariableValue,
     },
     field_utils::extract_obj_ref_id,
     mutex_ext::MutexExt,
@@ -449,11 +450,7 @@ impl Drop for Engine {
     }
 }
 
-impl NavigationEngine for Engine {
-    fn warnings(&self) -> &[String] {
-        &self.hfile.stats.warnings
-    }
-
+impl ThreadNavigation for Engine {
     fn list_threads(&self) -> Vec<ThreadInfo> {
         let mut threads: Vec<ThreadInfo> = self
             .threads_iter()
@@ -565,7 +562,9 @@ impl NavigationEngine for Engine {
             })
             .collect()
     }
+}
 
+impl ObjectInspector for Engine {
     fn expand_object(&self, object_id: u64) -> Option<Vec<FieldInfo>> {
         // Cache hit: return clone, entry promoted to MRU
         if let Some(fields) = self.object_cache.get(object_id) {
@@ -573,8 +572,9 @@ impl NavigationEngine for Engine {
         }
         // Cache miss: decode from mmap
         let fields = self.decode_object_fields(object_id)?;
-        // Re-check after decode — another thread may have inserted
-        // while we were decoding (concurrent expand_object calls).
+        // Re-check after decode — another thread may
+        // have inserted while we were decoding
+        // (concurrent expand_object calls).
         if let Some(fields) = self.object_cache.get(object_id) {
             return Some(fields);
         }
@@ -625,7 +625,8 @@ impl NavigationEngine for Engine {
         };
 
         dbg_log!(
-            "get_static_fields(class=0x{:X}) -> raw_static_fields={}",
+            "get_static_fields(class=0x{:X}) \
+             -> raw_static_fields={}",
             class_object_id,
             class_dump.static_fields.len()
         );
@@ -639,13 +640,24 @@ impl NavigationEngine for Engine {
             })
             .collect();
         dbg_log!(
-            "get_static_fields(class=0x{:X}) -> resolved_static_fields={}",
+            "get_static_fields(class=0x{:X}) \
+             -> resolved_static_fields={}",
             class_object_id,
             fields.len()
         );
         fields
     }
 
+    fn resolve_string(&self, object_id: u64) -> Option<String> {
+        let raw = Self::read_instance(&self.hfile, object_id)?;
+        let fields = crate::resolver::decode_fields(&raw, &*self.hfile);
+        let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
+        let (elem_type, bytes) = self.find_prim_array(value_id)?;
+        Some(decode_prim_array_as_string(elem_type, &bytes))
+    }
+}
+
+impl CollectionBrowser for Engine {
     fn get_page(&self, collection_id: u64, offset: usize, limit: usize) -> Option<CollectionPage> {
         // Phase 1: drain walker (acquires+releases
         // both walkers AND skip_indexes locks).
@@ -676,46 +688,6 @@ impl NavigationEngine for Engine {
         )
     }
 
-    fn resolve_string(&self, object_id: u64) -> Option<String> {
-        let raw = Self::read_instance(&self.hfile, object_id)?;
-        let fields = crate::resolver::decode_fields(&raw, &*self.hfile);
-        let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
-        let (elem_type, bytes) = self.find_prim_array(value_id)?;
-        Some(decode_prim_array_as_string(elem_type, &bytes))
-    }
-
-    fn memory_used(&self) -> usize {
-        self.memory_counter.current()
-    }
-
-    fn memory_budget(&self) -> u64 {
-        self.memory_counter.budget()
-    }
-
-    fn indexing_ratio(&self) -> f64 {
-        if self.hfile.stats.records_attempted == 0 {
-            return 100.0;
-        }
-        self.hfile.stats.records_indexed as f64 / self.hfile.stats.records_attempted as f64 * 100.0
-    }
-
-    fn is_fully_indexed(&self) -> bool {
-        // A file truncated mid-record breaks out of the scan loop before
-        // incrementing records_attempted, so the ratio stays 100%.
-        // stats.warnings catches that case (payload-exceeds-file warnings).
-        self.hfile.stats.warnings.is_empty()
-            && (self.hfile.stats.records_attempted == 0
-                || self.hfile.stats.records_indexed >= self.hfile.stats.records_attempted)
-    }
-
-    fn skeleton_bytes(&self) -> usize {
-        self.index_memory_size()
-    }
-
-    fn cache_bytes(&self) -> usize {
-        self.object_cache.total_bytes()
-    }
-
     fn drain_walkers(&self) {
         let ids: Vec<u64> = {
             let walkers = self.walkers.lock_or_recover();
@@ -738,6 +710,43 @@ impl NavigationEngine for Engine {
         Engine::walker_progress(self, collection_id)
     }
 }
+
+impl EngineMetrics for Engine {
+    fn memory_used(&self) -> usize {
+        self.memory_counter.current()
+    }
+
+    fn memory_budget(&self) -> u64 {
+        self.memory_counter.budget()
+    }
+
+    fn skeleton_bytes(&self) -> usize {
+        self.index_memory_size()
+    }
+
+    fn cache_bytes(&self) -> usize {
+        self.object_cache.total_bytes()
+    }
+
+    fn indexing_ratio(&self) -> f64 {
+        if self.hfile.stats.records_attempted == 0 {
+            return 100.0;
+        }
+        self.hfile.stats.records_indexed as f64 / self.hfile.stats.records_attempted as f64 * 100.0
+    }
+
+    fn is_fully_indexed(&self) -> bool {
+        self.hfile.stats.warnings.is_empty()
+            && (self.hfile.stats.records_attempted == 0
+                || self.hfile.stats.records_indexed >= self.hfile.stats.records_attempted)
+    }
+
+    fn warnings(&self) -> &[String] {
+        &self.hfile.stats.warnings
+    }
+}
+
+impl NavigationEngine for Engine {}
 
 use crate::hprof_accessor::HprofAccessor;
 
