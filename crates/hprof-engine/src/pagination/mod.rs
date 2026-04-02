@@ -351,9 +351,36 @@ fn extract_hash_map(
                     hfile.id_size(),
                     hfile.records_bytes(),
                 );
-                let key = field_value(&node_fields, "key").unwrap_or(FieldValue::Null);
-                let value = field_value(&node_fields, val_field_name).unwrap_or(FieldValue::Null);
-                let next_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
+                let key = field_value(&node_fields, "key")
+                    .unwrap_or(FieldValue::Null);
+                if matches!(key, FieldValue::Null) {
+                    dbg_log!(
+                        "extract_hash_map: node 0x{:X} \
+                         missing 'key'",
+                        node_id
+                    );
+                }
+                let value =
+                    field_value(&node_fields, val_field_name)
+                        .unwrap_or(FieldValue::Null);
+                if matches!(value, FieldValue::Null) {
+                    dbg_log!(
+                        "extract_hash_map: node 0x{:X} \
+                         missing '{}'",
+                        node_id,
+                        val_field_name
+                    );
+                }
+                let next_opt =
+                    extract_obj_ref_id(&node_fields, "next");
+                if next_opt.is_none() {
+                    dbg_log!(
+                        "extract_hash_map: node 0x{:X} \
+                         missing 'next'",
+                        node_id
+                    );
+                }
+                let next_id = next_opt.unwrap_or(0);
                 all_entries.push((key, value));
                 node_id = next_id;
             } else {
@@ -455,9 +482,36 @@ fn extract_hash_map_full(
                     hfile.id_size(),
                     hfile.records_bytes(),
                 );
-                let key = field_value(&node_fields, "key").unwrap_or(FieldValue::Null);
-                let value = field_value(&node_fields, val_field_name).unwrap_or(FieldValue::Null);
-                let next_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
+                let key = field_value(&node_fields, "key")
+                    .unwrap_or(FieldValue::Null);
+                if matches!(key, FieldValue::Null) {
+                    dbg_log!(
+                        "extract_hash_map: node 0x{:X} \
+                         missing 'key'",
+                        node_id
+                    );
+                }
+                let value =
+                    field_value(&node_fields, val_field_name)
+                        .unwrap_or(FieldValue::Null);
+                if matches!(value, FieldValue::Null) {
+                    dbg_log!(
+                        "extract_hash_map: node 0x{:X} \
+                         missing '{}'",
+                        node_id,
+                        val_field_name
+                    );
+                }
+                let next_opt =
+                    extract_obj_ref_id(&node_fields, "next");
+                if next_opt.is_none() {
+                    dbg_log!(
+                        "extract_hash_map: node 0x{:X} \
+                         missing 'next'",
+                        node_id
+                    );
+                }
+                let next_id = next_opt.unwrap_or(0);
                 all_entries.push((key, value));
                 node_id = next_id;
             } else {
@@ -603,9 +657,26 @@ fn extract_linked_list(
                 hfile.id_size(),
                 hfile.records_bytes(),
             );
-            let item = field_value(&node_fields, "item").unwrap_or(FieldValue::Null);
+            let item = field_value(&node_fields, "item")
+                .unwrap_or(FieldValue::Null);
+            if matches!(item, FieldValue::Null) {
+                dbg_log!(
+                    "extract_linked_list: node 0x{:X} \
+                     missing 'item'",
+                    node_id
+                );
+            }
             items.push(item);
-            node_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
+            let next_opt =
+                extract_obj_ref_id(&node_fields, "next");
+            if next_opt.is_none() {
+                dbg_log!(
+                    "extract_linked_list: node 0x{:X} \
+                     missing 'next'",
+                    node_id
+                );
+            }
+            node_id = next_opt.unwrap_or(0);
         } else {
             break;
         }
