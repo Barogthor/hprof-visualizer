@@ -51,11 +51,7 @@ pub(crate) trait HprofAccessor {
 
     /// Reads a single element from an object array
     /// by positional index (O(1)).
-    fn read_object_array_element(
-        &self,
-        meta: &ObjectArrayMeta,
-        index: u32,
-    ) -> Option<u64>;
+    fn read_object_array_element(&self, meta: &ObjectArrayMeta, index: u32) -> Option<u64>;
 
     /// Finds a primitive array and returns
     /// `(elem_type, bytes)`.
@@ -163,14 +159,8 @@ impl HprofAccessor for HprofFile {
         HprofFile::find_object_array_meta(self, id)
     }
 
-    fn read_object_array_element(
-        &self,
-        meta: &ObjectArrayMeta,
-        index: u32,
-    ) -> Option<u64> {
-        HprofFile::read_object_array_element(
-            self, meta, index,
-        )
+    fn read_object_array_element(&self, meta: &ObjectArrayMeta, index: u32) -> Option<u64> {
+        HprofFile::read_object_array_element(self, meta, index)
     }
 
     fn find_prim_array(&self, id: u64) -> Option<(u8, Vec<u8>)> {

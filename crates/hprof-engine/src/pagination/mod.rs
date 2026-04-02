@@ -9,15 +9,12 @@ mod chain_walker;
 mod skip_index;
 
 use hprof_parser::{
-    PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE, PRIM_TYPE_CHAR,
-    PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT, PRIM_TYPE_INT,
-    PRIM_TYPE_LONG, PRIM_TYPE_SHORT, RawInstance,
+    PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE, PRIM_TYPE_CHAR, PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT,
+    PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_SHORT, RawInstance,
 };
 
 use crate::engine::{CollectionPage, EntryInfo, FieldValue};
-use crate::field_utils::{
-    extract_int, extract_obj_ref_id, find_collection_size,
-};
+use crate::field_utils::{extract_int, extract_obj_ref_id, find_collection_size};
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolver::decode_fields;
 
@@ -60,11 +57,7 @@ pub(crate) struct PaginationContext<'a> {
 }
 
 impl<'a> PaginationContext<'a> {
-    pub(crate) fn new(
-        offset: usize,
-        limit: usize,
-        skip_index: Option<&'a mut SkipIndex>,
-    ) -> Self {
+    pub(crate) fn new(offset: usize, limit: usize, skip_index: Option<&'a mut SkipIndex>) -> Self {
         Self {
             offset,
             limit,
@@ -74,20 +67,15 @@ impl<'a> PaginationContext<'a> {
 }
 
 /// Extractor function signature for collection types.
-type ExtractorFn = fn(
-    &dyn HprofAccessor,
-    &RawInstance,
-    PaginationContext<'_>,
-) -> Option<CollectionPage>;
+type ExtractorFn =
+    fn(&dyn HprofAccessor, &RawInstance, PaginationContext<'_>) -> Option<CollectionPage>;
 
 fn extract_array_list_with_si(
     accessor: &dyn HprofAccessor,
     raw: &RawInstance,
     ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
-    extract_array_list(
-        accessor, raw, ctx.offset, ctx.limit,
-    )
+    extract_array_list(accessor, raw, ctx.offset, ctx.limit)
 }
 
 fn extract_standard_map(
@@ -103,9 +91,7 @@ fn extract_concurrent_map(
     raw: &RawInstance,
     ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
-    extract_hash_map(
-        accessor, raw, MapKind::Concurrent, ctx,
-    )
+    extract_hash_map(accessor, raw, MapKind::Concurrent, ctx)
 }
 
 /// Maps collection short names to their extractor.
@@ -137,9 +123,7 @@ pub(crate) fn get_page(
     let limit = ctx.limit;
 
     // Try as Object[] or primitive[] first
-    if let Some(page) =
-        try_object_array(accessor, collection_id, offset, limit)
-    {
+    if let Some(page) = try_object_array(accessor, collection_id, offset, limit) {
         dbg_log!(
             "get_page(0x{:X}, {}, {}): \
              Object[] -> {} entries",
@@ -150,9 +134,7 @@ pub(crate) fn get_page(
         );
         return Some(page);
     }
-    if let Some(page) =
-        try_prim_array(accessor, collection_id, offset, limit)
-    {
+    if let Some(page) = try_prim_array(accessor, collection_id, offset, limit) {
         dbg_log!(
             "get_page(0x{:X}, {}, {}): \
              prim[] -> {} entries",
@@ -168,30 +150,23 @@ pub(crate) fn get_page(
     let raw = match accessor.read_instance(collection_id) {
         Some(r) => r,
         None => {
+            dbg_log!("get_page(0x{:X}): instance not found", collection_id);
+            return None;
+        }
+    };
+    let class_name = match accessor.class_name(raw.class_object_id) {
+        Some(cn) => cn,
+        None => {
             dbg_log!(
-                "get_page(0x{:X}): instance not found",
-                collection_id
+                "get_page(0x{:X}): class_name \
+                     missing for class_obj=0x{:X}",
+                collection_id,
+                raw.class_object_id
             );
             return None;
         }
     };
-    let class_name =
-        match accessor.class_name(raw.class_object_id) {
-            Some(cn) => cn,
-            None => {
-                dbg_log!(
-                    "get_page(0x{:X}): class_name \
-                     missing for class_obj=0x{:X}",
-                    collection_id,
-                    raw.class_object_id
-                );
-                return None;
-            }
-        };
-    let short = class_name
-        .rsplit('.')
-        .next()
-        .unwrap_or(class_name);
+    let short = class_name.rsplit('.').next().unwrap_or(class_name);
 
     match_extractor(short, accessor, &raw, ctx)
 }
@@ -221,13 +196,7 @@ fn try_object_array(
     limit: usize,
 ) -> Option<CollectionPage> {
     let meta = accessor.find_object_array_meta(array_id)?;
-    paginate_object_array(
-        &meta,
-        meta.num_elements as u64,
-        offset,
-        limit,
-        accessor,
-    )
+    paginate_object_array(&meta, meta.num_elements as u64, offset, limit, accessor)
 }
 
 /// Extracts a page from a `PrimArrayDump` directly.
@@ -285,18 +254,10 @@ fn extract_array_list(
     let total = extract_int(&fields, "size")
         .or_else(|| extract_int(&fields, "elementCount"))
         .map(|v| v.max(0) as u64)?;
-    let arr_id = extract_obj_ref_id(&fields, "elementData")
-        .filter(|id| *id != 0)?;
+    let arr_id = extract_obj_ref_id(&fields, "elementData").filter(|id| *id != 0)?;
     let meta = accessor.find_object_array_meta(arr_id)?;
-    let effective_total =
-        total.min(meta.num_elements as u64);
-    paginate_object_array(
-        &meta,
-        effective_total,
-        offset,
-        limit,
-        accessor,
-    )
+    let effective_total = total.min(meta.num_elements as u64);
+    paginate_object_array(&meta, effective_total, offset, limit, accessor)
 }
 
 /// Walks `table` Node[] for HashMap / ConcurrentHashMap.
@@ -317,10 +278,8 @@ fn extract_hash_map(
 
     let val_field_name = map_kind.val_field_name();
     let total = find_collection_size(&fields)?;
-    let table_arr_id = extract_obj_ref_id(&fields, "table")
-        .filter(|id| *id != 0)?;
-    let (_class_id, table_elements) =
-        accessor.find_object_array(table_arr_id)?;
+    let table_arr_id = extract_obj_ref_id(&fields, "table").filter(|id| *id != 0)?;
+    let (_class_id, table_elements) = accessor.find_object_array(table_arr_id)?;
 
     // Determine start position via skip-index checkpoint
     let mut checkpoint_index: usize = 0;
@@ -352,20 +311,14 @@ fn extract_hash_map(
         }
     }
 
-    preresolve_head_ids(
-        accessor,
-        &table_elements[start_slot..],
-    );
+    preresolve_head_ids(accessor, &table_elements[start_slot..]);
 
     let adjusted_offset = offset - checkpoint_index;
     let target_count = adjusted_offset + limit;
-    let mut all_entries: Vec<(FieldValue, FieldValue)> =
-        Vec::new();
+    let mut all_entries: Vec<(FieldValue, FieldValue)> = Vec::new();
     let mut visited = std::collections::HashSet::new();
 
-    for (slot_rel, &slot_id) in
-        table_elements[start_slot..].iter().enumerate()
-    {
+    for (slot_rel, &slot_id) in table_elements[start_slot..].iter().enumerate() {
         let current_slot = start_slot + slot_rel;
         if slot_id == 0 {
             continue;
@@ -374,12 +327,7 @@ fn extract_hash_map(
 
         // Resume from checkpoint if needed
         if let Some(target) = resume_node_id.take() {
-            node_id = seek_to_checkpoint_node(
-                accessor,
-                node_id,
-                target,
-                &mut visited,
-            );
+            node_id = seek_to_checkpoint_node(accessor, node_id, target, &mut visited);
             if node_id == 0 {
                 return extract_hash_map_full(
                     accessor,
@@ -417,9 +365,7 @@ fn extract_hash_map(
         si.mark_complete();
     }
 
-    preresolve_kv_page(
-        accessor, &all_entries, adjusted_offset, limit,
-    );
+    preresolve_kv_page(accessor, &all_entries, adjusted_offset, limit);
 
     paginate_kv_entries(
         &all_entries,
@@ -444,13 +390,10 @@ fn extract_hash_map_full(
     preresolve_head_ids(accessor, table_elements);
 
     let target_count = offset + limit;
-    let mut all_entries: Vec<(FieldValue, FieldValue)> =
-        Vec::new();
+    let mut all_entries: Vec<(FieldValue, FieldValue)> = Vec::new();
     let mut visited = std::collections::HashSet::new();
 
-    for (current_slot, &slot_id) in
-        table_elements.iter().enumerate()
-    {
+    for (current_slot, &slot_id) in table_elements.iter().enumerate() {
         if slot_id == 0 {
             continue;
         }
@@ -477,31 +420,21 @@ fn extract_hash_map_full(
         si.mark_complete();
     }
 
-    preresolve_kv_page(
-        accessor, &all_entries, offset, limit,
-    );
-    paginate_kv_entries(
-        &all_entries, total, offset, limit, 0,
-    )
+    preresolve_kv_page(accessor, &all_entries, offset, limit);
+    paginate_kv_entries(&all_entries, total, offset, limit, 0)
 }
 
 /// Batch pre-resolves uncached table head node IDs
 /// when the number of uncached heads exceeds
 /// [`BATCH_THRESHOLD`].
-fn preresolve_head_ids(
-    accessor: &dyn HprofAccessor,
-    table_slice: &[u64],
-) {
+fn preresolve_head_ids(accessor: &dyn HprofAccessor, table_slice: &[u64]) {
     let uncached: Vec<u64> = table_slice
         .iter()
         .copied()
-        .filter(|&id| {
-            id != 0 && !accessor.contains_offset(&id)
-        })
+        .filter(|&id| id != 0 && !accessor.contains_offset(&id))
         .collect();
     if uncached.len() >= BATCH_THRESHOLD {
-        let batch =
-            accessor.batch_find_instances(&uncached);
+        let batch = accessor.batch_find_instances(&uncached);
         accessor.insert_offset_batch(&batch.offsets);
     }
 }
@@ -523,18 +456,13 @@ fn preresolve_kv_page(
         .iter()
         .flat_map(|(k, v)| [k, v])
         .filter_map(|fv| match fv {
-            FieldValue::ObjectRef { id, .. }
-                if *id != 0 =>
-            {
-                Some(*id)
-            }
+            FieldValue::ObjectRef { id, .. } if *id != 0 => Some(*id),
             _ => None,
         })
         .filter(|id| !accessor.contains_offset(id))
         .collect();
     if !obj_ids.is_empty() {
-        let batch =
-            accessor.batch_find_instances(&obj_ids);
+        let batch = accessor.batch_find_instances(&obj_ids);
         accessor.insert_offset_batch(&batch.offsets);
     }
 }
@@ -550,8 +478,7 @@ fn extract_hash_set(
     let skip_index = ctx.skip_index;
     let fields = decode_fields(raw, accessor);
 
-    let map_id = extract_obj_ref_id(&fields, "map")
-        .filter(|id| *id != 0)?;
+    let map_id = extract_obj_ref_id(&fields, "map").filter(|id| *id != 0)?;
 
     let map_raw = accessor.read_instance(map_id)?;
     let page = extract_hash_map(
@@ -659,10 +586,8 @@ fn extract_linked_list(
             .filter(|id| !accessor.contains_offset(id))
             .collect();
         if !obj_ids.is_empty() {
-            let batch =
-                accessor.batch_find_instances(&obj_ids);
-            accessor
-                .insert_offset_batch(&batch.offsets);
+            let batch = accessor.batch_find_instances(&obj_ids);
+            accessor.insert_offset_batch(&batch.offsets);
         }
     }
 
@@ -732,14 +657,11 @@ fn paginate_object_array(
     let uncached: Vec<u64> = element_ids
         .iter()
         .copied()
-        .filter(|&id| {
-            id != 0 && !accessor.contains_offset(&id)
-        })
+        .filter(|&id| id != 0 && !accessor.contains_offset(&id))
         .collect();
 
     if !uncached.is_empty() {
-        let batch =
-            accessor.batch_find_instances(&uncached);
+        let batch = accessor.batch_find_instances(&uncached);
         accessor.insert_offset_batch(&batch.offsets);
     }
 
@@ -798,17 +720,11 @@ fn paginate_kv_entries(
 }
 
 /// Converts an object ID to a `FieldValue`.
-fn id_to_field_value(
-    id: u64,
-    accessor: &dyn HprofAccessor,
-) -> FieldValue {
+fn id_to_field_value(id: u64, accessor: &dyn HprofAccessor) -> FieldValue {
     if id == 0 {
         return FieldValue::Null;
     }
-    let meta =
-        crate::engine_impl::resolve_object_metadata(
-            accessor, id,
-        );
+    let meta = crate::engine_impl::resolve_object_metadata(accessor, id);
     FieldValue::ObjectRef {
         id,
         class_name: meta.class_name,

@@ -41,17 +41,13 @@ pub(super) fn walk_hashmap_chain(
         if !visited.insert(node_id) {
             break;
         }
-        let Some(node_raw) =
-            accessor.read_instance(node_id)
-        else {
+        let Some(node_raw) = accessor.read_instance(node_id) else {
             break;
         };
 
         if let Some(si) = skip_index.as_deref_mut() {
             si.record(
-                checkpoint_base
-                    + entries_so_far
-                    + result.len(),
+                checkpoint_base + entries_so_far + result.len(),
                 SkipCheckpoint::HashMapSlot {
                     slot_index: current_slot,
                     node_id,
@@ -59,8 +55,7 @@ pub(super) fn walk_hashmap_chain(
             );
         }
 
-        let node_fields =
-            decode_fields(&node_raw, accessor);
+        let node_fields = decode_fields(&node_raw, accessor);
 
         let key = field_value(&node_fields, "key").unwrap_or(FieldValue::Null);
         if matches!(key, FieldValue::Null) {
@@ -114,13 +109,9 @@ pub(super) fn seek_to_checkpoint_node(
         if !visited.insert(node_id) {
             break;
         }
-        if let Some(nr) =
-            accessor.read_instance(node_id)
-        {
+        if let Some(nr) = accessor.read_instance(node_id) {
             let nf = decode_fields(&nr, accessor);
-            node_id =
-                extract_obj_ref_id(&nf, "next")
-                    .unwrap_or(0);
+            node_id = extract_obj_ref_id(&nf, "next").unwrap_or(0);
         } else {
             node_id = 0;
         }
@@ -151,9 +142,7 @@ pub(super) fn walk_linked_list_chain(
         if !visited.insert(node_id) {
             break;
         }
-        let Some(node_raw) =
-            accessor.read_instance(node_id)
-        else {
+        let Some(node_raw) = accessor.read_instance(node_id) else {
             node_id = 0;
             break;
         };
@@ -165,8 +154,7 @@ pub(super) fn walk_linked_list_chain(
             );
         }
 
-        let node_fields =
-            decode_fields(&node_raw, accessor);
+        let node_fields = decode_fields(&node_raw, accessor);
         let item = field_value(&node_fields, "item").unwrap_or(FieldValue::Null);
         if matches!(item, FieldValue::Null) {
             dbg_log!(

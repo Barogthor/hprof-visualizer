@@ -86,9 +86,7 @@ impl Engine {
                             let name = if t.name_string_id != 0 {
                                 hfile
                                     .resolve_hprof_string(t.name_string_id)
-                                    .unwrap_or_else(|| {
-                                        format!("Thread-{}", serial)
-                                    })
+                                    .unwrap_or_else(|| format!("Thread-{}", serial))
                             } else {
                                 format!("Thread-{}", serial)
                             };
@@ -140,11 +138,9 @@ impl Engine {
             return Some(thread_state_from_status(v));
         }
 
-        let holder_id = extract_obj_ref_id(fields, "holder")
-            .filter(|id| *id != 0)?;
+        let holder_id = extract_obj_ref_id(fields, "holder").filter(|id| *id != 0)?;
         let holder_raw = hfile.read_instance(holder_id)?;
-        let holder_fields =
-            crate::resolver::decode_fields(&holder_raw, hfile);
+        let holder_fields = crate::resolver::decode_fields(&holder_raw, hfile);
         extract_int(&holder_fields, "threadStatus").map(thread_state_from_status)
     }
 
@@ -154,13 +150,10 @@ impl Engine {
         hfile: &HprofFile,
         fields: &[crate::engine::FieldInfo],
     ) -> Option<String> {
-        let name_obj_id = extract_obj_ref_id(fields, "name")
-            .filter(|id| *id != 0)?;
+        let name_obj_id = extract_obj_ref_id(fields, "name").filter(|id| *id != 0)?;
         let str_raw = hfile.read_instance(name_obj_id)?;
-        let str_fields =
-            crate::resolver::decode_fields(&str_raw, hfile);
-        let value_id = extract_obj_ref_id(&str_fields, "value")
-            .filter(|id| *id != 0)?;
+        let str_fields = crate::resolver::decode_fields(&str_raw, hfile);
+        let value_id = extract_obj_ref_id(&str_fields, "value").filter(|id| *id != 0)?;
         let (elem_type, bytes) = hfile.find_prim_array(value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))
     }

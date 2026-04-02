@@ -169,11 +169,6 @@ impl Engine {
         index_size + cache_size + cache_overhead
     }
 
-    /// Reads an instance, accessible to sibling modules.
-    pub(crate) fn read_instance_public(hfile: &HprofFile, obj_id: u64) -> Option<RawInstance> {
-        Self::read_instance(hfile, obj_id)
-    }
-
     /// Reads an instance by offset if available, falling back to
     /// `find_instance`.
     fn read_instance(hfile: &HprofFile, obj_id: u64) -> Option<RawInstance> {
@@ -228,40 +223,26 @@ impl Engine {
     /// First call for a given `sref.id` delegates to
     /// `resolve_hprof_string()`; subsequent calls return
     /// the cached `Arc<str>`.
-    fn cached_resolve_string(
-        &self,
-        sref: &hprof_parser::HprofStringRef,
-    ) -> Arc<str> {
-        let mut cache =
-            self.string_cache.lock_or_recover();
+    fn cached_resolve_string(&self, sref: &hprof_parser::HprofStringRef) -> Arc<str> {
+        let mut cache = self.string_cache.lock_or_recover();
         if let Some(cached) = cache.get(&sref.id) {
             return Arc::clone(cached);
         }
-        let resolved: Arc<str> =
-            self.hfile.resolve_string(sref).into();
+        let resolved: Arc<str> = self.hfile.resolve_string(sref).into();
         cache.insert(sref.id, Arc::clone(&resolved));
         resolved
     }
 
-    fn resolve_name(
-        &self,
-        name_string_id: u64,
-    ) -> String {
-        if let Some(name) = self.field_name(name_string_id)
-        {
+    fn resolve_name(&self, name_string_id: u64) -> String {
+        if let Some(name) = self.field_name(name_string_id) {
             return name.to_string();
         }
         self.hfile
             .index
             .strings
             .get(&name_string_id)
-            .map(|sref| {
-                self.cached_resolve_string(sref)
-                    .to_string()
-            })
-            .unwrap_or_else(|| {
-                format!("<unknown:{}>", name_string_id)
-            })
+            .map(|sref| self.cached_resolve_string(sref).to_string())
+            .unwrap_or_else(|| format!("<unknown:{}>", name_string_id))
     }
 
     /// Returns cached metadata for a thread, with fallback defaults.
@@ -419,12 +400,13 @@ impl Engine {
         let (tx, rx) = std::sync::mpsc::channel();
         let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hfile = Arc::clone(&self.hfile);
+        let accessor: Arc<dyn HprofAccessor + Send + Sync> =
+            Arc::clone(&self.hfile) as Arc<dyn HprofAccessor + Send + Sync>;
         let p = Arc::clone(&progress);
         let c = Arc::clone(&cancel);
 
         let jh = std::thread::spawn(move || {
-            walk_collection_background(hfile, collection_id, tx, p, c);
+            walk_collection_background(accessor, collection_id, tx, p, c);
         });
 
         dbg_log!("walker spawned for collection 0x{:X}", collection_id,);
@@ -664,12 +646,7 @@ impl NavigationEngine for Engine {
         fields
     }
 
-    fn get_page(
-        &self,
-        collection_id: u64,
-        offset: usize,
-        limit: usize,
-    ) -> Option<CollectionPage> {
+    fn get_page(&self, collection_id: u64, offset: usize, limit: usize) -> Option<CollectionPage> {
         // Phase 1: drain walker (acquires+releases
         // both walkers AND skip_indexes locks).
         // Intentional two-phase approach for deadlock
@@ -680,15 +657,12 @@ impl NavigationEngine for Engine {
 
         // Phase 2: existing pagination (acquires
         // skip_indexes lock independently)
-        let mut guard =
-            self.skip_indexes.lock_or_recover();
+        let mut guard = self.skip_indexes.lock_or_recover();
         let si = if offset > 0 {
             if guard.get_mut(&collection_id).is_none() {
                 guard.put(
                     collection_id,
-                    crate::pagination::SkipIndex::new(
-                        crate::pagination::SKIP_INTERVAL,
-                    ),
+                    crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
                 );
             }
             guard.get_mut(&collection_id)
@@ -698,9 +672,7 @@ impl NavigationEngine for Engine {
         crate::pagination::get_page(
             self,
             collection_id,
-            crate::pagination::PaginationContext::new(
-                offset, limit, si,
-            ),
+            crate::pagination::PaginationContext::new(offset, limit, si),
         )
     }
 
@@ -811,8 +783,7 @@ impl HprofAccessor for Engine {
         meta: &hprof_parser::ObjectArrayMeta,
         index: u32,
     ) -> Option<u64> {
-        self.hfile
-            .read_object_array_element(meta, index)
+        self.hfile.read_object_array_element(meta, index)
     }
 
     fn find_prim_array(&self, id: u64) -> Option<(u8, Vec<u8>)> {
