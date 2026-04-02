@@ -1,8 +1,8 @@
 //! Field decoding from raw `INSTANCE_DUMP` bytes using class hierarchy.
 //!
 //! [`decode_fields`] converts [`RawInstance`] bytes into [`FieldInfo`] values
-//! by walking the super-class chain in [`PreciseIndex`] and interpreting each
-//! field's bytes according to its declared type.
+//! by walking the super-class chain via [`HprofAccessor`] and interpreting
+//! each field's bytes according to its declared type.
 
 use std::io::Cursor;
 
@@ -20,12 +20,10 @@ use crate::hprof_accessor::HprofAccessor;
 /// Field order matches the HotSpot `INSTANCE_DUMP` byte layout:
 /// subclass (leaf) fields first, superclass fields last.
 /// Unknown field types produce a break in decoding
-/// (safe fallback — cannot determine byte width).
+/// (safe fallback -- cannot determine byte width).
 ///
-/// `_records_bytes` is kept for call-site compatibility.
-///
-/// Field names are resolved from `index.field_names`, preloaded during
-/// first-pass indexing.
+/// Field names are resolved via [`HprofAccessor::field_name`],
+/// backed by data preloaded during first-pass indexing.
 ///
 /// Returns an empty `Vec` if the data is truncated or class info
 /// is missing.
