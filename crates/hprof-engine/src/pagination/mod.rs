@@ -14,7 +14,10 @@ use hprof_parser::{
 
 use crate::engine::{CollectionPage, EntryInfo, FieldValue};
 use crate::engine_impl::Engine;
-use crate::field_utils::{extract_int, extract_obj_ref_id, field_value};
+use crate::field_utils::{
+    extract_int, extract_obj_ref_id, field_value,
+    find_collection_size,
+};
 use crate::resolver::decode_fields;
 
 pub(crate) use background_walker::{
@@ -217,10 +220,7 @@ fn extract_hash_map(
 
     let val_field_name = if concurrent { "val" } else { "value" };
 
-    let total = extract_int(&fields, "size")
-        .or_else(|| extract_int(&fields, "elementCount"))
-        .or_else(|| extract_int(&fields, "count"))
-        .map(|v| v.max(0) as u64)?;
+    let total = find_collection_size(&fields)?;
     let table_arr_id = extract_obj_ref_id(&fields, "table").filter(|id| *id != 0)?;
     let (_class_id, table_elements) = hfile.find_object_array(table_arr_id)?;
 

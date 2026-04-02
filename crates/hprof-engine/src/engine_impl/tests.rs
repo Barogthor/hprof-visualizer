@@ -1006,7 +1006,7 @@ mod collection_tests {
     }
 
     #[test]
-    fn negative_size_field_returns_none() {
+    fn negative_size_field_clamps_to_zero() {
         let (mut index, class_id, buf) = make_int_index(400, 0, "size", 10);
         index
             .class_names_by_id
@@ -1017,7 +1017,7 @@ mod collection_tests {
         };
         assert_eq!(
             collection_entry_count(&raw, &index, IdSize::Eight, &buf),
-            None
+            Some(0)
         );
     }
 

@@ -29,7 +29,7 @@ use crate::{
         CollectionPage, FieldInfo, FieldValue, FrameInfo, LineNumber, NavigationEngine, ThreadInfo,
         ThreadState, VariableInfo, VariableValue,
     },
-    field_utils::{extract_int, extract_obj_ref_id, field_value},
+    field_utils::{extract_int, extract_obj_ref_id, field_value, find_collection_size},
     mutex_ext::MutexExt,
 };
 
@@ -72,19 +72,10 @@ pub(crate) fn collection_entry_count(
         return None;
     }
 
-    let fields = crate::resolver::decode_fields(raw, index, id_size, records_bytes);
-    for field in fields {
-        if !matches!(field.name.as_str(), "size" | "elementCount" | "count") {
-            continue;
-        }
-        match field.value {
-            FieldValue::Int(v) if v >= 0 => return Some(v as u64),
-            FieldValue::Long(v) if v >= 0 => return Some(v as u64),
-            _ => {}
-        }
-    }
-
-    None
+    let fields = crate::resolver::decode_fields(
+        raw, index, id_size, records_bytes,
+    );
+    find_collection_size(&fields)
 }
 
 /// Returns the byte size of a field given its type code.

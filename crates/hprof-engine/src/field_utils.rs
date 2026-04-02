@@ -32,9 +32,96 @@ pub(crate) fn extract_int(fields: &[FieldInfo], name: &str) -> Option<i32> {
     }
 }
 
+/// Searches for a collection size field using the
+/// standard Java collection field names.
+///
+/// Tries `size`, then `elementCount`, then `count`.
+/// Supports both `Int` and `Long` field values.
+/// Returns `None` if no matching numeric field is found.
+/// Negative values are clamped to 0.
+pub(crate) fn find_collection_size(fields: &[FieldInfo]) -> Option<u64> {
+    for name in ["size", "elementCount", "count"] {
+        match field_value(fields, name) {
+            Some(FieldValue::Int(v)) => return Some(v.max(0) as u64),
+            Some(FieldValue::Long(v)) => return Some(v.max(0) as u64),
+            _ => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_collection_size_prefers_size() {
+        let fields = vec![
+            FieldInfo {
+                name: "size".to_string(),
+                value: FieldValue::Int(10),
+            },
+            FieldInfo {
+                name: "elementCount".to_string(),
+                value: FieldValue::Int(20),
+            },
+        ];
+        assert_eq!(find_collection_size(&fields), Some(10));
+    }
+
+    #[test]
+    fn find_collection_size_falls_back_to_element_count() {
+        let fields = vec![FieldInfo {
+            name: "elementCount".to_string(),
+            value: FieldValue::Int(5),
+        }];
+        assert_eq!(find_collection_size(&fields), Some(5));
+    }
+
+    #[test]
+    fn find_collection_size_falls_back_to_count() {
+        let fields = vec![FieldInfo {
+            name: "count".to_string(),
+            value: FieldValue::Int(3),
+        }];
+        assert_eq!(find_collection_size(&fields), Some(3));
+    }
+
+    #[test]
+    fn find_collection_size_returns_none_if_missing() {
+        let fields = vec![FieldInfo {
+            name: "data".to_string(),
+            value: FieldValue::Int(1),
+        }];
+        assert!(find_collection_size(&fields).is_none());
+    }
+
+    #[test]
+    fn find_collection_size_clamps_negative() {
+        let fields = vec![FieldInfo {
+            name: "size".to_string(),
+            value: FieldValue::Int(-5),
+        }];
+        assert_eq!(find_collection_size(&fields), Some(0));
+    }
+
+    #[test]
+    fn find_collection_size_supports_long() {
+        let fields = vec![FieldInfo {
+            name: "count".to_string(),
+            value: FieldValue::Long(9),
+        }];
+        assert_eq!(find_collection_size(&fields), Some(9));
+    }
+
+    #[test]
+    fn find_collection_size_clamps_negative_long() {
+        let fields = vec![FieldInfo {
+            name: "size".to_string(),
+            value: FieldValue::Long(-2),
+        }];
+        assert_eq!(find_collection_size(&fields), Some(0));
+    }
 
     fn sample_fields() -> Vec<FieldInfo> {
         vec![
