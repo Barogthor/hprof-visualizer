@@ -48,43 +48,39 @@ impl MapKind {
     }
 }
 
+/// Groups common pagination parameters to reduce
+/// function argument count.
+struct PaginationContext<'a> {
+    offset: usize,
+    limit: usize,
+    skip_index: Option<&'a mut SkipIndex>,
+}
+
 /// Extractor function signature for collection types.
-type ExtractorFn = fn(
-    &HprofFile,
-    &RawInstance,
-    usize,
-    usize,
-    Option<&mut SkipIndex>,
-) -> Option<CollectionPage>;
+type ExtractorFn = fn(&HprofFile, &RawInstance, PaginationContext<'_>) -> Option<CollectionPage>;
 
 fn extract_array_list_with_si(
     hfile: &HprofFile,
     raw: &RawInstance,
-    offset: usize,
-    limit: usize,
-    _si: Option<&mut SkipIndex>,
+    ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
-    extract_array_list(hfile, raw, offset, limit)
+    extract_array_list(hfile, raw, ctx.offset, ctx.limit)
 }
 
 fn extract_standard_map(
     hfile: &HprofFile,
     raw: &RawInstance,
-    offset: usize,
-    limit: usize,
-    si: Option<&mut SkipIndex>,
+    ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
-    extract_hash_map(hfile, raw, offset, limit, MapKind::Standard, si)
+    extract_hash_map(hfile, raw, MapKind::Standard, ctx)
 }
 
 fn extract_concurrent_map(
     hfile: &HprofFile,
     raw: &RawInstance,
-    offset: usize,
-    limit: usize,
-    si: Option<&mut SkipIndex>,
+    ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
-    extract_hash_map(hfile, raw, offset, limit, MapKind::Concurrent, si)
+    extract_hash_map(hfile, raw, MapKind::Concurrent, ctx)
 }
 
 /// Maps collection short names to their extractor.
@@ -158,20 +154,27 @@ pub(crate) fn get_page(
     };
     let short = class_name.rsplit('.').next().unwrap_or(class_name.as_str());
 
-    match_extractor(short, hfile, &raw, offset, limit, skip_index)
+    match_extractor(
+        short,
+        hfile,
+        &raw,
+        PaginationContext {
+            offset,
+            limit,
+            skip_index,
+        },
+    )
 }
 
 fn match_extractor(
     short_name: &str,
     hfile: &HprofFile,
     raw: &RawInstance,
-    offset: usize,
-    limit: usize,
-    skip_index: Option<&mut SkipIndex>,
+    ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
     for &(name, extractor) in COLLECTION_EXTRACTORS {
         if short_name.eq_ignore_ascii_case(name) {
-            return extractor(hfile, raw, offset, limit, skip_index);
+            return extractor(hfile, raw, ctx);
         }
     }
     None
@@ -263,11 +266,12 @@ fn extract_array_list(
 fn extract_hash_map(
     hfile: &HprofFile,
     raw: &RawInstance,
-    offset: usize,
-    limit: usize,
     map_kind: MapKind,
-    mut skip_index: Option<&mut SkipIndex>,
+    ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
+    let offset = ctx.offset;
+    let limit = ctx.limit;
+    let mut skip_index = ctx.skip_index;
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
     let val_field_name = map_kind.val_field_name();
@@ -465,10 +469,11 @@ fn preresolve_kv_page(
 fn extract_hash_set(
     hfile: &HprofFile,
     raw: &RawInstance,
-    offset: usize,
-    limit: usize,
-    skip_index: Option<&mut SkipIndex>,
+    ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
+    let offset = ctx.offset;
+    let limit = ctx.limit;
+    let skip_index = ctx.skip_index;
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
     let map_id = extract_obj_ref_id(&fields, "map").filter(|id| *id != 0)?;
@@ -477,10 +482,12 @@ fn extract_hash_set(
     let page = extract_hash_map(
         hfile,
         &map_raw,
-        offset,
-        limit,
         MapKind::Standard,
-        skip_index,
+        PaginationContext {
+            offset,
+            limit,
+            skip_index,
+        },
     )?;
 
     // Convert map entries to set entries (keys only)
@@ -511,10 +518,11 @@ fn extract_hash_set(
 fn extract_linked_list(
     hfile: &HprofFile,
     raw: &RawInstance,
-    offset: usize,
-    limit: usize,
-    mut skip_index: Option<&mut SkipIndex>,
+    ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
+    let offset = ctx.offset;
+    let limit = ctx.limit;
+    let mut skip_index = ctx.skip_index;
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
     let total = extract_int(&fields, "size").map(|v| v.max(0) as u64)?;
