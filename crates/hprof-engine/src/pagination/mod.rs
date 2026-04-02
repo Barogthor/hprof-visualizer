@@ -31,6 +31,24 @@ pub(crate) use skip_index::{SKIP_INTERVAL, SkipIndex};
 /// overhead of rayon+segment grouping exceeds the gain.
 const BATCH_THRESHOLD: usize = 16;
 
+/// Distinguishes standard HashMap from ConcurrentHashMap,
+/// which uses different field names for node values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapKind {
+    Standard,
+    Concurrent,
+}
+
+impl MapKind {
+    /// Returns the field name used for node values.
+    fn val_field_name(self) -> &'static str {
+        match self {
+            MapKind::Standard => "value",
+            MapKind::Concurrent => "val",
+        }
+    }
+}
+
 /// Returns a page from the collection identified by
 /// `collection_id`, or `None` if unsupported/not found.
 pub(crate) fn get_page(
@@ -104,14 +122,14 @@ fn match_extractor(
     if short_name.eq_ignore_ascii_case("HashMap")
         || short_name.eq_ignore_ascii_case("LinkedHashMap")
     {
-        return extract_hash_map(hfile, raw, offset, limit, false, skip_index);
+        return extract_hash_map(hfile, raw, offset, limit, MapKind::Standard, skip_index);
     }
     if short_name.eq_ignore_ascii_case("ConcurrentHashMap") {
         // TODO(11.6-4.3d): HprofTestBuilder cannot construct a ConcurrentHashMap
         // (segments structure too complex). Batch pre-resolution is inherited via
-        // the shared extract_hash_map code path (concurrent=true). Manual test
+        // the shared extract_hash_map code path (MapKind::Concurrent). Manual test
         // required to verify batch behaviour on a real dump with ≥16 entries.
-        return extract_hash_map(hfile, raw, offset, limit, true, skip_index);
+        return extract_hash_map(hfile, raw, offset, limit, MapKind::Concurrent, skip_index);
     }
     if short_name.eq_ignore_ascii_case("HashSet")
         || short_name.eq_ignore_ascii_case("LinkedHashSet")
@@ -213,12 +231,12 @@ fn extract_hash_map(
     raw: &RawInstance,
     offset: usize,
     limit: usize,
-    concurrent: bool,
+    map_kind: MapKind,
     mut skip_index: Option<&mut SkipIndex>,
 ) -> Option<CollectionPage> {
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let val_field_name = if concurrent { "val" } else { "value" };
+    let val_field_name = map_kind.val_field_name();
 
     let total = find_collection_size(&fields)?;
     let table_arr_id = extract_obj_ref_id(&fields, "table").filter(|id| *id != 0)?;
@@ -496,7 +514,7 @@ fn extract_hash_set(
     let map_id = extract_obj_ref_id(&fields, "map").filter(|id| *id != 0)?;
 
     let map_raw = Engine::read_instance_public(hfile, map_id)?;
-    let page = extract_hash_map(hfile, &map_raw, offset, limit, false, skip_index)?;
+    let page = extract_hash_map(hfile, &map_raw, offset, limit, MapKind::Standard, skip_index)?;
 
     // Convert map entries to set entries (keys only)
     let entries = page
