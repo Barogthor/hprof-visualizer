@@ -9,20 +9,21 @@ mod chain_walker;
 mod skip_index;
 
 use hprof_parser::{
-    HprofFile, ObjectArrayMeta, RawInstance, PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE, PRIM_TYPE_CHAR,
-    PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT, PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_SHORT,
+    HprofFile, ObjectArrayMeta, PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE, PRIM_TYPE_CHAR,
+    PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT, PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_SHORT, RawInstance,
 };
 
 use crate::engine::{CollectionPage, EntryInfo, FieldValue};
 use crate::engine_impl::Engine;
-use crate::field_utils::{
-    extract_int, extract_obj_ref_id, field_value,
-    find_collection_size,
-};
+use crate::field_utils::{extract_int, extract_obj_ref_id, find_collection_size};
 use crate::resolver::decode_fields;
 
 pub(crate) use background_walker::{
     MAX_WALKERS, WalkMessage, WalkerHandle, walk_collection_background,
+};
+use chain_walker::{
+    seek_to_checkpoint_node, walk_hashmap_chain,
+    walk_linked_list_chain,
 };
 use skip_index::SkipCheckpoint;
 pub(crate) use skip_index::{SKIP_INTERVAL, SkipIndex};
@@ -238,7 +239,6 @@ fn extract_hash_map(
     let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
     let val_field_name = map_kind.val_field_name();
-
     let total = find_collection_size(&fields)?;
     let table_arr_id = extract_obj_ref_id(&fields, "table").filter(|id| *id != 0)?;
     let (_class_id, table_elements) = hfile.find_object_array(table_arr_id)?;
@@ -273,17 +273,7 @@ fn extract_hash_map(
         }
     }
 
-    // Batch pre-resolve uncached table head node IDs
-    // (Story 11.6 Task 2.1)
-    let uncached_heads: Vec<u64> = table_elements[start_slot..]
-        .iter()
-        .copied()
-        .filter(|&id| id != 0 && !hfile.index.contains_offset(&id))
-        .collect();
-    if uncached_heads.len() >= BATCH_THRESHOLD {
-        let batch = hfile.batch_find_instances(&uncached_heads);
-        hfile.index.insert_offset_batch(&batch.offsets);
-    }
+    preresolve_head_ids(hfile, &table_elements[start_slot..]);
 
     let adjusted_offset = offset - checkpoint_index;
     let target_count = adjusted_offset + limit;
@@ -297,25 +287,10 @@ fn extract_hash_map(
         }
         let mut node_id = slot_id;
 
-        // On the first slot of a checkpoint resume, walk
-        // the chain to find the checkpoint node
+        // Resume from checkpoint if needed
         if let Some(target) = resume_node_id.take() {
-            // Walk chain until we find the target node
-            while node_id != 0 && node_id != target {
-                if !visited.insert(node_id) {
-                    break;
-                }
-                if let Some(nr) = Engine::read_instance_public(hfile, node_id) {
-                    let nf =
-                        decode_fields(&nr, &hfile.index, hfile.id_size(), hfile.records_bytes());
-                    node_id = extract_obj_ref_id(&nf, "next").unwrap_or(0);
-                } else {
-                    node_id = 0;
-                }
-            }
+            node_id = seek_to_checkpoint_node(hfile, node_id, target, &mut visited);
             if node_id == 0 {
-                // Target node not found — fallback:
-                // reset and walk from beginning
                 return extract_hash_map_full(
                     hfile,
                     &table_elements,
@@ -326,71 +301,21 @@ fn extract_hash_map(
                     skip_index,
                 );
             }
-            // node_id is now the checkpoint node; proceed
-            // to collect from here (including this node)
         }
 
-        while node_id != 0 {
-            if !visited.insert(node_id) {
-                break; // cycle guard
-            }
-            if let Some(node_raw) = Engine::read_instance_public(hfile, node_id) {
-                // Record checkpoint before pushing entry
-                if let Some(si) = skip_index.as_deref_mut() {
-                    si.record(
-                        checkpoint_index + all_entries.len(),
-                        SkipCheckpoint::HashMapSlot {
-                            slot_index: current_slot,
-                            node_id,
-                        },
-                    );
-                }
+        let chain = walk_hashmap_chain(
+            hfile,
+            node_id,
+            current_slot,
+            val_field_name,
+            &mut visited,
+            skip_index.as_deref_mut(),
+            checkpoint_index,
+            all_entries.len(),
+            target_count,
+        );
+        all_entries.extend(chain);
 
-                let node_fields = decode_fields(
-                    &node_raw,
-                    &hfile.index,
-                    hfile.id_size(),
-                    hfile.records_bytes(),
-                );
-                let key = field_value(&node_fields, "key")
-                    .unwrap_or(FieldValue::Null);
-                if matches!(key, FieldValue::Null) {
-                    dbg_log!(
-                        "extract_hash_map: node 0x{:X} \
-                         missing 'key'",
-                        node_id
-                    );
-                }
-                let value =
-                    field_value(&node_fields, val_field_name)
-                        .unwrap_or(FieldValue::Null);
-                if matches!(value, FieldValue::Null) {
-                    dbg_log!(
-                        "extract_hash_map: node 0x{:X} \
-                         missing '{}'",
-                        node_id,
-                        val_field_name
-                    );
-                }
-                let next_opt =
-                    extract_obj_ref_id(&node_fields, "next");
-                if next_opt.is_none() {
-                    dbg_log!(
-                        "extract_hash_map: node 0x{:X} \
-                         missing 'next'",
-                        node_id
-                    );
-                }
-                let next_id = next_opt.unwrap_or(0);
-                all_entries.push((key, value));
-                node_id = next_id;
-            } else {
-                break;
-            }
-            if all_entries.len() >= target_count {
-                break;
-            }
-        }
         if all_entries.len() >= target_count {
             break;
         }
@@ -402,25 +327,7 @@ fn extract_hash_map(
         si.mark_complete();
     }
 
-    // Batch pre-resolve uncached key/value object IDs
-    // for the visible page window (Story 11.6 Task 3.1)
-    let kv_start = adjusted_offset;
-    let kv_end = (adjusted_offset + limit).min(all_entries.len());
-    if kv_start < kv_end {
-        let obj_ids: Vec<u64> = all_entries[kv_start..kv_end]
-            .iter()
-            .flat_map(|(k, v)| [k, v])
-            .filter_map(|fv| match fv {
-                FieldValue::ObjectRef { id, .. } if *id != 0 => Some(*id),
-                _ => None,
-            })
-            .filter(|id| !hfile.index.contains_offset(id))
-            .collect();
-        if !obj_ids.is_empty() {
-            let batch = hfile.batch_find_instances(&obj_ids);
-            hfile.index.insert_offset_batch(&batch.offsets);
-        }
-    }
+    preresolve_kv_page(hfile, &all_entries, adjusted_offset, limit);
 
     paginate_kv_entries(
         &all_entries,
@@ -442,17 +349,7 @@ fn extract_hash_map_full(
     val_field_name: &str,
     mut skip_index: Option<&mut SkipIndex>,
 ) -> Option<CollectionPage> {
-    // Batch pre-resolve uncached table head node IDs
-    // (Story 11.6 Task 2.1)
-    let uncached_heads: Vec<u64> = table_elements
-        .iter()
-        .copied()
-        .filter(|&id| id != 0 && !hfile.index.contains_offset(&id))
-        .collect();
-    if uncached_heads.len() >= BATCH_THRESHOLD {
-        let batch = hfile.batch_find_instances(&uncached_heads);
-        hfile.index.insert_offset_batch(&batch.offsets);
-    }
+    preresolve_head_ids(hfile, table_elements);
 
     let target_count = offset + limit;
     let mut all_entries: Vec<(FieldValue, FieldValue)> = Vec::new();
@@ -462,66 +359,18 @@ fn extract_hash_map_full(
         if slot_id == 0 {
             continue;
         }
-        let mut node_id = slot_id;
-        while node_id != 0 {
-            if !visited.insert(node_id) {
-                break;
-            }
-            if let Some(node_raw) = Engine::read_instance_public(hfile, node_id) {
-                if let Some(si) = skip_index.as_deref_mut() {
-                    si.record(
-                        all_entries.len(),
-                        SkipCheckpoint::HashMapSlot {
-                            slot_index: current_slot,
-                            node_id,
-                        },
-                    );
-                }
-                let node_fields = decode_fields(
-                    &node_raw,
-                    &hfile.index,
-                    hfile.id_size(),
-                    hfile.records_bytes(),
-                );
-                let key = field_value(&node_fields, "key")
-                    .unwrap_or(FieldValue::Null);
-                if matches!(key, FieldValue::Null) {
-                    dbg_log!(
-                        "extract_hash_map: node 0x{:X} \
-                         missing 'key'",
-                        node_id
-                    );
-                }
-                let value =
-                    field_value(&node_fields, val_field_name)
-                        .unwrap_or(FieldValue::Null);
-                if matches!(value, FieldValue::Null) {
-                    dbg_log!(
-                        "extract_hash_map: node 0x{:X} \
-                         missing '{}'",
-                        node_id,
-                        val_field_name
-                    );
-                }
-                let next_opt =
-                    extract_obj_ref_id(&node_fields, "next");
-                if next_opt.is_none() {
-                    dbg_log!(
-                        "extract_hash_map: node 0x{:X} \
-                         missing 'next'",
-                        node_id
-                    );
-                }
-                let next_id = next_opt.unwrap_or(0);
-                all_entries.push((key, value));
-                node_id = next_id;
-            } else {
-                break;
-            }
-            if all_entries.len() >= target_count {
-                break;
-            }
-        }
+        let chain = walk_hashmap_chain(
+            hfile,
+            slot_id,
+            current_slot,
+            val_field_name,
+            &mut visited,
+            skip_index.as_deref_mut(),
+            0,
+            all_entries.len(),
+            target_count,
+        );
+        all_entries.extend(chain);
         if all_entries.len() >= target_count {
             break;
         }
@@ -533,27 +382,51 @@ fn extract_hash_map_full(
         si.mark_complete();
     }
 
-    // Batch pre-resolve uncached key/value object IDs
-    // for the visible page window (Story 11.6 Task 3.1)
-    let page_start = offset;
-    let page_end = (offset + limit).min(all_entries.len());
-    if page_start < page_end {
-        let obj_ids: Vec<u64> = all_entries[page_start..page_end]
-            .iter()
-            .flat_map(|(k, v)| [k, v])
-            .filter_map(|fv| match fv {
-                FieldValue::ObjectRef { id, .. } if *id != 0 => Some(*id),
-                _ => None,
-            })
-            .filter(|id| !hfile.index.contains_offset(id))
-            .collect();
-        if !obj_ids.is_empty() {
-            let batch = hfile.batch_find_instances(&obj_ids);
-            hfile.index.insert_offset_batch(&batch.offsets);
-        }
-    }
-
+    preresolve_kv_page(hfile, &all_entries, offset, limit);
     paginate_kv_entries(&all_entries, total, offset, limit, 0)
+}
+
+/// Batch pre-resolves uncached table head node IDs
+/// when the number of uncached heads exceeds
+/// [`BATCH_THRESHOLD`].
+fn preresolve_head_ids(hfile: &HprofFile, table_slice: &[u64]) {
+    let uncached: Vec<u64> = table_slice
+        .iter()
+        .copied()
+        .filter(|&id| id != 0 && !hfile.index.contains_offset(&id))
+        .collect();
+    if uncached.len() >= BATCH_THRESHOLD {
+        let batch = hfile.batch_find_instances(&uncached);
+        hfile.index.insert_offset_batch(&batch.offsets);
+    }
+}
+
+/// Batch pre-resolves uncached key/value object IDs
+/// for the visible page window.
+fn preresolve_kv_page(
+    hfile: &HprofFile,
+    entries: &[(FieldValue, FieldValue)],
+    adjusted_offset: usize,
+    limit: usize,
+) {
+    let start = adjusted_offset;
+    let end = (adjusted_offset + limit).min(entries.len());
+    if start >= end {
+        return;
+    }
+    let obj_ids: Vec<u64> = entries[start..end]
+        .iter()
+        .flat_map(|(k, v)| [k, v])
+        .filter_map(|fv| match fv {
+            FieldValue::ObjectRef { id, .. } if *id != 0 => Some(*id),
+            _ => None,
+        })
+        .filter(|id| !hfile.index.contains_offset(id))
+        .collect();
+    if !obj_ids.is_empty() {
+        let batch = hfile.batch_find_instances(&obj_ids);
+        hfile.index.insert_offset_batch(&batch.offsets);
+    }
 }
 
 /// HashSet delegates to its backing HashMap `map` field.
@@ -569,7 +442,14 @@ fn extract_hash_set(
     let map_id = extract_obj_ref_id(&fields, "map").filter(|id| *id != 0)?;
 
     let map_raw = Engine::read_instance_public(hfile, map_id)?;
-    let page = extract_hash_map(hfile, &map_raw, offset, limit, MapKind::Standard, skip_index)?;
+    let page = extract_hash_map(
+        hfile,
+        &map_raw,
+        offset,
+        limit,
+        MapKind::Standard,
+        skip_index,
+    )?;
 
     // Convert map entries to set entries (keys only)
     let entries = page
@@ -603,19 +483,29 @@ fn extract_linked_list(
     limit: usize,
     mut skip_index: Option<&mut SkipIndex>,
 ) -> Option<CollectionPage> {
-    let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+    let fields = decode_fields(
+        raw, &hfile.index,
+        hfile.id_size(), hfile.records_bytes(),
+    );
 
-    let total = extract_int(&fields, "size").map(|v| v.max(0) as u64)?;
-    let mut node_id = extract_obj_ref_id(&fields, "first").unwrap_or(0);
+    let total = extract_int(&fields, "size")
+        .map(|v| v.max(0) as u64)?;
+    let mut node_id = extract_obj_ref_id(
+        &fields, "first",
+    )
+    .unwrap_or(0);
 
     // Determine start position via skip-index checkpoint
     let mut checkpoint_index: usize = 0;
     if let Some(si) = skip_index.as_deref()
         && offset > 0
-        && let Some((ci, cp)) = si.nearest_before(offset)
+        && let Some((ci, cp)) =
+            si.nearest_before(offset)
     {
         match cp {
-            SkipCheckpoint::LinkedListNode { node_id: cp_node } => {
+            SkipCheckpoint::LinkedListNode {
+                node_id: cp_node,
+            } => {
                 node_id = *cp_node;
                 checkpoint_index = ci;
             }
@@ -631,82 +521,56 @@ fn extract_linked_list(
 
     let adjusted_offset = offset - checkpoint_index;
     let target_count = adjusted_offset + limit;
-    let max_iter = (total as usize).saturating_sub(checkpoint_index);
-    let mut items: Vec<FieldValue> = Vec::new();
-    let mut visited = std::collections::HashSet::new();
-    let mut iterations: usize = 0;
+    let max_iter =
+        (total as usize).saturating_sub(checkpoint_index);
+    let mut visited =
+        std::collections::HashSet::new();
 
-    while node_id != 0 && items.len() < target_count {
-        if iterations >= max_iter {
-            break; // max iterations guard (Task 3.4)
-        }
-        if !visited.insert(node_id) {
-            break; // cycle guard
-        }
-        if let Some(node_raw) = Engine::read_instance_public(hfile, node_id) {
-            // Record checkpoint before pushing item
-            if let Some(si) = skip_index.as_deref_mut() {
-                si.record(
-                    checkpoint_index + items.len(),
-                    SkipCheckpoint::LinkedListNode { node_id },
-                );
-            }
+    let (items, final_node_id) =
+        walk_linked_list_chain(
+            hfile,
+            node_id,
+            &mut visited,
+            skip_index.as_deref_mut(),
+            checkpoint_index,
+            target_count,
+            max_iter,
+        );
 
-            let node_fields = decode_fields(
-                &node_raw,
-                &hfile.index,
-                hfile.id_size(),
-                hfile.records_bytes(),
-            );
-            let item = field_value(&node_fields, "item")
-                .unwrap_or(FieldValue::Null);
-            if matches!(item, FieldValue::Null) {
-                dbg_log!(
-                    "extract_linked_list: node 0x{:X} \
-                     missing 'item'",
-                    node_id
-                );
-            }
-            items.push(item);
-            let next_opt =
-                extract_obj_ref_id(&node_fields, "next");
-            if next_opt.is_none() {
-                dbg_log!(
-                    "extract_linked_list: node 0x{:X} \
-                     missing 'next'",
-                    node_id
-                );
-            }
-            node_id = next_opt.unwrap_or(0);
-        } else {
-            break;
-        }
-        iterations += 1;
-    }
-
-    // Mark complete if we reached the end of the chain
-    if node_id == 0
+    // Mark complete if chain ended
+    if final_node_id == 0
         && let Some(si) = skip_index
     {
         si.mark_complete();
     }
 
-    // Batch pre-resolve uncached item object IDs for
-    // the visible page window (Story 11.6 Task 3.2)
-    let clamped_offset = (adjusted_offset as u64).min(total) as usize;
-    let ll_end = (clamped_offset + limit).min(items.len());
+    // Batch pre-resolve uncached item object IDs
+    let clamped_offset =
+        (adjusted_offset as u64).min(total) as usize;
+    let ll_end =
+        (clamped_offset + limit).min(items.len());
     if clamped_offset < ll_end {
-        let obj_ids: Vec<u64> = items[clamped_offset..ll_end]
-            .iter()
-            .filter_map(|fv| match fv {
-                FieldValue::ObjectRef { id, .. } if *id != 0 => Some(*id),
-                _ => None,
-            })
-            .filter(|id| !hfile.index.contains_offset(id))
-            .collect();
+        let obj_ids: Vec<u64> =
+            items[clamped_offset..ll_end]
+                .iter()
+                .filter_map(|fv| match fv {
+                    FieldValue::ObjectRef { id, .. }
+                        if *id != 0 =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .filter(|id| {
+                    !hfile.index.contains_offset(id)
+                })
+                .collect();
         if !obj_ids.is_empty() {
-            let batch = hfile.batch_find_instances(&obj_ids);
-            hfile.index.insert_offset_batch(&batch.offsets);
+            let batch =
+                hfile.batch_find_instances(&obj_ids);
+            hfile
+                .index
+                .insert_offset_batch(&batch.offsets);
         }
     }
 
@@ -716,12 +580,16 @@ fn extract_linked_list(
         .take(limit)
         .enumerate()
         .map(|(i, value)| EntryInfo {
-            index: checkpoint_index + clamped_offset + i,
+            index: checkpoint_index
+                + clamped_offset
+                + i,
             key: None,
             value,
         })
         .collect();
-    let actual_end = checkpoint_index + clamped_offset + page_items.len();
+    let actual_end = checkpoint_index
+        + clamped_offset
+        + page_items.len();
 
     Some(CollectionPage {
         entries: page_items,
