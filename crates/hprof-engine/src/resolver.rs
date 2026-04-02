@@ -7,7 +7,11 @@
 use std::io::Cursor;
 
 use byteorder::{BigEndian, ReadBytesExt};
-use hprof_parser::{IdSize, PreciseIndex, RawInstance, read_id};
+use hprof_parser::{
+    IdSize, PreciseIndex, RawInstance, read_id, PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE,
+    PRIM_TYPE_CHAR, PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT, PRIM_TYPE_INT, PRIM_TYPE_LONG,
+    PRIM_TYPE_OBJECT_REF, PRIM_TYPE_SHORT,
+};
 
 use crate::engine::{FieldInfo, FieldValue};
 
@@ -100,7 +104,7 @@ fn read_field_value(
     id_size: IdSize,
 ) -> Option<FieldValue> {
     match type_code {
-        2 => {
+        PRIM_TYPE_OBJECT_REF => {
             let id = read_id(cursor, id_size).ok()?;
             Some(if id == 0 {
                 FieldValue::Null
@@ -113,18 +117,18 @@ fn read_field_value(
                 }
             })
         }
-        4 => Some(FieldValue::Bool(cursor.read_u8().ok()? != 0)),
-        5 => {
+        PRIM_TYPE_BOOLEAN => Some(FieldValue::Bool(cursor.read_u8().ok()? != 0)),
+        PRIM_TYPE_CHAR => {
             let code = cursor.read_u16::<BigEndian>().ok()?;
             let ch = char::from_u32(code as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
             Some(FieldValue::Char(ch))
         }
-        6 => Some(FieldValue::Float(cursor.read_f32::<BigEndian>().ok()?)),
-        7 => Some(FieldValue::Double(cursor.read_f64::<BigEndian>().ok()?)),
-        8 => Some(FieldValue::Byte(cursor.read_i8().ok()?)),
-        9 => Some(FieldValue::Short(cursor.read_i16::<BigEndian>().ok()?)),
-        10 => Some(FieldValue::Int(cursor.read_i32::<BigEndian>().ok()?)),
-        11 => Some(FieldValue::Long(cursor.read_i64::<BigEndian>().ok()?)),
+        PRIM_TYPE_FLOAT => Some(FieldValue::Float(cursor.read_f32::<BigEndian>().ok()?)),
+        PRIM_TYPE_DOUBLE => Some(FieldValue::Double(cursor.read_f64::<BigEndian>().ok()?)),
+        PRIM_TYPE_BYTE => Some(FieldValue::Byte(cursor.read_i8().ok()?)),
+        PRIM_TYPE_SHORT => Some(FieldValue::Short(cursor.read_i16::<BigEndian>().ok()?)),
+        PRIM_TYPE_INT => Some(FieldValue::Int(cursor.read_i32::<BigEndian>().ok()?)),
+        PRIM_TYPE_LONG => Some(FieldValue::Long(cursor.read_i64::<BigEndian>().ok()?)),
         _ => None,
     }
 }
