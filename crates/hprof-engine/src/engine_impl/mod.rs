@@ -174,17 +174,6 @@ impl Engine {
         Self::read_instance(hfile, obj_id)
     }
 
-    /// Resolves a `java.lang.String` object to its content.
-    ///
-    /// Accessible to sibling modules (pagination).
-    pub(crate) fn resolve_string_static(hfile: &HprofFile, object_id: u64) -> Option<String> {
-        let raw = Self::read_instance(hfile, object_id)?;
-        let fields = crate::resolver::decode_fields(&raw, hfile);
-        let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
-        let (elem_type, bytes) = hfile.find_prim_array(value_id)?;
-        Some(decode_prim_array_as_string(elem_type, &bytes))
-    }
-
     /// Reads an instance by offset if available, falling back to
     /// `find_instance`.
     fn read_instance(hfile: &HprofFile, obj_id: u64) -> Option<RawInstance> {
@@ -198,17 +187,6 @@ impl Engine {
             return Some(raw);
         }
         None
-    }
-
-    /// Reads a primitive array by offset if available, falling back to
-    /// `find_prim_array`.
-    fn read_prim_array(hfile: &HprofFile, arr_id: u64) -> Option<(u8, Vec<u8>)> {
-        if let Some(off) = hfile.index.get_offset(arr_id)
-            && let Some(r) = hfile.read_prim_array_at_offset(off)
-        {
-            return Some(r);
-        }
-        hfile.find_prim_array(arr_id)
     }
 }
 

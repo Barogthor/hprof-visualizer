@@ -14,8 +14,9 @@ use hprof_parser::{
 use crate::hprof_accessor::HprofAccessor;
 
 use crate::engine::FieldValue;
-use crate::engine_impl::Engine;
-use crate::field_utils::{field_value, find_collection_size};
+use crate::field_utils::{
+    extract_obj_ref_id, field_value, find_collection_size,
+};
 
 /// Resolved metadata for an object reference.
 pub(crate) struct ObjectMetadata {
@@ -89,8 +90,21 @@ pub(crate) fn resolve_inline_value(
     object_id: u64,
 ) -> Option<String> {
     if class_name == "java.lang.String" {
-        let s = Engine::resolve_string_static(hfile, object_id)?;
-        return Some(format!("\"{}\"", truncate_inline(s)));
+        let raw = hfile.read_instance(object_id)?;
+        let fields =
+            crate::resolver::decode_fields(&raw, hfile);
+        let value_id =
+            extract_obj_ref_id(&fields, "value")
+                .filter(|id| *id != 0)?;
+        let (elem_type, bytes) =
+            hfile.find_prim_array(value_id)?;
+        let s = decode_prim_array_as_string(
+            elem_type, &bytes,
+        );
+        return Some(format!(
+            "\"{}\"",
+            truncate_inline(s)
+        ));
     }
     if !matches!(
         class_name,
@@ -105,7 +119,7 @@ pub(crate) fn resolve_inline_value(
     ) {
         return None;
     }
-    let raw = Engine::read_instance_public(hfile, object_id)?;
+    let raw = hfile.read_instance(object_id)?;
     let fields = crate::resolver::decode_fields(&raw, hfile);
     field_value(&fields, "value").map(|v| match &v {
         FieldValue::Bool(b) => b.to_string(),
@@ -164,12 +178,10 @@ pub(crate) fn decode_prim_array_as_string(elem_type: u8, bytes: &[u8]) -> String
 /// 4. Fallback -> `Object` with no extra info
 pub(crate) fn resolve_object_metadata(hfile: &HprofFile, object_id: u64) -> ObjectMetadata {
     // 1. Instance
-    if let Some(raw) = Engine::read_instance_public(hfile, object_id) {
+    if let Some(raw) = hfile.read_instance(object_id) {
         let class_name = hfile
-            .index
-            .class_names_by_id
-            .get(&raw.class_object_id)
-            .cloned()
+            .class_name(raw.class_object_id)
+            .map(|s| s.to_string())
             .unwrap_or_else(|| "Object".to_string());
         let entry_count = collection_entry_count(&raw, hfile);
         let inline_value = resolve_inline_value(&class_name, hfile, object_id);
