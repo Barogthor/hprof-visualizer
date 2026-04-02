@@ -8,9 +8,9 @@ use std::io::Cursor;
 
 use byteorder::{BigEndian, ReadBytesExt};
 use hprof_parser::{
-    IdSize, PreciseIndex, RawInstance, read_id, PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE,
-    PRIM_TYPE_CHAR, PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT, PRIM_TYPE_INT, PRIM_TYPE_LONG,
-    PRIM_TYPE_OBJECT_REF, PRIM_TYPE_SHORT,
+    IdSize, PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE, PRIM_TYPE_CHAR, PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT,
+    PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_OBJECT_REF, PRIM_TYPE_SHORT, PreciseIndex,
+    RawInstance, read_id,
 };
 
 use crate::engine::{FieldInfo, FieldValue};

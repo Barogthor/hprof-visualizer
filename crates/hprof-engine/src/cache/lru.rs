@@ -67,7 +67,10 @@ impl ObjectCache {
     /// Evicts the least recently used entry, returning
     /// its precomputed size in bytes, or `None` if empty.
     pub fn evict_lru(&self) -> Option<usize> {
-        self.0.lock_or_recover().pop_lru().map(|(_, (_, size))| size)
+        self.0
+            .lock_or_recover()
+            .pop_lru()
+            .map(|(_, (_, size))| size)
     }
 
     /// Returns `true` if the cache contains no entries.

@@ -2170,15 +2170,11 @@ mod lru_eviction_tests {
             let mut guard = engine.skip_indexes.lock_or_recover();
             guard.insert(
                 0xAAA,
-                crate::pagination::SkipIndex::new(
-                    crate::pagination::SKIP_INTERVAL,
-                ),
+                crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
             );
             guard.insert(
                 0xBBB,
-                crate::pagination::SkipIndex::new(
-                    crate::pagination::SKIP_INTERVAL,
-                ),
+                crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
             );
         }
 
@@ -2186,9 +2182,7 @@ mod lru_eviction_tests {
         assert_eq!(before, 2);
 
         // Triggers memory pressure and eviction path.
-        engine
-            .expand_object(0xAAA)
-            .expect("expand must succeed");
+        engine.expand_object(0xAAA).expect("expand must succeed");
 
         let after = engine.skip_indexes.lock_or_recover().len();
         assert!(
