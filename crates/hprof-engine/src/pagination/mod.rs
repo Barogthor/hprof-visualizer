@@ -21,10 +21,7 @@ use crate::resolver::decode_fields;
 pub(crate) use background_walker::{
     MAX_WALKERS, WalkMessage, WalkerHandle, walk_collection_background,
 };
-use chain_walker::{
-    seek_to_checkpoint_node, walk_hashmap_chain,
-    walk_linked_list_chain,
-};
+use chain_walker::{seek_to_checkpoint_node, walk_hashmap_chain, walk_linked_list_chain};
 use skip_index::SkipCheckpoint;
 pub(crate) use skip_index::{SKIP_INTERVAL, SkipIndex};
 
@@ -483,29 +480,19 @@ fn extract_linked_list(
     limit: usize,
     mut skip_index: Option<&mut SkipIndex>,
 ) -> Option<CollectionPage> {
-    let fields = decode_fields(
-        raw, &hfile.index,
-        hfile.id_size(), hfile.records_bytes(),
-    );
+    let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
 
-    let total = extract_int(&fields, "size")
-        .map(|v| v.max(0) as u64)?;
-    let mut node_id = extract_obj_ref_id(
-        &fields, "first",
-    )
-    .unwrap_or(0);
+    let total = extract_int(&fields, "size").map(|v| v.max(0) as u64)?;
+    let mut node_id = extract_obj_ref_id(&fields, "first").unwrap_or(0);
 
     // Determine start position via skip-index checkpoint
     let mut checkpoint_index: usize = 0;
     if let Some(si) = skip_index.as_deref()
         && offset > 0
-        && let Some((ci, cp)) =
-            si.nearest_before(offset)
+        && let Some((ci, cp)) = si.nearest_before(offset)
     {
         match cp {
-            SkipCheckpoint::LinkedListNode {
-                node_id: cp_node,
-            } => {
+            SkipCheckpoint::LinkedListNode { node_id: cp_node } => {
                 node_id = *cp_node;
                 checkpoint_index = ci;
             }
@@ -521,21 +508,18 @@ fn extract_linked_list(
 
     let adjusted_offset = offset - checkpoint_index;
     let target_count = adjusted_offset + limit;
-    let max_iter =
-        (total as usize).saturating_sub(checkpoint_index);
-    let mut visited =
-        std::collections::HashSet::new();
+    let max_iter = (total as usize).saturating_sub(checkpoint_index);
+    let mut visited = std::collections::HashSet::new();
 
-    let (items, final_node_id) =
-        walk_linked_list_chain(
-            hfile,
-            node_id,
-            &mut visited,
-            skip_index.as_deref_mut(),
-            checkpoint_index,
-            target_count,
-            max_iter,
-        );
+    let (items, final_node_id) = walk_linked_list_chain(
+        hfile,
+        node_id,
+        &mut visited,
+        skip_index.as_deref_mut(),
+        checkpoint_index,
+        target_count,
+        max_iter,
+    );
 
     // Mark complete if chain ended
     if final_node_id == 0
@@ -545,32 +529,20 @@ fn extract_linked_list(
     }
 
     // Batch pre-resolve uncached item object IDs
-    let clamped_offset =
-        (adjusted_offset as u64).min(total) as usize;
-    let ll_end =
-        (clamped_offset + limit).min(items.len());
+    let clamped_offset = (adjusted_offset as u64).min(total) as usize;
+    let ll_end = (clamped_offset + limit).min(items.len());
     if clamped_offset < ll_end {
-        let obj_ids: Vec<u64> =
-            items[clamped_offset..ll_end]
-                .iter()
-                .filter_map(|fv| match fv {
-                    FieldValue::ObjectRef { id, .. }
-                        if *id != 0 =>
-                    {
-                        Some(*id)
-                    }
-                    _ => None,
-                })
-                .filter(|id| {
-                    !hfile.index.contains_offset(id)
-                })
-                .collect();
+        let obj_ids: Vec<u64> = items[clamped_offset..ll_end]
+            .iter()
+            .filter_map(|fv| match fv {
+                FieldValue::ObjectRef { id, .. } if *id != 0 => Some(*id),
+                _ => None,
+            })
+            .filter(|id| !hfile.index.contains_offset(id))
+            .collect();
         if !obj_ids.is_empty() {
-            let batch =
-                hfile.batch_find_instances(&obj_ids);
-            hfile
-                .index
-                .insert_offset_batch(&batch.offsets);
+            let batch = hfile.batch_find_instances(&obj_ids);
+            hfile.index.insert_offset_batch(&batch.offsets);
         }
     }
 
@@ -580,16 +552,12 @@ fn extract_linked_list(
         .take(limit)
         .enumerate()
         .map(|(i, value)| EntryInfo {
-            index: checkpoint_index
-                + clamped_offset
-                + i,
+            index: checkpoint_index + clamped_offset + i,
             key: None,
             value,
         })
         .collect();
-    let actual_end = checkpoint_index
-        + clamped_offset
-        + page_items.len();
+    let actual_end = checkpoint_index + clamped_offset + page_items.len();
 
     Some(CollectionPage {
         entries: page_items,
@@ -713,56 +681,12 @@ fn id_to_field_value(id: u64, hfile: &HprofFile) -> FieldValue {
     if id == 0 {
         return FieldValue::Null;
     }
-    // Try instance first (covers all regular objects and collections).
-    if let Some(raw) = Engine::read_instance_public(hfile, id) {
-        let class_name = hfile
-            .index
-            .class_names_by_id
-            .get(&raw.class_object_id)
-            .cloned()
-            .unwrap_or_else(|| "Object".to_string());
-        dbg_log!("id_to_field_value(0x{:X}): class={:?}", id, class_name);
-        let entry_count = crate::engine_impl::collection_entry_count(
-            &raw,
-            &hfile.index,
-            hfile.id_size(),
-            hfile.records_bytes(),
-        );
-        let inline_value = crate::engine_impl::resolve_inline_value(&class_name, hfile, id);
-        return FieldValue::ObjectRef {
-            id,
-            class_name,
-            entry_count,
-            inline_value,
-        };
-    }
-    // Try Object[] array (metadata only — no element read).
-    if let Some(meta) = hfile.find_object_array_meta(id) {
-        return FieldValue::ObjectRef {
-            id,
-            class_name: "Object[]".to_string(),
-            entry_count: Some(meta.num_elements as u64),
-            inline_value: None,
-        };
-    }
-    // Try primitive array.
-    if let Some((etype, bytes)) = hfile.find_prim_array(id) {
-        let type_name = crate::engine_impl::prim_array_type_name(etype);
-        let esz = crate::engine_impl::field_byte_size(etype, hfile.id_size());
-        let cnt = if esz > 0 { bytes.len() / esz } else { 0 };
-        return FieldValue::ObjectRef {
-            id,
-            class_name: format!("{type_name}[]"),
-            entry_count: Some(cnt as u64),
-            inline_value: None,
-        };
-    }
-    // Unknown ID.
+    let meta = crate::engine_impl::resolve_object_metadata(hfile, id);
     FieldValue::ObjectRef {
         id,
-        class_name: "Object".to_string(),
-        entry_count: None,
-        inline_value: None,
+        class_name: meta.class_name,
+        entry_count: meta.entry_count,
+        inline_value: meta.inline_value,
     }
 }
 
