@@ -942,6 +942,9 @@ mod collection_tests {
         ) -> Box<dyn Iterator<Item = (&u32, &hprof_parser::HprofThread)> + '_> {
             Box::new(std::iter::empty())
         }
+        fn thread_by_serial(&self, _: u32) -> Option<&hprof_parser::HprofThread> {
+            None
+        }
         fn thread_object_id(&self, _: u32) -> Option<u64> {
             None
         }

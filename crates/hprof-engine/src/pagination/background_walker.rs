@@ -369,11 +369,11 @@ mod tests {
     use hprof_parser::{HprofFile, HprofTestBuilder};
     use std::io::Write;
 
-    fn hfile_from_bytes(bytes: &[u8]) -> HprofFile {
+    fn hfile_from_bytes(bytes: &[u8]) -> Arc<HprofFile> {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         tmp.write_all(bytes).unwrap();
         tmp.flush().unwrap();
-        HprofFile::from_path(tmp.path()).unwrap()
+        Arc::new(HprofFile::from_path(tmp.path()).unwrap())
     }
 
     // -- Task 1 tests --
@@ -609,17 +609,12 @@ mod tests {
 
     /// Runs walk_collection_background and returns
     /// all messages + final progress.
-    fn run_walk(hfile: &HprofFile, collection_id: u64) -> (Vec<WalkMessage>, usize) {
+    fn run_walk(hfile: &Arc<HprofFile>, collection_id: u64) -> (Vec<WalkMessage>, usize) {
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
-        let hfile_arc: Arc<dyn HprofAccessor + Send + Sync> = unsafe {
-            // SAFETY: HprofFile is behind an Arc in
-            // prod; in tests we create a fake Arc
-            // that shares the lifetime. The walk
-            // function only reads from hfile.
-            Arc::from_raw(hfile as *const HprofFile as *const (dyn HprofAccessor + Send + Sync))
-        };
+        let hfile_arc: Arc<dyn HprofAccessor + Send + Sync> =
+            Arc::clone(hfile) as Arc<dyn HprofAccessor + Send + Sync>;
         walk_collection_background(
             Arc::clone(&hfile_arc),
             collection_id,
@@ -627,8 +622,6 @@ mod tests {
             Arc::clone(&progress),
             cancel,
         );
-        // Prevent double-free: forget the Arc
-        std::mem::forget(hfile_arc);
         let mut msgs = Vec::new();
         while let Ok(msg) = rx.recv() {
             msgs.push(msg);
@@ -685,9 +678,8 @@ mod tests {
         let progress = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(true)); // pre-cancel
 
-        let hfile_arc: Arc<dyn HprofAccessor + Send + Sync> = unsafe {
-            Arc::from_raw(&hfile as *const HprofFile as *const (dyn HprofAccessor + Send + Sync))
-        };
+        let hfile_arc: Arc<dyn HprofAccessor + Send + Sync> =
+            Arc::clone(&hfile) as Arc<dyn HprofAccessor + Send + Sync>;
         let hfile_for_thread = Arc::clone(&hfile_arc);
         let progress_clone = Arc::clone(&progress);
         let cancel_clone = Arc::clone(&cancel);
@@ -696,7 +688,6 @@ mod tests {
             walk_collection_background(hfile_for_thread, 0x100, tx, progress_clone, cancel_clone);
         });
         jh.join().unwrap();
-        std::mem::forget(hfile_arc);
 
         let mut msgs = Vec::new();
         while let Ok(msg) = rx.recv() {
@@ -755,7 +746,7 @@ mod tests {
 
         // Full sequential walk (ground truth)
         let full = super::super::get_page(
-            &hfile,
+            hfile.as_ref(),
             0x100,
             super::super::PaginationContext::new(0, 200, None),
         )
@@ -775,7 +766,7 @@ mod tests {
         // Paginate WITH skip-index from
         // checkpoint 100
         let resumed = super::super::get_page(
-            &hfile,
+            hfile.as_ref(),
             0x100,
             super::super::PaginationContext::new(100, 100, Some(&mut si)),
         )

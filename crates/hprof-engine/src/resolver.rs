@@ -52,7 +52,7 @@ pub fn decode_fields(raw: &RawInstance, accessor: &dyn HprofAccessor) -> Vec<Fie
 }
 
 /// Collects `(name_string_id, field_type)` pairs from the full class
-/// hierarchy, superclass first.
+/// hierarchy, leaf class first.
 ///
 /// Uses an iterative walk with a visited set to guard against multi-node
 /// cycles in corrupted heap metadata (e.g. A → B → A).
@@ -189,6 +189,9 @@ mod tests {
             &self,
         ) -> Box<dyn Iterator<Item = (&u32, &hprof_parser::HprofThread)> + '_> {
             Box::new(std::iter::empty())
+        }
+        fn thread_by_serial(&self, _: u32) -> Option<&hprof_parser::HprofThread> {
+            None
         }
         fn thread_object_id(&self, _: u32) -> Option<u64> {
             None

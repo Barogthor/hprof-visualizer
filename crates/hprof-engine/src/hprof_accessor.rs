@@ -84,6 +84,9 @@ pub(crate) trait HprofAccessor {
     /// Returns an iterator over `(serial, thread)`.
     fn threads_iter(&self) -> Box<dyn Iterator<Item = (&u32, &HprofThread)> + '_>;
 
+    /// Returns thread metadata for `serial`.
+    fn thread_by_serial(&self, serial: u32) -> Option<&HprofThread>;
+
     /// Returns the heap object ID for a thread
     /// serial.
     fn thread_object_id(&self, serial: u32) -> Option<u64>;
@@ -189,6 +192,10 @@ impl HprofAccessor for HprofFile {
 
     fn threads_iter(&self) -> Box<dyn Iterator<Item = (&u32, &HprofThread)> + '_> {
         Box::new(self.index.threads.iter())
+    }
+
+    fn thread_by_serial(&self, serial: u32) -> Option<&HprofThread> {
+        self.index.threads.get(&serial)
     }
 
     fn thread_object_id(&self, serial: u32) -> Option<u64> {

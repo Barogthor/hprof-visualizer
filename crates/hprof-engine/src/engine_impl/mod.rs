@@ -238,11 +238,7 @@ impl Engine {
         if let Some(name) = self.field_name(name_string_id) {
             return name.to_string();
         }
-        self.hfile
-            .index
-            .strings
-            .get(&name_string_id)
-            .map(|sref| self.cached_resolve_string(sref).to_string())
+        self.resolve_hprof_string(name_string_id)
             .unwrap_or_else(|| format!("<unknown:{}>", name_string_id))
     }
 
@@ -468,23 +464,20 @@ impl ThreadNavigation for Engine {
     }
 
     fn select_thread(&self, thread_serial: u32) -> Option<ThreadInfo> {
-        self.threads_iter()
-            .find(|&(&s, _)| s == thread_serial)
-            .map(|(_, t)| {
-                let meta = self.thread_meta(t.thread_serial);
-                ThreadInfo {
-                    thread_serial: t.thread_serial,
-                    name: meta.name,
-                    state: meta.state,
-                }
-            })
+        self.thread_by_serial(thread_serial).map(|t| {
+            let meta = self.thread_meta(t.thread_serial);
+            ThreadInfo {
+                thread_serial: t.thread_serial,
+                name: meta.name,
+                state: meta.state,
+            }
+        })
     }
 
     fn get_stack_frames(&self, thread_serial: u32) -> Vec<FrameInfo> {
         let trace_serial = self
-            .threads_iter()
-            .find(|&(&s, _)| s == thread_serial)
-            .map(|(_, t)| t.stack_trace_serial);
+            .thread_by_serial(thread_serial)
+            .map(|t| t.stack_trace_serial);
         let Some(trace_serial) = trace_serial else {
             return vec![];
         };
@@ -823,6 +816,10 @@ impl HprofAccessor for Engine {
         Box::new(self.hfile.index.threads.iter())
     }
 
+    fn thread_by_serial(&self, serial: u32) -> Option<&hprof_parser::HprofThread> {
+        self.hfile.index.threads.get(&serial)
+    }
+
     fn thread_object_id(&self, serial: u32) -> Option<u64> {
         self.hfile.index.thread_object_ids.get(&serial).copied()
     }
@@ -856,7 +853,7 @@ impl HprofAccessor for Engine {
             .index
             .strings
             .get(&string_id)
-            .map(|sref| self.hfile.resolve_string(sref))
+            .map(|sref| self.cached_resolve_string(sref).to_string())
     }
 
     fn index_memory_size(&self) -> usize {
