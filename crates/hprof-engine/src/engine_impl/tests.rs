@@ -2160,6 +2160,42 @@ mod lru_eviction_tests {
             "MemoryCounter must not underflow to usize::MAX"
         );
     }
+
+    #[test]
+    fn expand_object_evicts_skip_indexes_under_memory_pressure() {
+        let engine = engine_two_objects(1);
+
+        // Seed skip-index map with multiple entries.
+        {
+            let mut guard = engine.skip_indexes.lock_or_recover();
+            guard.insert(
+                0xAAA,
+                crate::pagination::SkipIndex::new(
+                    crate::pagination::SKIP_INTERVAL,
+                ),
+            );
+            guard.insert(
+                0xBBB,
+                crate::pagination::SkipIndex::new(
+                    crate::pagination::SKIP_INTERVAL,
+                ),
+            );
+        }
+
+        let before = engine.skip_indexes.lock_or_recover().len();
+        assert_eq!(before, 2);
+
+        // Triggers memory pressure and eviction path.
+        engine
+            .expand_object(0xAAA)
+            .expect("expand must succeed");
+
+        let after = engine.skip_indexes.lock_or_recover().len();
+        assert!(
+            after < before,
+            "skip-index entries should be evicted under memory pressure"
+        );
+    }
 }
 
 /// AC6 E2E: budget_bytes flows through Engine::from_file →

@@ -785,7 +785,16 @@ impl NavigationEngine for Engine {
             if let Some(freed) = self.object_cache.evict_lru() {
                 let current = self.memory_counter.current();
                 self.memory_counter.subtract(freed.min(current));
-                // TODO(11.5): evict skip_indexes on LRU
+                // Evict oldest skip-index entry to
+                // reclaim memory.
+                let mut si_guard =
+                    self.skip_indexes.lock_or_recover();
+                if let Some(&oldest_key) =
+                    si_guard.keys().next()
+                {
+                    si_guard.remove(&oldest_key);
+                }
+                drop(si_guard);
                 if self.memory_counter.usage_ratio() < EVICTION_TARGET {
                     break;
                 }
