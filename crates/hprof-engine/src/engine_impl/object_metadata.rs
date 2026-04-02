@@ -8,8 +8,10 @@
 use hprof_parser::{
     HprofFile, IdSize, PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE, PRIM_TYPE_CHAR, PRIM_TYPE_DOUBLE,
     PRIM_TYPE_FLOAT, PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_OBJECT_REF, PRIM_TYPE_SHORT,
-    PreciseIndex, RawInstance,
+    RawInstance,
 };
+
+use crate::hprof_accessor::HprofAccessor;
 
 use crate::engine::FieldValue;
 use crate::engine_impl::Engine;
@@ -32,12 +34,10 @@ pub(crate) struct ObjectMetadata {
 /// named `size`, `elementCount`, or `count`.
 pub(crate) fn collection_entry_count(
     raw: &RawInstance,
-    index: &PreciseIndex,
-    id_size: IdSize,
-    records_bytes: &[u8],
+    accessor: &dyn HprofAccessor,
 ) -> Option<u64> {
-    let class_name = index.class_names_by_id.get(&raw.class_object_id)?;
-    let short_name = class_name.rsplit('.').next().unwrap_or(class_name.as_str());
+    let class_name = accessor.class_name(raw.class_object_id)?;
+    let short_name = class_name.rsplit('.').next().unwrap_or(class_name);
     if !super::COLLECTION_CLASS_SUFFIXES
         .iter()
         .any(|&s| short_name.eq_ignore_ascii_case(s))
@@ -45,7 +45,7 @@ pub(crate) fn collection_entry_count(
         return None;
     }
 
-    let fields = crate::resolver::decode_fields(raw, index, id_size, records_bytes);
+    let fields = crate::resolver::decode_fields(raw, accessor);
     find_collection_size(&fields)
 }
 
@@ -106,8 +106,7 @@ pub(crate) fn resolve_inline_value(
         return None;
     }
     let raw = Engine::read_instance_public(hfile, object_id)?;
-    let fields =
-        crate::resolver::decode_fields(&raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+    let fields = crate::resolver::decode_fields(&raw, hfile);
     field_value(&fields, "value").map(|v| match &v {
         FieldValue::Bool(b) => b.to_string(),
         FieldValue::Char(c) => format!("'{c}'"),
@@ -172,8 +171,7 @@ pub(crate) fn resolve_object_metadata(hfile: &HprofFile, object_id: u64) -> Obje
             .get(&raw.class_object_id)
             .cloned()
             .unwrap_or_else(|| "Object".to_string());
-        let entry_count =
-            collection_entry_count(&raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+        let entry_count = collection_entry_count(&raw, hfile);
         let inline_value = resolve_inline_value(&class_name, hfile, object_id);
         return ObjectMetadata {
             class_name,

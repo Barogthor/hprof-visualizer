@@ -874,42 +874,101 @@ mod resolve_string_tests {
 }
 
 mod collection_tests {
-    use hprof_parser::{
-        ClassDumpInfo, FieldDef, HprofStringRef, IdSize, PreciseIndex, RawInstance,
-    };
+    use hprof_parser::{ClassDumpInfo, FieldDef, IdSize, PreciseIndex, RawInstance};
 
     use super::collection_entry_count;
+    use crate::hprof_accessor::HprofAccessor;
 
-    fn push_string(index: &mut PreciseIndex, buf: &mut Vec<u8>, id: u64, value: &str) {
-        let offset = buf.len() as u64;
-        buf.extend_from_slice(value.as_bytes());
-        index.strings.insert(
-            id,
-            HprofStringRef {
-                id,
-                offset,
-                len: value.len() as u32,
-            },
-        );
+    struct TestAccessor {
+        index: PreciseIndex,
+    }
+
+    impl HprofAccessor for TestAccessor {
+        fn class_name(&self, class_object_id: u64) -> Option<&str> {
+            self.index
+                .class_names_by_id
+                .get(&class_object_id)
+                .map(|s| s.as_str())
+        }
+        fn field_name(&self, name_string_id: u64) -> Option<&str> {
+            self.index
+                .field_names
+                .get(&name_string_id)
+                .map(|s| s.as_str())
+        }
+        fn class_dump(&self, class_object_id: u64) -> Option<&hprof_parser::ClassDumpInfo> {
+            self.index.class_dumps.get(&class_object_id)
+        }
+        fn class_by_serial(&self, class_serial: u32) -> Option<&hprof_parser::ClassDef> {
+            self.index.classes.get(&class_serial)
+        }
+        fn id_size(&self) -> IdSize {
+            IdSize::Eight
+        }
+        fn read_instance(&self, _: u64) -> Option<RawInstance> {
+            None
+        }
+        fn find_object_array(&self, _: u64) -> Option<(u64, Vec<u64>)> {
+            None
+        }
+        fn find_object_array_meta(&self, _: u64) -> Option<hprof_parser::ObjectArrayMeta> {
+            None
+        }
+        fn find_prim_array(&self, _: u64) -> Option<(u8, Vec<u8>)> {
+            None
+        }
+        fn batch_find_instances(&self, _: &[u64]) -> hprof_parser::BatchResult {
+            hprof_parser::BatchResult {
+                instances: rustc_hash::FxHashMap::default(),
+                offsets: rustc_hash::FxHashMap::default(),
+            }
+        }
+        fn contains_offset(&self, _: &u64) -> bool {
+            false
+        }
+        fn insert_offset_batch(&self, _: &rustc_hash::FxHashMap<u64, u64>) {}
+        fn thread_count(&self) -> usize {
+            0
+        }
+        fn threads_iter(
+            &self,
+        ) -> Box<dyn Iterator<Item = (&u32, &hprof_parser::HprofThread)> + '_> {
+            Box::new(std::iter::empty())
+        }
+        fn thread_object_id(&self, _: u32) -> Option<u64> {
+            None
+        }
+        fn stack_trace_frame_ids(&self, _: u32) -> Option<&[u64]> {
+            None
+        }
+        fn stack_frame(&self, _: u64) -> Option<&hprof_parser::StackFrame> {
+            None
+        }
+        fn has_java_frame_roots(&self, _: u64) -> bool {
+            false
+        }
+        fn java_frame_roots(&self, _: u64) -> Option<&[u64]> {
+            None
+        }
+        fn resolve_hprof_string(&self, _: u64) -> Option<String> {
+            None
+        }
+        fn index_memory_size(&self) -> usize {
+            0
+        }
+    }
+
+    fn push_string(index: &mut PreciseIndex, id: u64, value: &str) {
         index.field_names.insert(id, value.to_string());
     }
 
-    fn make_int_index(
+    fn make_int_accessor(
         class_id: u64,
         super_id: u64,
         field_name: &str,
         type_code: u8,
-    ) -> (PreciseIndex, u64, Vec<u8>) {
+    ) -> TestAccessor {
         let mut index = PreciseIndex::new();
-        let buf = field_name.as_bytes().to_vec();
-        index.strings.insert(
-            1,
-            HprofStringRef {
-                id: 1,
-                offset: 0,
-                len: field_name.len() as u32,
-            },
-        );
         index.field_names.insert(1, field_name.to_string());
         index.class_dumps.insert(
             class_id,
@@ -925,106 +984,89 @@ mod collection_tests {
                 partial: false,
             },
         );
-        (index, class_id, buf)
+        TestAccessor { index }
     }
 
     #[test]
     fn hashmap_with_size_field_returns_entry_count() {
-        let (mut index, class_id, buf) = make_int_index(100, 0, "size", 10);
-        index
+        let mut acc = make_int_accessor(100, 0, "size", 10);
+        acc.index
             .class_names_by_id
-            .insert(class_id, "java.util.HashMap".to_string());
+            .insert(100, "java.util.HashMap".to_string());
         let raw = RawInstance {
-            class_object_id: class_id,
+            class_object_id: 100,
             data: 524288i32.to_be_bytes().to_vec(),
         };
-        assert_eq!(
-            collection_entry_count(&raw, &index, IdSize::Eight, &buf),
-            Some(524288)
-        );
+        assert_eq!(collection_entry_count(&raw, &acc), Some(524288));
     }
 
     #[test]
     fn plain_object_returns_none() {
-        let (mut index, class_id, buf) = make_int_index(100, 0, "size", 10);
-        index
+        let mut acc = make_int_accessor(100, 0, "size", 10);
+        acc.index
             .class_names_by_id
-            .insert(class_id, "com.example.Foo".to_string());
+            .insert(100, "com.example.Foo".to_string());
         let raw = RawInstance {
-            class_object_id: class_id,
+            class_object_id: 100,
             data: 42i32.to_be_bytes().to_vec(),
         };
-        assert_eq!(
-            collection_entry_count(&raw, &index, IdSize::Eight, &buf),
-            None
-        );
+        assert_eq!(collection_entry_count(&raw, &acc), None);
     }
 
     #[test]
     fn unknown_class_id_returns_none() {
-        let index = PreciseIndex::new();
+        let acc = TestAccessor {
+            index: PreciseIndex::new(),
+        };
         let raw = RawInstance {
             class_object_id: 999,
             data: 42i32.to_be_bytes().to_vec(),
         };
-        assert_eq!(
-            collection_entry_count(&raw, &index, IdSize::Eight, &[]),
-            None
-        );
+        assert_eq!(collection_entry_count(&raw, &acc), None);
     }
 
     #[test]
     fn arraylist_with_size_field_returns_entry_count() {
-        let (mut index, class_id, buf) = make_int_index(200, 0, "size", 10);
-        index
+        let mut acc = make_int_accessor(200, 0, "size", 10);
+        acc.index
             .class_names_by_id
-            .insert(class_id, "java.util.ArrayList".to_string());
+            .insert(200, "java.util.ArrayList".to_string());
         let raw = RawInstance {
-            class_object_id: class_id,
+            class_object_id: 200,
             data: 7i32.to_be_bytes().to_vec(),
         };
-        assert_eq!(
-            collection_entry_count(&raw, &index, IdSize::Eight, &buf),
-            Some(7)
-        );
+        assert_eq!(collection_entry_count(&raw, &acc), Some(7));
     }
 
     #[test]
     fn collection_detection_is_case_insensitive() {
-        let (mut index, class_id, buf) = make_int_index(300, 0, "size", 10);
-        index
+        let mut acc = make_int_accessor(300, 0, "size", 10);
+        acc.index
             .class_names_by_id
-            .insert(class_id, "java.util.hashmap".to_string());
+            .insert(300, "java.util.hashmap".to_string());
         let raw = RawInstance {
-            class_object_id: class_id,
+            class_object_id: 300,
             data: 3i32.to_be_bytes().to_vec(),
         };
-        assert_eq!(
-            collection_entry_count(&raw, &index, IdSize::Eight, &buf),
-            Some(3)
-        );
+        assert_eq!(collection_entry_count(&raw, &acc), Some(3));
     }
 
     #[test]
     fn negative_size_field_clamps_to_zero() {
-        let (mut index, class_id, buf) = make_int_index(400, 0, "size", 10);
-        index
+        let mut acc = make_int_accessor(400, 0, "size", 10);
+        acc.index
             .class_names_by_id
-            .insert(class_id, "java.util.HashMap".to_string());
+            .insert(400, "java.util.HashMap".to_string());
         let raw = RawInstance {
-            class_object_id: class_id,
+            class_object_id: 400,
             data: (-1i32).to_be_bytes().to_vec(),
         };
-        assert_eq!(
-            collection_entry_count(&raw, &index, IdSize::Eight, &buf),
-            Some(0)
-        );
+        assert_eq!(collection_entry_count(&raw, &acc), Some(0));
     }
 
     #[test]
     fn hashmap_size_is_not_shifted_by_super_fields() {
         let mut index = PreciseIndex::new();
-        let mut buf = Vec::new();
 
         let sid_table = 1;
         let sid_entry_set = 2;
@@ -1035,14 +1077,14 @@ mod collection_tests {
         let sid_key_set = 7;
         let sid_values = 8;
 
-        push_string(&mut index, &mut buf, sid_table, "table");
-        push_string(&mut index, &mut buf, sid_entry_set, "entrySet");
-        push_string(&mut index, &mut buf, sid_size, "size");
-        push_string(&mut index, &mut buf, sid_mod_count, "modCount");
-        push_string(&mut index, &mut buf, sid_threshold, "threshold");
-        push_string(&mut index, &mut buf, sid_load_factor, "loadFactor");
-        push_string(&mut index, &mut buf, sid_key_set, "keySet");
-        push_string(&mut index, &mut buf, sid_values, "values");
+        push_string(&mut index, sid_table, "table");
+        push_string(&mut index, sid_entry_set, "entrySet");
+        push_string(&mut index, sid_size, "size");
+        push_string(&mut index, sid_mod_count, "modCount");
+        push_string(&mut index, sid_threshold, "threshold");
+        push_string(&mut index, sid_load_factor, "loadFactor");
+        push_string(&mut index, sid_key_set, "keySet");
+        push_string(&mut index, sid_values, "values");
 
         let abstract_map_id = 50u64;
         let hashmap_id = 100u64;
@@ -1123,16 +1165,13 @@ mod collection_tests {
             data,
         };
 
-        assert_eq!(
-            collection_entry_count(&raw, &index, IdSize::Eight, &buf),
-            Some(14_000)
-        );
+        let acc = TestAccessor { index };
+        assert_eq!(collection_entry_count(&raw, &acc), Some(14_000));
     }
 
     #[test]
     fn linked_hashmap_reads_size_from_super_hashmap() {
         let mut index = PreciseIndex::new();
-        let mut buf = Vec::new();
 
         let sid_table = 1;
         let sid_entry_set = 2;
@@ -1141,12 +1180,12 @@ mod collection_tests {
         let sid_tail = 5;
         let sid_access_order = 6;
 
-        push_string(&mut index, &mut buf, sid_table, "table");
-        push_string(&mut index, &mut buf, sid_entry_set, "entrySet");
-        push_string(&mut index, &mut buf, sid_size, "size");
-        push_string(&mut index, &mut buf, sid_head, "head");
-        push_string(&mut index, &mut buf, sid_tail, "tail");
-        push_string(&mut index, &mut buf, sid_access_order, "accessOrder");
+        push_string(&mut index, sid_table, "table");
+        push_string(&mut index, sid_entry_set, "entrySet");
+        push_string(&mut index, sid_size, "size");
+        push_string(&mut index, sid_head, "head");
+        push_string(&mut index, sid_tail, "tail");
+        push_string(&mut index, sid_access_order, "accessOrder");
 
         let hashmap_id = 200u64;
         let linked_hashmap_id = 201u64;
@@ -1218,10 +1257,8 @@ mod collection_tests {
             data,
         };
 
-        assert_eq!(
-            collection_entry_count(&raw, &index, IdSize::Eight, &buf),
-            Some(14_000)
-        );
+        let acc = TestAccessor { index };
+        assert_eq!(collection_entry_count(&raw, &acc), Some(14_000));
     }
 }
 

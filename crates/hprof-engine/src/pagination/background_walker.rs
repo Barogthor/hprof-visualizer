@@ -162,7 +162,7 @@ fn walk_hash_map(
     progress: &Arc<AtomicUsize>,
     cancel: &Arc<AtomicBool>,
 ) {
-    let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+    let fields = decode_fields(raw, hfile);
 
     let Some(table_arr_id) = extract_obj_ref_id(&fields, "table").filter(|id| *id != 0) else {
         return;
@@ -188,12 +188,7 @@ fn walk_hash_map(
         if !concurrent {
             let mut depth1_ids: Vec<u64> = Vec::new();
             for head_raw in batch.instances.values() {
-                let head_fields = decode_fields(
-                    head_raw,
-                    &hfile.index,
-                    hfile.id_size(),
-                    hfile.records_bytes(),
-                );
+                let head_fields = decode_fields(head_raw, hfile);
                 let next_id = extract_obj_ref_id(&head_fields, "next").unwrap_or(0);
                 if next_id != 0 && !hfile.index.contains_offset(&next_id) {
                     depth1_ids.push(next_id);
@@ -242,12 +237,7 @@ fn walk_hash_map(
                 ));
             }
 
-            let node_fields = decode_fields(
-                &node_raw,
-                &hfile.index,
-                hfile.id_size(),
-                hfile.records_bytes(),
-            );
+            let node_fields = decode_fields(&node_raw, hfile);
             node_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
             entry_count += 1;
             progress.store(entry_count, Ordering::Relaxed);
@@ -280,7 +270,7 @@ fn walk_linked_list(
     progress: &Arc<AtomicUsize>,
     cancel: &Arc<AtomicBool>,
 ) {
-    let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+    let fields = decode_fields(raw, hfile);
 
     let mut node_id = extract_obj_ref_id(&fields, "first").unwrap_or(0);
 
@@ -312,12 +302,7 @@ fn walk_linked_list(
             batch_buf.push((entry_count, SkipCheckpoint::LinkedListNode { node_id }));
         }
 
-        let node_fields = decode_fields(
-            &node_raw,
-            &hfile.index,
-            hfile.id_size(),
-            hfile.records_bytes(),
-        );
+        let node_fields = decode_fields(&node_raw, hfile);
         node_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
         entry_count += 1;
         progress.store(entry_count, Ordering::Relaxed);
@@ -349,7 +334,7 @@ fn walk_hash_set(
     progress: &Arc<AtomicUsize>,
     cancel: &Arc<AtomicBool>,
 ) {
-    let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+    let fields = decode_fields(raw, hfile);
 
     let Some(map_id) = extract_obj_ref_id(&fields, "map").filter(|id| *id != 0) else {
         return;

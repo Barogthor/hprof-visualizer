@@ -57,12 +57,7 @@ pub(super) fn walk_hashmap_chain(
             );
         }
 
-        let node_fields = decode_fields(
-            &node_raw,
-            &hfile.index,
-            hfile.id_size(),
-            hfile.records_bytes(),
-        );
+        let node_fields = decode_fields(&node_raw, hfile);
 
         let key = field_value(&node_fields, "key").unwrap_or(FieldValue::Null);
         if matches!(key, FieldValue::Null) {
@@ -117,7 +112,7 @@ pub(super) fn seek_to_checkpoint_node(
             break;
         }
         if let Some(nr) = Engine::read_instance_public(hfile, node_id) {
-            let nf = decode_fields(&nr, &hfile.index, hfile.id_size(), hfile.records_bytes());
+            let nf = decode_fields(&nr, hfile);
             node_id = extract_obj_ref_id(&nf, "next").unwrap_or(0);
         } else {
             node_id = 0;
@@ -161,12 +156,7 @@ pub(super) fn walk_linked_list_chain(
             );
         }
 
-        let node_fields = decode_fields(
-            &node_raw,
-            &hfile.index,
-            hfile.id_size(),
-            hfile.records_bytes(),
-        );
+        let node_fields = decode_fields(&node_raw, hfile);
         let item = field_value(&node_fields, "item").unwrap_or(FieldValue::Null);
         if matches!(item, FieldValue::Null) {
             dbg_log!(

@@ -117,12 +117,7 @@ impl Engine {
     ) -> Option<(String, ThreadState)> {
         let &obj_id = hfile.index.thread_object_ids.get(&t.thread_serial)?;
         let raw = Self::read_instance(hfile, obj_id)?;
-        let fields = crate::resolver::decode_fields(
-            &raw,
-            &hfile.index,
-            hfile.id_size(),
-            hfile.records_bytes(),
-        );
+        let fields = crate::resolver::decode_fields(&raw, hfile);
 
         let state = Self::extract_thread_status(hfile, &fields).unwrap_or(ThreadState::Unknown);
 
@@ -147,12 +142,7 @@ impl Engine {
 
         let holder_id = extract_obj_ref_id(fields, "holder").filter(|id| *id != 0)?;
         let holder_raw = Self::read_instance(hfile, holder_id)?;
-        let holder_fields = crate::resolver::decode_fields(
-            &holder_raw,
-            &hfile.index,
-            hfile.id_size(),
-            hfile.records_bytes(),
-        );
+        let holder_fields = crate::resolver::decode_fields(&holder_raw, hfile);
         extract_int(&holder_fields, "threadStatus").map(thread_state_from_status)
     }
 
@@ -164,12 +154,7 @@ impl Engine {
     ) -> Option<String> {
         let name_obj_id = extract_obj_ref_id(fields, "name").filter(|id| *id != 0)?;
         let str_raw = Self::read_instance(hfile, name_obj_id)?;
-        let str_fields = crate::resolver::decode_fields(
-            &str_raw,
-            &hfile.index,
-            hfile.id_size(),
-            hfile.records_bytes(),
-        );
+        let str_fields = crate::resolver::decode_fields(&str_raw, hfile);
         let value_id = extract_obj_ref_id(&str_fields, "value").filter(|id| *id != 0)?;
         let (elem_type, bytes) = Self::read_prim_array(hfile, value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))

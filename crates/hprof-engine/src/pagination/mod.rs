@@ -244,7 +244,7 @@ fn extract_array_list(
     offset: usize,
     limit: usize,
 ) -> Option<CollectionPage> {
-    let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+    let fields = decode_fields(raw, hfile);
 
     let total = extract_int(&fields, "size")
         .or_else(|| extract_int(&fields, "elementCount"))
@@ -272,7 +272,7 @@ fn extract_hash_map(
     let offset = ctx.offset;
     let limit = ctx.limit;
     let mut skip_index = ctx.skip_index;
-    let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+    let fields = decode_fields(raw, hfile);
 
     let val_field_name = map_kind.val_field_name();
     let total = find_collection_size(&fields)?;
@@ -474,7 +474,7 @@ fn extract_hash_set(
     let offset = ctx.offset;
     let limit = ctx.limit;
     let skip_index = ctx.skip_index;
-    let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+    let fields = decode_fields(raw, hfile);
 
     let map_id = extract_obj_ref_id(&fields, "map").filter(|id| *id != 0)?;
 
@@ -523,7 +523,7 @@ fn extract_linked_list(
     let offset = ctx.offset;
     let limit = ctx.limit;
     let mut skip_index = ctx.skip_index;
-    let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+    let fields = decode_fields(raw, hfile);
 
     let total = extract_int(&fields, "size").map(|v| v.max(0) as u64)?;
     let mut node_id = extract_obj_ref_id(&fields, "first").unwrap_or(0);

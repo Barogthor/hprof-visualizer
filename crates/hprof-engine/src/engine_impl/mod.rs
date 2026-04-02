@@ -179,12 +179,7 @@ impl Engine {
     /// Accessible to sibling modules (pagination).
     pub(crate) fn resolve_string_static(hfile: &HprofFile, object_id: u64) -> Option<String> {
         let raw = Self::read_instance(hfile, object_id)?;
-        let fields = crate::resolver::decode_fields(
-            &raw,
-            &hfile.index,
-            hfile.id_size(),
-            hfile.records_bytes(),
-        );
+        let fields = crate::resolver::decode_fields(&raw, hfile);
         let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
         let (elem_type, bytes) = hfile.find_prim_array(value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))
@@ -297,12 +292,7 @@ impl Engine {
     /// from the previous `expand_object` body.
     fn decode_object_fields(&self, object_id: u64) -> Option<Vec<FieldInfo>> {
         let raw = Self::read_instance(&self.hfile, object_id)?;
-        let mut fields = crate::resolver::decode_fields(
-            &raw,
-            &self.hfile.index,
-            self.id_size(),
-            self.hfile.records_bytes(),
-        );
+        let mut fields = crate::resolver::decode_fields(&raw, &*self.hfile);
         for field in &mut fields {
             if let crate::engine::FieldValue::ObjectRef {
                 id,
@@ -588,12 +578,7 @@ impl NavigationEngine for Engine {
                                 .get(&raw.class_object_id)
                                 .cloned()
                                 .unwrap_or_else(|| "Object".to_string());
-                            let ec = collection_entry_count(
-                                &raw,
-                                &self.hfile.index,
-                                self.id_size(),
-                                self.hfile.records_bytes(),
-                            );
+                            let ec = collection_entry_count(&raw, &*self.hfile);
                             (cn, ec)
                         } else if let Some(meta) = self.hfile.find_object_array_meta(object_id) {
                             ("Object[]".to_string(), Some(meta.num_elements as u64))
@@ -723,12 +708,7 @@ impl NavigationEngine for Engine {
 
     fn resolve_string(&self, object_id: u64) -> Option<String> {
         let raw = Self::read_instance(&self.hfile, object_id)?;
-        let fields = crate::resolver::decode_fields(
-            &raw,
-            &self.hfile.index,
-            self.id_size(),
-            self.hfile.records_bytes(),
-        );
+        let fields = crate::resolver::decode_fields(&raw, &*self.hfile);
         let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
         let (elem_type, bytes) = self.hfile.find_prim_array(value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))
