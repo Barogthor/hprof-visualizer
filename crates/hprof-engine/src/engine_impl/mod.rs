@@ -162,7 +162,7 @@ impl Engine {
     /// thread_cache at construction time.
     fn initial_memory(hfile: &HprofFile, thread_cache: &FxHashMap<u32, ThreadMetadata>) -> usize {
         use hprof_api::MemorySize;
-        let index_size = hfile.index.memory_size();
+        let index_size = HprofAccessor::index_memory_size(hfile);
         let cache_size: usize = thread_cache.values().map(|tm| tm.memory_size()).sum();
         let cache_overhead =
             hprof_api::fxhashmap_memory_size::<u32, ThreadMetadata>(thread_cache.capacity());
@@ -248,28 +248,42 @@ impl Engine {
     /// Resolves a [`hprof_parser::HprofStringRef`] with caching.
     ///
     /// First call for a given `sref.id` delegates to
-    /// `hfile.resolve_string()`; subsequent calls return
+    /// `resolve_hprof_string()`; subsequent calls return
     /// the cached `Arc<str>`.
-    fn cached_resolve_string(&self, sref: &hprof_parser::HprofStringRef) -> Arc<str> {
-        let mut cache = self.string_cache.lock_or_recover();
+    fn cached_resolve_string(
+        &self,
+        sref: &hprof_parser::HprofStringRef,
+    ) -> Arc<str> {
+        let mut cache =
+            self.string_cache.lock_or_recover();
         if let Some(cached) = cache.get(&sref.id) {
             return Arc::clone(cached);
         }
-        let resolved: Arc<str> = self.hfile.resolve_string(sref).into();
+        let resolved: Arc<str> =
+            self.hfile.resolve_string(sref).into();
         cache.insert(sref.id, Arc::clone(&resolved));
         resolved
     }
 
-    fn resolve_name(&self, name_string_id: u64) -> String {
-        if let Some(name) = self.hfile.index.field_names.get(&name_string_id) {
-            return name.clone();
+    fn resolve_name(
+        &self,
+        name_string_id: u64,
+    ) -> String {
+        if let Some(name) = self.field_name(name_string_id)
+        {
+            return name.to_string();
         }
         self.hfile
             .index
             .strings
             .get(&name_string_id)
-            .map(|sref| self.cached_resolve_string(sref).to_string())
-            .unwrap_or_else(|| format!("<unknown:{}>", name_string_id))
+            .map(|sref| {
+                self.cached_resolve_string(sref)
+                    .to_string()
+            })
+            .unwrap_or_else(|| {
+                format!("<unknown:{}>", name_string_id)
+            })
     }
 
     /// Returns cached metadata for a thread, with fallback defaults.
@@ -482,11 +496,8 @@ impl NavigationEngine for Engine {
 
     fn list_threads(&self) -> Vec<ThreadInfo> {
         let mut threads: Vec<ThreadInfo> = self
-            .hfile
-            .index
-            .threads
-            .values()
-            .map(|t| {
+            .threads_iter()
+            .map(|(_, t)| {
                 let meta = self.thread_meta(t.thread_serial);
                 ThreadInfo {
                     thread_serial: t.thread_serial,
@@ -500,39 +511,36 @@ impl NavigationEngine for Engine {
     }
 
     fn select_thread(&self, thread_serial: u32) -> Option<ThreadInfo> {
-        self.hfile.index.threads.get(&thread_serial).map(|t| {
-            let meta = self.thread_meta(t.thread_serial);
-            ThreadInfo {
-                thread_serial: t.thread_serial,
-                name: meta.name,
-                state: meta.state,
-            }
-        })
+        self.threads_iter()
+            .find(|&(&s, _)| s == thread_serial)
+            .map(|(_, t)| {
+                let meta = self.thread_meta(t.thread_serial);
+                ThreadInfo {
+                    thread_serial: t.thread_serial,
+                    name: meta.name,
+                    state: meta.state,
+                }
+            })
     }
 
     fn get_stack_frames(&self, thread_serial: u32) -> Vec<FrameInfo> {
-        let Some(thread) = self.hfile.index.threads.get(&thread_serial) else {
+        let trace_serial = self
+            .threads_iter()
+            .find(|&(&s, _)| s == thread_serial)
+            .map(|(_, t)| t.stack_trace_serial);
+        let Some(trace_serial) = trace_serial else {
             return vec![];
         };
-        let Some(trace) = self
-            .hfile
-            .index
-            .stack_traces
-            .get(&thread.stack_trace_serial)
-        else {
+        let Some(frame_ids) = self.stack_trace_frame_ids(trace_serial) else {
             return vec![];
         };
-        trace
-            .frame_ids
+        frame_ids
             .iter()
-            .filter_map(|&fid| self.hfile.index.stack_frames.get(&fid))
+            .filter_map(|&fid| self.stack_frame(fid))
             .map(|sf| {
                 let method_name = self.resolve_name(sf.method_name_string_id);
                 let class_name = self
-                    .hfile
-                    .index
-                    .classes
-                    .get(&sf.class_serial)
+                    .class_by_serial(sf.class_serial)
                     .map(|c| {
                         let raw = self.resolve_name(c.class_name_string_id);
                         jvm_to_java(&raw)
@@ -544,7 +552,7 @@ impl NavigationEngine for Engine {
                 } else {
                     source_file
                 };
-                let has_variables = self.hfile.index.java_frame_roots.contains_key(&sf.frame_id);
+                let has_variables = self.has_java_frame_roots(sf.frame_id);
                 FrameInfo {
                     frame_id: sf.frame_id,
                     method_name,
@@ -558,31 +566,29 @@ impl NavigationEngine for Engine {
     }
 
     fn get_local_variables(&self, frame_id: u64) -> Vec<VariableInfo> {
-        match self.hfile.index.java_frame_roots.get(&frame_id) {
-            None => vec![],
-            Some(ids) => ids
-                .iter()
-                .enumerate()
-                .map(|(idx, &object_id)| VariableInfo {
-                    index: idx,
-                    value: if object_id == 0 {
-                        VariableValue::Null
-                    } else {
-                        let (class_name, entry_count) = if let Some(raw) =
-                            Self::read_instance(&self.hfile, object_id)
-                        {
+        let Some(ids) = self.java_frame_roots(frame_id) else {
+            return vec![];
+        };
+        ids.iter()
+            .enumerate()
+            .map(|(idx, &object_id)| VariableInfo {
+                index: idx,
+                value: if object_id == 0 {
+                    VariableValue::Null
+                } else {
+                    let (class_name, entry_count) =
+                        if let Some(raw) = HprofAccessor::read_instance(self, object_id) {
                             let cn = self
-                                .hfile
-                                .index
-                                .class_names_by_id
-                                .get(&raw.class_object_id)
-                                .cloned()
+                                .class_name(raw.class_object_id)
+                                .map(|s| s.to_string())
                                 .unwrap_or_else(|| "Object".to_string());
                             let ec = collection_entry_count(&raw, &*self.hfile);
                             (cn, ec)
-                        } else if let Some(meta) = self.hfile.find_object_array_meta(object_id) {
+                        } else if let Some(meta) = self.find_object_array_meta(object_id) {
                             ("Object[]".to_string(), Some(meta.num_elements as u64))
-                        } else if let Some((etype, bytes)) = self.hfile.find_prim_array(object_id) {
+                        } else if let Some((etype, bytes)) =
+                            HprofAccessor::find_prim_array(self, object_id)
+                        {
                             let type_name = prim_array_type_name(etype).to_string();
                             let esz = field_byte_size(etype, self.id_size());
                             let cnt = if esz > 0 { bytes.len() / esz } else { 0 };
@@ -590,15 +596,14 @@ impl NavigationEngine for Engine {
                         } else {
                             ("Object".to_string(), None)
                         };
-                        VariableValue::ObjectRef {
-                            id: object_id,
-                            class_name,
-                            entry_count,
-                        }
-                    },
-                })
-                .collect(),
-        }
+                    VariableValue::ObjectRef {
+                        id: object_id,
+                        class_name,
+                        entry_count,
+                    }
+                },
+            })
+            .collect()
     }
 
     fn expand_object(&self, object_id: u64) -> Option<Vec<FieldInfo>> {
@@ -650,9 +655,10 @@ impl NavigationEngine for Engine {
     }
 
     fn get_static_fields(&self, class_object_id: u64) -> Vec<FieldInfo> {
-        let Some(class_dump) = self.hfile.index.class_dumps.get(&class_object_id) else {
+        let Some(class_dump) = self.class_dump(class_object_id) else {
             dbg_log!(
-                "get_static_fields(class=0x{:X}) -> class_dump missing",
+                "get_static_fields(class=0x{:X}) \
+                 -> class_dump missing",
                 class_object_id
             );
             return Vec::new();
@@ -710,7 +716,7 @@ impl NavigationEngine for Engine {
         let raw = Self::read_instance(&self.hfile, object_id)?;
         let fields = crate::resolver::decode_fields(&raw, &*self.hfile);
         let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
-        let (elem_type, bytes) = self.hfile.find_prim_array(value_id)?;
+        let (elem_type, bytes) = self.find_prim_array(value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))
     }
 
@@ -739,8 +745,7 @@ impl NavigationEngine for Engine {
     }
 
     fn skeleton_bytes(&self) -> usize {
-        use hprof_api::MemorySize;
-        self.hfile.index.memory_size()
+        self.index_memory_size()
     }
 
     fn cache_bytes(&self) -> usize {
