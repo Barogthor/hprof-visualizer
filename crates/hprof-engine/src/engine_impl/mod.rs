@@ -484,12 +484,19 @@ impl Engine {
 /// - `0x0010 | 0x0020` (bits 4-5) → WAITING / TIMED_WAITING
 /// - `0x0001` (bit 0) → NEW
 /// - `0x0002` (bit 1) → TERMINATED
+/// JVMTI thread state bitmasks.
+///
+/// See `jdk.internal.misc.VM.toThreadState(int)`.
+const JVMTI_THREAD_STATE_RUNNABLE: i32 = 0x0004;
+const JVMTI_THREAD_STATE_BLOCKED: i32 = 0x0400;
+const JVMTI_THREAD_STATE_WAITING: i32 = 0x0030;
+
 fn thread_state_from_status(status: i32) -> ThreadState {
-    if status & 0x0004 != 0 {
+    if status & JVMTI_THREAD_STATE_RUNNABLE != 0 {
         ThreadState::Runnable
-    } else if status & 0x0400 != 0 {
+    } else if status & JVMTI_THREAD_STATE_BLOCKED != 0 {
         ThreadState::Blocked
-    } else if status & 0x0030 != 0 {
+    } else if status & JVMTI_THREAD_STATE_WAITING != 0 {
         ThreadState::Waiting
     } else {
         ThreadState::Unknown
