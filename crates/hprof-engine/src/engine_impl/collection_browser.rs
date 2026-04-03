@@ -96,7 +96,7 @@ impl Engine {
     /// Spawns a background walker for the given
     /// collection. No-op if already walking, already
     /// complete, or walker cap reached.
-    pub fn spawn_walker(&self, collection_id: u64) {
+    pub(super) fn spawn_walker(&self, collection_id: u64) {
         use crate::pagination::{MAX_WALKERS, walk_collection_background};
 
         let mut walkers = self.walkers.lock_or_recover();
@@ -142,7 +142,7 @@ impl Engine {
     }
 
     /// Cancels an active walker, joining its thread.
-    pub fn cancel_walker(&self, collection_id: u64) {
+    pub(super) fn cancel_walker(&self, collection_id: u64) {
         let mut walkers = self.walkers.lock_or_recover();
         if let Some(mut handle) = walkers.remove(&collection_id) {
             handle.cancel();
@@ -154,7 +154,7 @@ impl Engine {
 
     /// Returns the walker progress for the given
     /// collection, or `None` if no walker is active.
-    pub fn walker_progress(&self, collection_id: u64) -> Option<usize> {
+    pub(super) fn walker_progress(&self, collection_id: u64) -> Option<usize> {
         let walkers = self.walkers.lock_or_recover();
         walkers.get(&collection_id).map(|h| h.progress())
     }
