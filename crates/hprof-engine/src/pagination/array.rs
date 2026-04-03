@@ -93,7 +93,7 @@ pub(super) fn extract_array_list(
 /// Uses batch pre-resolution to cache instance offsets
 /// before resolving individual elements, avoiding
 /// per-element segment scans.
-pub(super) fn paginate_object_array(
+fn paginate_object_array(
     meta: &hprof_parser::ObjectArrayMeta,
     total: u64,
     offset: usize,

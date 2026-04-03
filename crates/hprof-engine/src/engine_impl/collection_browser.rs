@@ -178,17 +178,13 @@ impl CollectionBrowser for Engine {
         // Phase 2: existing pagination (acquires
         // skip_indexes lock independently)
         let mut guard = self.skip_indexes.lock_or_recover();
-        let si = if offset > 0 {
-            if guard.get_mut(&collection_id).is_none() {
-                guard.put(
-                    collection_id,
-                    crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
-                );
-            }
-            guard.get_mut(&collection_id)
-        } else {
-            guard.get_mut(&collection_id)
-        };
+        if offset > 0 && guard.get_mut(&collection_id).is_none() {
+            guard.put(
+                collection_id,
+                crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
+            );
+        }
+        let si = guard.get_mut(&collection_id);
         crate::pagination::get_page(
             self,
             collection_id,
