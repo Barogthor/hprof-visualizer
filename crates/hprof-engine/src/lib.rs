@@ -36,11 +36,10 @@ pub mod cache;
 mod collection_registry;
 mod engine;
 mod engine_impl;
-mod field_utils;
 pub(crate) mod hprof_accessor;
 mod mutex_ext;
 mod pagination;
-pub(crate) mod resolver;
+mod resolvers;
 
 pub use engine::{
     CollectionBrowser, CollectionPage, EngineMetrics, EntryInfo, FieldInfo, FieldValue, FrameInfo,

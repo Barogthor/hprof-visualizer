@@ -7,9 +7,9 @@
 use std::collections::HashSet;
 
 use crate::engine::FieldValue;
-use crate::field_utils::{extract_obj_ref_id, field_value};
 use crate::hprof_accessor::HprofAccessor;
-use crate::resolver::decode_fields;
+use crate::resolvers::decode_fields;
+use crate::resolvers::{extract_obj_ref_id, field_value};
 
 use super::skip_index::{SkipCheckpoint, SkipIndex};
 

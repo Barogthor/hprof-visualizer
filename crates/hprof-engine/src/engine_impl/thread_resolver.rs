@@ -11,8 +11,8 @@ use rayon::prelude::*;
 use hprof_parser::HprofFile;
 
 use crate::engine::ThreadState;
-use crate::field_utils::{extract_int, extract_obj_ref_id};
 use crate::hprof_accessor::HprofAccessor;
+use crate::resolvers::{extract_int, extract_obj_ref_id};
 
 use super::Engine;
 use super::decode_prim_array_as_string;
@@ -115,7 +115,7 @@ impl Engine {
     ) -> Option<(String, ThreadState)> {
         let obj_id = hfile.thread_object_id(t.thread_serial)?;
         let raw = hfile.read_instance(obj_id)?;
-        let fields = crate::resolver::decode_fields(&raw, hfile);
+        let fields = crate::resolvers::decode_fields(&raw, hfile);
 
         let state = Self::extract_thread_status(hfile, &fields).unwrap_or(ThreadState::Unknown);
 
@@ -140,7 +140,7 @@ impl Engine {
 
         let holder_id = extract_obj_ref_id(fields, "holder").filter(|id| *id != 0)?;
         let holder_raw = hfile.read_instance(holder_id)?;
-        let holder_fields = crate::resolver::decode_fields(&holder_raw, hfile);
+        let holder_fields = crate::resolvers::decode_fields(&holder_raw, hfile);
         extract_int(&holder_fields, "threadStatus").map(thread_state_from_status)
     }
 
@@ -152,7 +152,7 @@ impl Engine {
     ) -> Option<String> {
         let name_obj_id = extract_obj_ref_id(fields, "name").filter(|id| *id != 0)?;
         let str_raw = hfile.read_instance(name_obj_id)?;
-        let str_fields = crate::resolver::decode_fields(&str_raw, hfile);
+        let str_fields = crate::resolvers::decode_fields(&str_raw, hfile);
         let value_id = extract_obj_ref_id(&str_fields, "value").filter(|id| *id != 0)?;
         let (elem_type, bytes) = hfile.find_prim_array(value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))

@@ -14,9 +14,9 @@ use hprof_parser::{
 };
 
 use crate::engine::{CollectionPage, EntryInfo, FieldValue};
-use crate::field_utils::{extract_int, extract_obj_ref_id, find_collection_size};
 use crate::hprof_accessor::HprofAccessor;
-use crate::resolver::decode_fields;
+use crate::resolvers::decode_fields;
+use crate::resolvers::{extract_int, extract_obj_ref_id, find_collection_size};
 
 pub(crate) use background_walker::{
     MAX_WALKERS, WalkMessage, WalkerHandle, walk_collection_background,

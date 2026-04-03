@@ -38,8 +38,8 @@ use crate::{
         LineNumber, NavigationEngine, ObjectInspector, ThreadInfo, ThreadNavigation, ThreadState,
         VariableInfo, VariableValue,
     },
-    field_utils::extract_obj_ref_id,
     mutex_ext::MutexExt,
+    resolvers::extract_obj_ref_id,
 };
 
 /// Navigation engine backed by a memory-mapped hprof file.
@@ -240,7 +240,7 @@ impl Engine {
     /// from the previous `expand_object` body.
     fn decode_object_fields(&self, object_id: u64) -> Option<Vec<FieldInfo>> {
         let raw = Self::read_instance(&self.hfile, object_id)?;
-        let mut fields = crate::resolver::decode_fields(&raw, &*self.hfile);
+        let mut fields = crate::resolvers::decode_fields(&raw, &*self.hfile);
         for field in &mut fields {
             if let crate::engine::FieldValue::ObjectRef {
                 id,
@@ -621,7 +621,7 @@ impl ObjectInspector for Engine {
 
     fn resolve_string(&self, object_id: u64) -> Option<String> {
         let raw = Self::read_instance(&self.hfile, object_id)?;
-        let fields = crate::resolver::decode_fields(&raw, &*self.hfile);
+        let fields = crate::resolvers::decode_fields(&raw, &*self.hfile);
         let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
         let (elem_type, bytes) = self.find_prim_array(value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))

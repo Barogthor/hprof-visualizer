@@ -11,9 +11,9 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use rustc_hash::FxHashSet;
 
-use crate::field_utils::extract_obj_ref_id;
 use crate::hprof_accessor::HprofAccessor;
-use crate::resolver::decode_fields;
+use crate::resolvers::decode_fields;
+use crate::resolvers::extract_obj_ref_id;
 
 use super::skip_index::{SKIP_INTERVAL, SkipCheckpoint};
 

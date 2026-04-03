@@ -13,7 +13,7 @@ use hprof_parser::{
 use crate::hprof_accessor::HprofAccessor;
 
 use crate::engine::FieldValue;
-use crate::field_utils::{extract_obj_ref_id, field_value, find_collection_size};
+use crate::resolvers::{extract_obj_ref_id, field_value, find_collection_size};
 
 /// Resolved metadata for an object reference.
 pub(crate) struct ObjectMetadata {
@@ -40,7 +40,7 @@ pub(crate) fn collection_entry_count(
         return None;
     }
 
-    let fields = crate::resolver::decode_fields(raw, accessor);
+    let fields = crate::resolvers::decode_fields(raw, accessor);
     find_collection_size(&fields)
 }
 
@@ -85,7 +85,7 @@ pub(crate) fn resolve_inline_value(
 ) -> Option<String> {
     if class_name == "java.lang.String" {
         let raw = accessor.read_instance(object_id)?;
-        let fields = crate::resolver::decode_fields(&raw, accessor);
+        let fields = crate::resolvers::decode_fields(&raw, accessor);
         let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
         let (elem_type, bytes) = accessor.find_prim_array(value_id)?;
         let s = decode_prim_array_as_string(elem_type, &bytes);
@@ -105,7 +105,7 @@ pub(crate) fn resolve_inline_value(
         return None;
     }
     let raw = accessor.read_instance(object_id)?;
-    let fields = crate::resolver::decode_fields(&raw, accessor);
+    let fields = crate::resolvers::decode_fields(&raw, accessor);
     field_value(&fields, "value").map(|v| match &v {
         FieldValue::Bool(b) => b.to_string(),
         FieldValue::Char(c) => format!("'{c}'"),
