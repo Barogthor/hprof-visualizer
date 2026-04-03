@@ -17,6 +17,11 @@ pub(crate) use object_metadata::{
     resolve_object_metadata,
 };
 
+mod collection_browser;
+mod metrics;
+mod object_inspector;
+mod thread_nav;
+
 use std::collections::HashMap as StdHashMap;
 use std::sync::Mutex;
 
@@ -28,18 +33,10 @@ use std::sync::Arc;
 use hprof_api::{NullProgressObserver, ParseProgressObserver, ProgressNotifier};
 use hprof_parser::{HprofFile, IdSize, RawInstance, StaticValue};
 
-use hprof_parser::jvm_to_java;
-
 use crate::{
     EngineConfig, HprofError,
-    cache::lru::{EVICTION_TARGET, EVICTION_TRIGGER},
-    engine::{
-        CollectionBrowser, CollectionPage, EngineMetrics, FieldInfo, FieldValue, FrameInfo,
-        LineNumber, NavigationEngine, ObjectInspector, ThreadInfo, ThreadNavigation, ThreadState,
-        VariableInfo, VariableValue,
-    },
+    engine::{FieldInfo, FieldValue, NavigationEngine, ThreadState},
     mutex_ext::MutexExt,
-    resolvers::extract_obj_ref_id,
 };
 
 /// Navigation engine backed by a memory-mapped hprof file.
@@ -47,23 +44,23 @@ use crate::{
 /// Constructed via [`Engine::from_file`]. Implements [`NavigationEngine`]
 /// so the TUI frontend does not need to know about parser internals.
 pub struct Engine {
-    hfile: Arc<HprofFile>,
+    pub(super) hfile: Arc<HprofFile>,
     /// Pre-resolved thread metadata (serial → name + state).
     /// Built once at construction to avoid repeated heap scans.
     thread_cache: FxHashMap<u32, ThreadMetadata>,
     /// Tracks total heap memory consumed by parsed/cached data.
-    memory_counter: Arc<crate::cache::MemoryCounter>,
+    pub(super) memory_counter: Arc<crate::cache::MemoryCounter>,
     /// LRU cache for expanded object fields.
-    object_cache: crate::cache::ObjectCache,
+    pub(super) object_cache: crate::cache::ObjectCache,
     /// Skip-indexes for variable-size collection pagination.
     /// Lazily created when `offset > 0` is requested.
-    skip_indexes: Mutex<LruCache<u64, crate::pagination::SkipIndex>>,
+    pub(super) skip_indexes: Mutex<LruCache<u64, crate::pagination::SkipIndex>>,
     /// Active background walkers keyed by collection ID.
-    walkers: Mutex<StdHashMap<u64, crate::pagination::WalkerHandle>>,
+    pub(super) walkers: Mutex<StdHashMap<u64, crate::pagination::WalkerHandle>>,
     /// On-demand cache for resolved hprof string refs.
     /// Not tracked by `memory_counter` — bounded by
     /// distinct string IDs (typically < 200 KB).
-    string_cache: Mutex<FxHashMap<u64, Arc<str>>>,
+    pub(super) string_cache: Mutex<FxHashMap<u64, Arc<str>>>,
 }
 
 impl Engine {
@@ -150,7 +147,7 @@ impl Engine {
 
     /// Reads an instance by offset if available, falling back to
     /// `find_instance`.
-    fn read_instance(hfile: &HprofFile, obj_id: u64) -> Option<RawInstance> {
+    pub(super) fn read_instance(hfile: &HprofFile, obj_id: u64) -> Option<RawInstance> {
         if let Some(off) = hfile.index.get_offset(obj_id)
             && let Some(raw) = hfile.read_instance_at_offset(off)
         {
@@ -166,12 +163,15 @@ impl Engine {
 
 impl Engine {
     /// Resolves display metadata for an object reference.
-    fn enrich_object_ref_parts(&self, object_id: u64) -> (String, Option<u64>, Option<String>) {
+    pub(super) fn enrich_object_ref_parts(
+        &self,
+        object_id: u64,
+    ) -> (String, Option<u64>, Option<String>) {
         let meta = resolve_object_metadata(self, object_id);
         (meta.class_name, meta.entry_count, meta.inline_value)
     }
 
-    fn static_value_to_field_value(&self, value: &StaticValue) -> FieldValue {
+    pub(super) fn static_value_to_field_value(&self, value: &StaticValue) -> FieldValue {
         match value {
             StaticValue::ObjectRef(id) => {
                 if *id == 0 {
@@ -212,7 +212,7 @@ impl Engine {
         resolved
     }
 
-    fn resolve_name(&self, name_string_id: u64) -> String {
+    pub(super) fn resolve_name(&self, name_string_id: u64) -> String {
         if let Some(name) = self.field_name(name_string_id) {
             return name.to_string();
         }
@@ -221,7 +221,7 @@ impl Engine {
     }
 
     /// Returns cached metadata for a thread, with fallback defaults.
-    fn thread_meta(&self, serial: u32) -> ThreadMetadata {
+    pub(in crate::engine_impl) fn thread_meta(&self, serial: u32) -> ThreadMetadata {
         self.thread_cache
             .get(&serial)
             .map(|m| ThreadMetadata {
@@ -238,7 +238,7 @@ impl Engine {
     ///
     /// This is the full decode + enrichment pass extracted
     /// from the previous `expand_object` body.
-    fn decode_object_fields(&self, object_id: u64) -> Option<Vec<FieldInfo>> {
+    pub(super) fn decode_object_fields(&self, object_id: u64) -> Option<Vec<FieldInfo>> {
         let raw = Self::read_instance(&self.hfile, object_id)?;
         let mut fields = crate::resolvers::decode_fields(&raw, &*self.hfile);
         for field in &mut fields {
@@ -257,463 +257,6 @@ impl Engine {
             }
         }
         Some(fields)
-    }
-
-    /// Drains pending walker messages for a collection
-    /// and applies checkpoints to the skip-index.
-    ///
-    /// Lock ordering: `walkers` first, then
-    /// `skip_indexes`. Never reverse.
-    fn drain_walker(&self, collection_id: u64) {
-        // Phase 1: drain messages from walker handle
-        let (messages, should_remove) = {
-            let walkers = self.walkers.lock_or_recover();
-            let Some(handle) = walkers.get(&collection_id) else {
-                return;
-            };
-            let (msgs, disconnected) = handle.try_drain();
-            let has_complete = msgs
-                .iter()
-                .any(|m| matches!(m, crate::pagination::WalkMessage::Complete));
-            let remove = has_complete || disconnected;
-            (msgs, remove)
-        };
-
-        if messages.is_empty() && !should_remove {
-            return;
-        }
-
-        // Remove handle if walker completed or
-        // disconnected
-        if should_remove {
-            let mut walkers = self.walkers.lock_or_recover();
-            let removed = walkers.remove(&collection_id);
-            // Log unexpected termination (disconnect
-            // without Complete)
-            let has_complete = messages
-                .iter()
-                .any(|m| matches!(m, crate::pagination::WalkMessage::Complete));
-            if !has_complete {
-                if let Some(mut handle) = removed {
-                    eprintln!(
-                        "Walker for collection \
-                         0x{:X} terminated \
-                         unexpectedly",
-                        collection_id,
-                    );
-                    if let Some(jh) = handle.join_handle.take() {
-                        let _ = jh.join();
-                    }
-                }
-            } else if let Some(mut handle) = removed
-                && let Some(jh) = handle.join_handle.take()
-            {
-                let _ = jh.join();
-            }
-        }
-
-        // Phase 2: apply checkpoints to skip-index
-        // Walker checkpoints may be dropped by record()
-        // if an on-demand walk already extended the
-        // skip-index further. This is expected.
-        let mut guard = self.skip_indexes.lock_or_recover();
-        for msg in &messages {
-            match msg {
-                crate::pagination::WalkMessage::Batch { checkpoints } => {
-                    if guard.get_mut(&collection_id).is_none() {
-                        guard.put(
-                            collection_id,
-                            crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
-                        );
-                    }
-                    if let Some(si) = guard.get_mut(&collection_id) {
-                        for (idx, cp) in checkpoints {
-                            si.record(*idx, cp.clone());
-                        }
-                    }
-                }
-                crate::pagination::WalkMessage::Complete => {
-                    if let Some(si) = guard.get_mut(&collection_id) {
-                        si.mark_complete();
-                    }
-                    dbg_log!("walker completed for 0x{:X}", collection_id,);
-                }
-            }
-        }
-    }
-}
-
-impl Engine {
-    /// Spawns a background walker for the given
-    /// collection. No-op if already walking, already
-    /// complete, or walker cap reached.
-    pub fn spawn_walker(&self, collection_id: u64) {
-        use crate::pagination::{MAX_WALKERS, walk_collection_background};
-
-        let mut walkers = self.walkers.lock_or_recover();
-
-        // Dedup: already has a walker
-        if walkers.contains_key(&collection_id) {
-            return;
-        }
-
-        // Already complete: skip re-walk
-        {
-            let mut si_guard = self.skip_indexes.lock_or_recover();
-            if let Some(si) = si_guard.get(&collection_id)
-                && si.is_complete()
-            {
-                return;
-            }
-        }
-
-        // Cap reached
-        if walkers.len() >= MAX_WALKERS {
-            return;
-        }
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let accessor: Arc<dyn HprofAccessor + Send + Sync> =
-            Arc::clone(&self.hfile) as Arc<dyn HprofAccessor + Send + Sync>;
-        let p = Arc::clone(&progress);
-        let c = Arc::clone(&cancel);
-
-        let jh = std::thread::spawn(move || {
-            walk_collection_background(accessor, collection_id, tx, p, c);
-        });
-
-        dbg_log!("walker spawned for collection 0x{:X}", collection_id,);
-
-        walkers.insert(
-            collection_id,
-            crate::pagination::WalkerHandle::new(rx, jh, progress, cancel),
-        );
-    }
-
-    /// Cancels an active walker, joining its thread.
-    pub fn cancel_walker(&self, collection_id: u64) {
-        let mut walkers = self.walkers.lock_or_recover();
-        if let Some(mut handle) = walkers.remove(&collection_id) {
-            handle.cancel();
-            if let Some(jh) = handle.join_handle.take() {
-                let _ = jh.join();
-            }
-        }
-    }
-
-    /// Returns the walker progress for the given
-    /// collection, or `None` if no walker is active.
-    pub fn walker_progress(&self, collection_id: u64) -> Option<usize> {
-        let walkers = self.walkers.lock_or_recover();
-        walkers.get(&collection_id).map(|h| h.progress())
-    }
-}
-
-impl Drop for Engine {
-    fn drop(&mut self) {
-        if let Ok(mut walkers) = self.walkers.lock() {
-            for (_, mut handle) in walkers.drain() {
-                handle.cancel();
-                if let Some(jh) = handle.join_handle.take() {
-                    let _ = jh.join();
-                }
-            }
-        }
-    }
-}
-
-impl ThreadNavigation for Engine {
-    fn list_threads(&self) -> Vec<ThreadInfo> {
-        let mut threads: Vec<ThreadInfo> = self
-            .threads_iter()
-            .map(|(_, t)| {
-                let meta = self.thread_meta(t.thread_serial);
-                ThreadInfo {
-                    thread_serial: t.thread_serial,
-                    name: meta.name,
-                    state: meta.state,
-                }
-            })
-            .collect();
-        threads.sort_by_key(|t| t.thread_serial);
-        threads
-    }
-
-    fn select_thread(&self, thread_serial: u32) -> Option<ThreadInfo> {
-        self.thread_by_serial(thread_serial).map(|t| {
-            let meta = self.thread_meta(t.thread_serial);
-            ThreadInfo {
-                thread_serial: t.thread_serial,
-                name: meta.name,
-                state: meta.state,
-            }
-        })
-    }
-
-    fn get_stack_frames(&self, thread_serial: u32) -> Vec<FrameInfo> {
-        let trace_serial = self
-            .thread_by_serial(thread_serial)
-            .map(|t| t.stack_trace_serial);
-        let Some(trace_serial) = trace_serial else {
-            return vec![];
-        };
-        let Some(frame_ids) = self.stack_trace_frame_ids(trace_serial) else {
-            return vec![];
-        };
-        frame_ids
-            .iter()
-            .filter_map(|&fid| self.stack_frame(fid))
-            .map(|sf| {
-                let method_name = self.resolve_name(sf.method_name_string_id);
-                let class_name = self
-                    .class_by_serial(sf.class_serial)
-                    .map(|c| {
-                        let raw = self.resolve_name(c.class_name_string_id);
-                        jvm_to_java(&raw)
-                    })
-                    .unwrap_or_else(|| format!("<class:{}>", sf.class_serial));
-                let source_file = self.resolve_name(sf.source_file_string_id);
-                let source_file = if source_file.starts_with("<unknown:") {
-                    String::new()
-                } else {
-                    source_file
-                };
-                let has_variables = self.has_java_frame_roots(sf.frame_id);
-                FrameInfo {
-                    frame_id: sf.frame_id,
-                    method_name,
-                    class_name,
-                    source_file,
-                    line: LineNumber::from_raw(sf.line_number),
-                    has_variables,
-                }
-            })
-            .collect()
-    }
-
-    fn get_local_variables(&self, frame_id: u64) -> Vec<VariableInfo> {
-        let Some(ids) = self.java_frame_roots(frame_id) else {
-            return vec![];
-        };
-        ids.iter()
-            .enumerate()
-            .map(|(idx, &object_id)| VariableInfo {
-                index: idx,
-                value: if object_id == 0 {
-                    VariableValue::Null
-                } else {
-                    let (class_name, entry_count) =
-                        if let Some(raw) = HprofAccessor::read_instance(self, object_id) {
-                            let cn = self
-                                .class_name(raw.class_object_id)
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| "Object".to_string());
-                            let ec = collection_entry_count(&raw, &*self.hfile);
-                            (cn, ec)
-                        } else if let Some(meta) = self.find_object_array_meta(object_id) {
-                            ("Object[]".to_string(), Some(meta.num_elements as u64))
-                        } else if let Some((etype, bytes)) =
-                            HprofAccessor::find_prim_array(self, object_id)
-                        {
-                            let type_name = prim_array_type_name(etype).to_string();
-                            let esz = field_byte_size(etype, self.id_size());
-                            let cnt = if esz > 0 { bytes.len() / esz } else { 0 };
-                            (format!("{type_name}[]"), Some(cnt as u64))
-                        } else {
-                            ("Object".to_string(), None)
-                        };
-                    VariableValue::ObjectRef {
-                        id: object_id,
-                        class_name,
-                        entry_count,
-                    }
-                },
-            })
-            .collect()
-    }
-}
-
-impl ObjectInspector for Engine {
-    fn expand_object(&self, object_id: u64) -> Option<Vec<FieldInfo>> {
-        // Cache hit: return clone, entry promoted to MRU
-        if let Some(fields) = self.object_cache.get(object_id) {
-            return Some(fields);
-        }
-        // Cache miss: decode from mmap
-        let fields = self.decode_object_fields(object_id)?;
-        // Re-check after decode — another thread may
-        // have inserted while we were decoding
-        // (concurrent expand_object calls).
-        if let Some(fields) = self.object_cache.get(object_id) {
-            return Some(fields);
-        }
-        // Insert into cache, track memory
-        let mem = self.object_cache.insert(object_id, fields.clone());
-        self.memory_counter.add(mem);
-        // Evict LRU entries: trigger at 80%, target 60%
-        while self.memory_counter.usage_ratio() >= EVICTION_TRIGGER {
-            if let Some(freed) = self.object_cache.evict_lru() {
-                let current = self.memory_counter.current();
-                self.memory_counter.subtract(freed.min(current));
-                // Evict oldest skip-index entry to
-                // reclaim memory.
-                let mut si_guard = self.skip_indexes.lock_or_recover();
-                si_guard.pop_lru();
-                drop(si_guard);
-                if self.memory_counter.usage_ratio() < EVICTION_TARGET {
-                    break;
-                }
-            } else {
-                break; // cache empty
-            }
-        }
-        Some(fields)
-    }
-
-    fn class_of_object(&self, object_id: u64) -> Option<u64> {
-        let Some(raw) = Self::read_instance(&self.hfile, object_id) else {
-            dbg_log!("class_of_object(0x{:X}) -> <none>", object_id);
-            return None;
-        };
-        dbg_log!(
-            "class_of_object(0x{:X}) -> class=0x{:X}",
-            object_id,
-            raw.class_object_id
-        );
-        Some(raw.class_object_id)
-    }
-
-    fn get_static_fields(&self, class_object_id: u64) -> Vec<FieldInfo> {
-        let Some(class_dump) = self.class_dump(class_object_id) else {
-            dbg_log!(
-                "get_static_fields(class=0x{:X}) \
-                 -> class_dump missing",
-                class_object_id
-            );
-            return Vec::new();
-        };
-
-        dbg_log!(
-            "get_static_fields(class=0x{:X}) \
-             -> raw_static_fields={}",
-            class_object_id,
-            class_dump.static_fields.len()
-        );
-
-        let fields: Vec<FieldInfo> = class_dump
-            .static_fields
-            .iter()
-            .map(|f| FieldInfo {
-                name: self.resolve_name(f.name_string_id),
-                value: self.static_value_to_field_value(&f.value),
-            })
-            .collect();
-        dbg_log!(
-            "get_static_fields(class=0x{:X}) \
-             -> resolved_static_fields={}",
-            class_object_id,
-            fields.len()
-        );
-        fields
-    }
-
-    fn resolve_string(&self, object_id: u64) -> Option<String> {
-        let raw = Self::read_instance(&self.hfile, object_id)?;
-        let fields = crate::resolvers::decode_fields(&raw, &*self.hfile);
-        let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
-        let (elem_type, bytes) = self.find_prim_array(value_id)?;
-        Some(decode_prim_array_as_string(elem_type, &bytes))
-    }
-}
-
-impl CollectionBrowser for Engine {
-    fn get_page(&self, collection_id: u64, offset: usize, limit: usize) -> Option<CollectionPage> {
-        // Phase 1: drain walker (acquires+releases
-        // both walkers AND skip_indexes locks).
-        // Intentional two-phase approach for deadlock
-        // prevention. TOCTOU between phases is safe --
-        // both skip-index operations are monotonically
-        // additive and record() is idempotent.
-        self.drain_walker(collection_id);
-
-        // Phase 2: existing pagination (acquires
-        // skip_indexes lock independently)
-        let mut guard = self.skip_indexes.lock_or_recover();
-        let si = if offset > 0 {
-            if guard.get_mut(&collection_id).is_none() {
-                guard.put(
-                    collection_id,
-                    crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
-                );
-            }
-            guard.get_mut(&collection_id)
-        } else {
-            guard.get_mut(&collection_id)
-        };
-        crate::pagination::get_page(
-            self,
-            collection_id,
-            crate::pagination::PaginationContext::new(offset, limit, si),
-        )
-    }
-
-    fn drain_walkers(&self) {
-        let ids: Vec<u64> = {
-            let walkers = self.walkers.lock_or_recover();
-            walkers.keys().copied().collect()
-        };
-        for id in ids {
-            self.drain_walker(id);
-        }
-    }
-
-    fn spawn_walker(&self, collection_id: u64) {
-        Engine::spawn_walker(self, collection_id);
-    }
-
-    fn cancel_walker(&self, collection_id: u64) {
-        Engine::cancel_walker(self, collection_id);
-    }
-
-    fn walker_progress(&self, collection_id: u64) -> Option<usize> {
-        Engine::walker_progress(self, collection_id)
-    }
-}
-
-impl EngineMetrics for Engine {
-    fn memory_used(&self) -> usize {
-        self.memory_counter.current()
-    }
-
-    fn memory_budget(&self) -> u64 {
-        self.memory_counter.budget()
-    }
-
-    fn skeleton_bytes(&self) -> usize {
-        self.index_memory_size()
-    }
-
-    fn cache_bytes(&self) -> usize {
-        self.object_cache.total_bytes()
-    }
-
-    fn indexing_ratio(&self) -> f64 {
-        if self.hfile.stats.records_attempted == 0 {
-            return 100.0;
-        }
-        self.hfile.stats.records_indexed as f64 / self.hfile.stats.records_attempted as f64 * 100.0
-    }
-
-    fn is_fully_indexed(&self) -> bool {
-        self.hfile.stats.warnings.is_empty()
-            && (self.hfile.stats.records_attempted == 0
-                || self.hfile.stats.records_indexed >= self.hfile.stats.records_attempted)
-    }
-
-    fn warnings(&self) -> &[String] {
-        &self.hfile.stats.warnings
     }
 }
 

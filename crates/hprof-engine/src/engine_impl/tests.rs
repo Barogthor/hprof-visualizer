@@ -1,5 +1,7 @@
 use std::io::Write as IoWrite;
 
+use crate::engine::{CollectionBrowser, EngineMetrics, ObjectInspector, ThreadNavigation};
+
 use super::*;
 
 fn minimal_hprof_bytes() -> Vec<u8> {
