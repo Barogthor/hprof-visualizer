@@ -1,5 +1,6 @@
 //! Tests for pagination dispatch and extractors.
 use super::*;
+use crate::engine::FieldValue;
 use hprof_parser::{HprofFile, HprofTestBuilder};
 use std::io::Write;
 
@@ -1448,14 +1449,14 @@ mod batch_pre_resolution {
     // -- Task 4.3c: find_instance return type test --
     // (covered by find_instance_returns_valid_offset
     //  in hprof_file.rs builder_tests)
+}
 
-    #[test]
-    fn collection_extractors_are_registered_collections() {
-        for &(name, _) in super::COLLECTION_EXTRACTORS {
-            assert!(
-                crate::collection_registry::is_collection(name),
-                "Extractor {name} missing from collection_registry"
-            );
-        }
+#[test]
+fn collection_extractors_are_registered_collections() {
+    for &(name, _) in COLLECTION_EXTRACTORS {
+        assert!(
+            crate::collection_registry::is_collection(name),
+            "Extractor {name} missing from collection_registry"
+        );
     }
 }
