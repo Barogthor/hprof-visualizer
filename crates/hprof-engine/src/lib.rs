@@ -33,6 +33,7 @@ macro_rules! dbg_log {
 }
 
 pub mod cache;
+mod collection_registry;
 mod engine;
 mod engine_impl;
 mod field_utils;

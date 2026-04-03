@@ -42,28 +42,6 @@ use crate::{
     mutex_ext::MutexExt,
 };
 
-/// Collection short names used for entry count detection.
-///
-/// Must stay in sync with `COLLECTION_EXTRACTORS` in
-/// `pagination/mod.rs`. Includes types detected but not
-/// yet paginated (TreeMap, TreeSet, etc.).
-const COLLECTION_CLASS_SUFFIXES: &[&str] = &[
-    "HashMap",
-    "LinkedHashMap",
-    "TreeMap",
-    "ConcurrentHashMap",
-    "Hashtable",
-    "ArrayList",
-    "LinkedList",
-    "Vector",
-    "ArrayDeque",
-    "HashSet",
-    "LinkedHashSet",
-    "TreeSet",
-    "CopyOnWriteArrayList",
-    "PriorityQueue",
-];
-
 /// Navigation engine backed by a memory-mapped hprof file.
 ///
 /// Constructed via [`Engine::from_file`]. Implements [`NavigationEngine`]

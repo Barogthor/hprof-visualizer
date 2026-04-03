@@ -27,19 +27,16 @@ pub(crate) struct ObjectMetadata {
 ///
 /// Detects collection type by matching the short class
 /// name (after last `.`) against
-/// [`super::COLLECTION_CLASS_SUFFIXES`]. Then searches the
-/// immediate class hierarchy for an `Int` or `Long` field
-/// named `size`, `elementCount`, or `count`.
+/// `crate::collection_registry::is_collection`. Then
+/// searches the immediate class hierarchy for an `Int` or
+/// `Long` field named `size`, `elementCount`, or `count`.
 pub(crate) fn collection_entry_count(
     raw: &RawInstance,
     accessor: &dyn HprofAccessor,
 ) -> Option<u64> {
     let class_name = accessor.class_name(raw.class_object_id)?;
     let short_name = class_name.rsplit('.').next().unwrap_or(class_name);
-    if !super::COLLECTION_CLASS_SUFFIXES
-        .iter()
-        .any(|&s| short_name.eq_ignore_ascii_case(s))
-    {
+    if !crate::collection_registry::is_collection(short_name) {
         return None;
     }
 

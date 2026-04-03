@@ -94,12 +94,12 @@ fn extract_concurrent_map(
     extract_hash_map(accessor, raw, MapKind::Concurrent, ctx)
 }
 
-/// Maps collection short names to their extractor.
+/// Maps collection short names to their page extractor.
 ///
-/// Must stay in sync with `COLLECTION_CLASS_SUFFIXES`
-/// in `engine_impl/mod.rs` (that list is a superset —
-/// it includes types detected for entry count but not
-/// yet paginated).
+/// Extractors here are a subset of types recognised by
+/// `collection_registry::is_collection`.
+/// Types recognised by the registry but absent here are
+/// detected for entry-count display but not yet paginated.
 const COLLECTION_EXTRACTORS: &[(&str, ExtractorFn)] = &[
     ("ArrayList", extract_array_list_with_si),
     ("CopyOnWriteArrayList", extract_array_list_with_si),
