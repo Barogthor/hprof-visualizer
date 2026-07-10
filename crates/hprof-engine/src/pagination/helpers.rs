@@ -61,13 +61,16 @@ pub(super) fn preresolve_kv_page(
 /// Paginates key-value pairs collected from hash maps.
 ///
 /// `base_index` is the logical index of the first element in `all`
-/// (non-zero when resuming from a skip-index checkpoint).
+/// (non-zero when resuming from a skip-index checkpoint). `total` is the count
+/// the page reports, already capped by [`resolve_total_count`]. `exhausted`
+/// says the walk saw the whole map, which forces `has_more` to `false`.
 pub(super) fn paginate_kv_entries(
     all: &[(FieldValue, FieldValue)],
     total: u64,
     offset: usize,
     limit: usize,
     base_index: usize,
+    exhausted: bool,
 ) -> Option<CollectionPage> {
     let clamped_offset = offset.min(all.len());
     let remaining = all.len() - clamped_offset;
@@ -88,7 +91,7 @@ pub(super) fn paginate_kv_entries(
         entries,
         total_count: total,
         offset: base_index + clamped_offset,
-        has_more: (actual_end as u64) < total,
+        has_more: !exhausted && (actual_end as u64) < total,
     })
 }
 

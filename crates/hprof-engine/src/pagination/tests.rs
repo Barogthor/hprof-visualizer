@@ -136,6 +136,54 @@ fn build_linked_list_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> 
     builder.build()
 }
 
+/// Builds a HashMap hprof fixture declaring `declared` entries while its table
+/// holds `node_count` single-node buckets.
+///
+/// Classes: HashMap(id=3000), Node(id=4000). Instance 0x100 is the map, its
+/// `table` is the Object[] 0x900; bucket `i` lives at `0x400 + i * 0x100`.
+fn build_hash_map_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> {
+    let id_size: u32 = 8;
+    let (str_size, str_table) = (20u64, 21u64);
+    let (str_key, str_value, str_next) = (22u64, 23u64, 24u64);
+    let (str_cn, str_node_cn) = (25u64, 26u64);
+    let node_id = |i: usize| 0x400u64 + (i as u64) * 0x100;
+
+    let mut map_data = Vec::new();
+    map_data.extend_from_slice(&declared.to_be_bytes());
+    map_data.extend_from_slice(&0x900u64.to_be_bytes());
+
+    let table: Vec<u64> = (0..node_count).map(node_id).collect();
+
+    let mut builder = HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+        .add_string(str_size, "size")
+        .add_string(str_table, "table")
+        .add_string(str_key, "key")
+        .add_string(str_value, "value")
+        .add_string(str_next, "next")
+        .add_string(str_cn, "java/util/HashMap")
+        .add_string(str_node_cn, "java/util/HashMap$Node")
+        .add_class(1, 3000, 0, str_cn)
+        .add_class(2, 4000, 0, str_node_cn)
+        .add_class_dump(3000, 0, 4 + id_size, &[(str_size, 10), (str_table, 2)])
+        .add_class_dump(
+            4000,
+            0,
+            id_size * 3,
+            &[(str_key, 2), (str_value, 2), (str_next, 2)],
+        )
+        .add_instance(0x100, 0, 3000, &map_data)
+        .add_object_array(0x900, 0, 100, &table);
+
+    for i in 0..node_count {
+        let mut n_data = Vec::new();
+        n_data.extend_from_slice(&(0x10u64 + i as u64).to_be_bytes());
+        n_data.extend_from_slice(&(0x50u64 + i as u64).to_be_bytes());
+        n_data.extend_from_slice(&0u64.to_be_bytes());
+        builder = builder.add_instance(node_id(i), 0, 4000, &n_data);
+    }
+    builder.build()
+}
+
 /// Pagination over `ObjectArrayDump` and `PrimArrayDump`, including edge cases
 /// and `FieldValue::ObjectRef` enrichment for nested arrays.
 mod array_pagination {
@@ -1716,5 +1764,42 @@ mod truthful_pagination {
                 observed: 6,
             }]
         );
+    }
+
+    #[test]
+    fn hash_map_shorter_than_size_terminates_and_caps_total() {
+        let bytes = build_hash_map_fixture_sized(10, 6);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(5, 5, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.total_count, 6);
+        assert!(!page.has_more);
+        assert_eq!(
+            log.snapshot(),
+            vec![RuntimeWarning::ChainShorterThanSize {
+                collection_id: 0x100,
+                declared: 10,
+                observed: 6,
+            }]
+        );
+    }
+
+    #[test]
+    fn hash_map_page_filled_early_keeps_has_more() {
+        let bytes = build_hash_map_fixture_sized(10, 10);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 4, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 4);
+        assert_eq!(page.total_count, 10);
+        assert!(page.has_more);
+        assert!(log.snapshot().is_empty());
     }
 }

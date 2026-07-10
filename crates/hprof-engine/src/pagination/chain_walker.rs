@@ -21,7 +21,10 @@ pub(super) type KvEntry = (FieldValue, FieldValue);
 ///
 /// Records skip-index checkpoints at each node. Stops
 /// after `max_entries` are collected or the chain ends.
-/// Returns the entries collected from this chain.
+///
+/// Returns the entries collected from this chain, and whether the walk
+/// **aborted** — a cycle or an unreadable node cut it short, so the bucket was
+/// not fully seen and the map must not be reported as exhausted.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn walk_hashmap_chain(
     accessor: &dyn HprofAccessor,
@@ -33,15 +36,18 @@ pub(super) fn walk_hashmap_chain(
     checkpoint_base: usize,
     entries_so_far: usize,
     max_entries: usize,
-) -> Vec<KvEntry> {
+) -> (Vec<KvEntry>, bool) {
     let mut result = Vec::new();
     let mut node_id = start_node_id;
+    let mut aborted = false;
 
     while node_id != 0 {
         if !visited.insert(node_id) {
+            aborted = true;
             break;
         }
         let Some(node_raw) = accessor.read_instance(node_id) else {
+            aborted = true;
             break;
         };
 
@@ -91,7 +97,7 @@ pub(super) fn walk_hashmap_chain(
             break;
         }
     }
-    result
+    (result, aborted)
 }
 
 /// Walks a HashMap chain to find a specific target node
