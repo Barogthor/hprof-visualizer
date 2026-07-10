@@ -51,6 +51,10 @@ const EXPANSION_LOADING_THRESHOLD: Duration = Duration::from_millis(200);
 /// the threshold.
 const MINIMUM_SPINNER_DURATION: Duration = Duration::from_millis(400);
 
+/// How long a transient status message (e.g. "Terminal too narrow")
+/// outranks the latest session warning on the status bar (TUI-13).
+const STATUS_TTL: Duration = Duration::from_secs(3);
+
 /// Status bar spinner state — mutual exclusion by construction.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum SpinnerState {
@@ -170,8 +174,10 @@ pub struct App<E: NavigationEngine> {
     favorites_list_state: FavoritesPanelState,
     /// Focus before entering `Focus::Favorites`, restored on `Esc` / `F`.
     prev_focus: Focus,
-    /// Transient status bar message (e.g. "Terminal trop étroit"). Taken on render.
+    /// Transient status bar message (e.g. "Terminal trop étroit").
     ui_status: Option<String>,
+    /// When `ui_status` was last set — drives transient-status expiry.
+    ui_status_since: Option<Instant>,
     /// Terminal width as of the last render call.
     last_area_width: u16,
     /// Whether the keyboard shortcut help panel is visible.
@@ -226,6 +232,7 @@ impl<E: NavigationEngine> App<E> {
             favorites_list_state: FavoritesPanelState::default(),
             prev_focus: Focus::ThreadList,
             ui_status: None,
+            ui_status_since: None,
             last_area_width: 0,
             show_help: false,
             show_object_ids: false,
@@ -235,6 +242,15 @@ impl<E: NavigationEngine> App<E> {
             loading_until: None,
             keymap,
         }
+    }
+
+    /// Sets a transient status bar message and stamps its creation time.
+    ///
+    /// # Parameters
+    /// * `msg: String` — the message to display on the status bar.
+    fn set_status(&mut self, msg: String) {
+        self.ui_status = Some(msg);
+        self.ui_status_since = Some(Instant::now());
     }
 
     fn open_stack_for_selected_thread(&mut self, serial: u32) {
@@ -651,7 +667,7 @@ impl<E: NavigationEngine> App<E> {
                 .is_some_and(|s| s.expansion_state_for_path(p) != ExpansionPhase::Expanded)
         });
         if stale {
-            self.ui_status = Some("Pin context changed, retrying...".to_string());
+            self.set_status("Pin context changed, retrying...".to_string());
             let original = pending.original_path.clone();
             let segs = original.segments().to_vec();
             self.navigate_walk(pending.thread_id, original, vec![], &segs, 0);
@@ -972,7 +988,7 @@ impl<E: NavigationEngine> App<E> {
                     .into_iter()
                     .any(|t| t.thread_serial == thread_id.0);
                 if !thread_exists {
-                    self.ui_status = Some(format!("Thread '{thread_name}' no longer found"));
+                    self.set_status(format!("Thread '{thread_name}' no longer found"));
                     return AppAction::Continue;
                 }
 
@@ -1160,7 +1176,7 @@ impl<E: NavigationEngine> App<E> {
                         self.prev_focus = self.focus;
                         self.focus = Focus::Favorites;
                     } else if !self.pinned.is_empty() {
-                        self.ui_status = Some("Terminal trop étroit (< 120 cols)".to_string());
+                        self.set_status("Terminal trop étroit (< 120 cols)".to_string());
                     }
                 }
                 InputEvent::Tab => {
@@ -1968,7 +1984,7 @@ impl<E: NavigationEngine> App<E> {
                     self.prev_focus = self.focus;
                     self.focus = Focus::Favorites;
                 } else if !self.pinned.is_empty() {
-                    self.ui_status = Some("Terminal trop étroit (< 120 cols)".to_string());
+                    self.set_status("Terminal trop étroit (< 120 cols)".to_string());
                 }
             }
             InputEvent::Tab => {
@@ -2118,6 +2134,7 @@ impl<E: NavigationEngine> App<E> {
                         self.spinner_tick = 0;
                         self.ui_status =
                             Some("Failed to navigate — object not resolvable".to_string());
+                        self.ui_status_since = Some(Instant::now());
                     }
                     fallback.push((cid, pp.parent_path.clone()));
                     done.push((cid, offset));
@@ -2309,6 +2326,7 @@ impl<E: NavigationEngine> App<E> {
                         self.spinner_tick = 0;
                         self.ui_status =
                             Some("Failed to navigate — object not resolvable".to_string());
+                        self.ui_status_since = Some(Instant::now());
                     }
                     self.warnings
                         .add(format!("Object 0x{object_id:X} could not be resolved"));
@@ -2557,12 +2575,16 @@ impl<E: NavigationEngine> App<E> {
         // Status bar — resolve selected thread once, use StatusBar widget.
         let selected_serial = self.thread_list.selected_serial();
         let selected_thread = selected_serial.and_then(|s| self.engine.select_thread(s));
-        let last_warning: Option<String> = self
+        let session_warning: Option<String> = self
             .warnings
             .last()
             .map(str::to_string)
-            .or_else(|| self.engine.warnings().last().cloned())
-            .or_else(|| self.ui_status.take());
+            .or_else(|| self.engine.warnings().last().cloned());
+        let transient = self
+            .ui_status
+            .as_deref()
+            .zip(self.ui_status_since.map(|t| t.elapsed()));
+        let last_warning = resolve_status_line(transient, session_warning.as_deref(), STATUS_TTL);
         // Use is_fully_indexed() (integer comparison) rather than
         // indexing_ratio() == 100.0 to avoid floating-point imprecision.
         let file_indexed_pct = if self.engine.is_fully_indexed() {
@@ -2614,6 +2636,36 @@ impl<E: NavigationEngine> App<E> {
                 area,
             );
         }
+    }
+}
+
+/// Resolves which message the status bar shows this frame.
+///
+/// A transient status (e.g. "Terminal too narrow") wins while its age is
+/// below `transient_ttl`; after it expires the latest session warning shows;
+/// a transient with no competing warning shows regardless of age. Returns
+/// `None` when neither source has a message.
+///
+/// # Parameters
+/// * `transient: Option<(&str, Duration)>` — the transient message and its age.
+/// * `session_warning: Option<&str>` — the most recent session warning, if any.
+/// * `transient_ttl: Duration` — how long a transient outranks a warning.
+fn resolve_status_line(
+    transient: Option<(&str, Duration)>,
+    session_warning: Option<&str>,
+    transient_ttl: Duration,
+) -> Option<String> {
+    match (transient, session_warning) {
+        (Some((msg, age)), Some(warn)) => {
+            if age < transient_ttl {
+                Some(msg.to_string())
+            } else {
+                Some(warn.to_string())
+            }
+        }
+        (Some((msg, _)), None) => Some(msg.to_string()),
+        (None, Some(warn)) => Some(warn.to_string()),
+        (None, None) => None,
     }
 }
 

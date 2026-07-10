@@ -2715,6 +2715,50 @@ mod loading_and_warnings {
     }
 }
 
+mod status_line_priority {
+    //! Tests for `resolve_status_line` (TUI-13): a fresh transient status
+    //! outranks a session warning for `STATUS_TTL`, then falls back to it.
+    use super::*;
+
+    #[test]
+    fn transient_status_wins_over_session_warning_within_ttl() {
+        let out = resolve_status_line(
+            Some(("Terminal too narrow", Duration::from_millis(500))),
+            Some("135000 objects skipped"),
+            Duration::from_secs(3),
+        );
+        assert_eq!(out.as_deref(), Some("Terminal too narrow"));
+    }
+
+    #[test]
+    fn session_warning_shows_after_transient_ttl_expires() {
+        let out = resolve_status_line(
+            Some(("Terminal too narrow", Duration::from_secs(5))),
+            Some("135000 objects skipped"),
+            Duration::from_secs(3),
+        );
+        assert_eq!(out.as_deref(), Some("135000 objects skipped"));
+    }
+
+    #[test]
+    fn transient_shows_when_no_session_warning_even_if_old() {
+        let out = resolve_status_line(
+            Some(("Pin context changed", Duration::from_secs(5))),
+            None,
+            Duration::from_secs(3),
+        );
+        assert_eq!(out.as_deref(), Some("Pin context changed"));
+    }
+
+    #[test]
+    fn nothing_shows_when_both_absent() {
+        assert_eq!(
+            resolve_status_line(None, None, Duration::from_secs(3)),
+            None
+        );
+    }
+}
+
 mod favorites {
     //! Tests for the favorites panel: toggle visibility/focus, help overlay, navigate-to-source
     //! (exact thread, field, collection entry, stale path, nested entries, duplicate name resolution),
