@@ -102,24 +102,53 @@ fn init_profiling() -> tracing_chrome::FlushGuard {
     guard
 }
 
-/// Resolves the effective keymap preset using CLI > config > default (`azerty`).
+/// Resolves the keymap preset applying source-aware policy: an invalid CLI flag
+/// aborts; an invalid config value warns and falls back to `azerty`; absence of
+/// both yields `azerty`.
 ///
-/// Returns `Err(CliError::InvalidKeymap)` if the chosen name is not a valid preset.
+/// Warnings are written to stderr. See [`resolve_keymap_preset_with`] for a
+/// version taking an injectable warning sink.
 fn resolve_keymap_preset(cli: &Cli, config: &config::AppConfig) -> Result<KeymapPreset, CliError> {
-    let name = cli
-        .keymap
-        .as_deref()
-        .or(config.keymap.as_deref())
-        .unwrap_or("azerty");
-    name.parse::<KeymapPreset>()
-        .map_err(CliError::InvalidKeymap)
+    resolve_keymap_preset_with(cli, config, |m| eprintln!("{m}"))
 }
+
+/// [`resolve_keymap_preset`] with an injectable warning sink.
+///
+/// `warn` receives one `String` per non-fatal diagnostic (currently only the
+/// invalid-config-value fallback).
+fn resolve_keymap_preset_with<F: FnMut(String)>(
+    cli: &Cli,
+    config: &config::AppConfig,
+    mut warn: F,
+) -> Result<KeymapPreset, CliError> {
+    if let Some(k) = cli.keymap.as_deref() {
+        return k
+            .parse::<KeymapPreset>()
+            .map_err(|e| CliError::InvalidKeymap(format!("--keymap: {e}")));
+    }
+    if let Some(k) = config.keymap.as_deref() {
+        return match k.parse::<KeymapPreset>() {
+            Ok(preset) => Ok(preset),
+            Err(e) => {
+                warn(format!(
+                    "[warn] config file keymap: {e}; falling back to azerty"
+                ));
+                Ok(KeymapPreset::default())
+            }
+        };
+    }
+    Ok(KeymapPreset::default())
+}
+
+/// Minimum accepted memory budget. Below this the parser thrashes evicting
+/// immediately; reject at the boundary rather than pass a degenerate value.
+const MIN_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Resolves the effective memory budget in bytes from CLI > config > none.
 ///
 /// Returns `Ok(None)` when neither source sets a limit (engine auto-calculates).
 /// On a parse error the message names the source (`--memory-limit` vs
-/// `config file memory_limit`).
+/// `config file memory_limit`). Values below [`MIN_BUDGET_BYTES`] are rejected.
 fn resolve_budget(cli: &Cli, config: &config::AppConfig) -> Result<Option<u64>, CliError> {
     let (val, source) = match (cli.memory_limit.as_deref(), config.memory_limit.as_deref()) {
         (Some(v), _) => (v, "--memory-limit"),
@@ -128,6 +157,11 @@ fn resolve_budget(cli: &Cli, config: &config::AppConfig) -> Result<Option<u64>, 
     };
     let bytes = parse_memory_size(val)
         .map_err(|e| CliError::InvalidMemoryLimit(format!("{source}: {e}")))?;
+    if bytes < MIN_BUDGET_BYTES {
+        return Err(CliError::InvalidMemoryLimit(format!(
+            "{source}: minimum is 64M, got {val}"
+        )));
+    }
     Ok(Some(bytes))
 }
 
@@ -341,6 +375,28 @@ mod tests {
     }
 
     #[test]
+    fn resolve_budget_rejects_below_floor() {
+        let cli = cli_from(["hprof-visualizer", "--memory-limit", "1K", "h.hprof"].as_ref());
+        let cfg = cfg_with(None, None);
+        let err = resolve_budget(&cli, &cfg).unwrap_err().to_string();
+        assert!(err.contains("minimum is 64M"), "got: {err}");
+    }
+
+    #[test]
+    fn resolve_budget_zero_rejected() {
+        let cli = cli_from(["hprof-visualizer", "--memory-limit", "0", "h.hprof"].as_ref());
+        let cfg = cfg_with(None, None);
+        assert!(resolve_budget(&cli, &cfg).is_err());
+    }
+
+    #[test]
+    fn resolve_budget_accepts_floor_exactly() {
+        let cli = cli_from(["hprof-visualizer", "--memory-limit", "64M", "h.hprof"].as_ref());
+        let cfg = cfg_with(None, None);
+        assert_eq!(resolve_budget(&cli, &cfg).unwrap(), Some(64 * 1024 * 1024));
+    }
+
+    #[test]
     fn cli_parse_with_keymap_flag() {
         let cli =
             Cli::try_parse_from(["hprof-visualizer", "--keymap", "qwerty", "heap.hprof"]).unwrap();
@@ -387,6 +443,62 @@ mod tests {
             resolve_keymap_preset(&cli, &cfg).unwrap(),
             KeymapPreset::Azerty
         );
+    }
+
+    // --- keymap source policy matrix (CLI-06) ---
+
+    fn resolve_keymap_collecting(
+        cli_kmap: Option<&str>,
+        cfg_kmap: Option<&str>,
+    ) -> (Result<KeymapPreset, CliError>, Vec<String>) {
+        let mut args = vec!["hprof-visualizer"];
+        if let Some(k) = cli_kmap {
+            args.push("--keymap");
+            args.push(k);
+        }
+        args.push("h.hprof");
+        let cli = cli_from(&args);
+        let cfg = cfg_with(None, cfg_kmap);
+        let mut warns = Vec::new();
+        let res = resolve_keymap_preset_with(&cli, &cfg, |m| warns.push(m));
+        (res, warns)
+    }
+
+    #[test]
+    fn keymap_cli_invalid_aborts_naming_source() {
+        let (res, warns) = resolve_keymap_collecting(Some("querty"), None);
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("--keymap"), "got: {err}");
+        assert!(warns.is_empty());
+    }
+
+    #[test]
+    fn keymap_config_invalid_warns_and_defaults() {
+        let (res, warns) = resolve_keymap_collecting(None, Some("querty"));
+        assert_eq!(res.unwrap(), KeymapPreset::Azerty);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("config file keymap"), "got: {}", warns[0]);
+    }
+
+    #[test]
+    fn keymap_cli_valid_overrides_invalid_config() {
+        let (res, warns) = resolve_keymap_collecting(Some("qwerty"), Some("querty"));
+        assert_eq!(res.unwrap(), KeymapPreset::Qwerty);
+        assert!(warns.is_empty());
+    }
+
+    #[test]
+    fn keymap_config_valid_used_when_cli_absent() {
+        let (res, warns) = resolve_keymap_collecting(None, Some("qwerty"));
+        assert_eq!(res.unwrap(), KeymapPreset::Qwerty);
+        assert!(warns.is_empty());
+    }
+
+    #[test]
+    fn keymap_both_absent_defaults_silently() {
+        let (res, warns) = resolve_keymap_collecting(None, None);
+        assert_eq!(res.unwrap(), KeymapPreset::Azerty);
+        assert!(warns.is_empty());
     }
 
     #[test]
