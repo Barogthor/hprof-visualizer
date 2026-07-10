@@ -10,9 +10,7 @@ use std::ops::ControlFlow;
 use crate::engine::{FieldInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::decode_fields;
-use crate::resolvers::{extract_obj_ref_id, field_value};
-
-use super::skip_index::{SkipCheckpoint, SkipIndex};
+use crate::resolvers::extract_obj_ref_id;
 
 /// A single key-value entry collected during chain walk.
 pub(super) type KvEntry = (FieldValue, FieldValue);
@@ -74,90 +72,6 @@ pub(super) fn walk_chain(
         }
         node_id = extract_obj_ref_id(&fields, "next").unwrap_or(0);
     }
-}
-
-/// Walks a single HashMap bucket chain starting from
-/// `start_node_id`, collecting key-value entries.
-///
-/// Records skip-index checkpoints at each node. Stops
-/// after `max_entries` are collected or the chain ends.
-///
-/// Returns the entries collected from this chain and the [`ChainStop`] reason
-/// the walk halted; the caller uses it to tell a truncated bucket
-/// ([`ChainStop::ReadFailed`], which still permits map exhaustion) from a
-/// corrupt cycle ([`ChainStop::CycleDetected`], which does not).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn walk_hashmap_chain(
-    accessor: &dyn HprofAccessor,
-    start_node_id: u64,
-    current_slot: usize,
-    val_field_name: &str,
-    visited: &mut HashSet<u64>,
-    mut skip_index: Option<&mut SkipIndex>,
-    checkpoint_base: usize,
-    entries_so_far: usize,
-    max_entries: usize,
-) -> (Vec<KvEntry>, ChainStop) {
-    let mut result = Vec::new();
-    let mut node_id = start_node_id;
-
-    let stop = loop {
-        if node_id == 0 {
-            break ChainStop::Ended;
-        }
-        if !visited.insert(node_id) {
-            break ChainStop::CycleDetected;
-        }
-        let Some(node_raw) = accessor.read_instance(node_id) else {
-            break ChainStop::ReadFailed;
-        };
-
-        if let Some(si) = skip_index.as_deref_mut() {
-            si.record(
-                checkpoint_base + entries_so_far + result.len(),
-                SkipCheckpoint::HashMapSlot {
-                    slot_index: current_slot,
-                    node_id,
-                },
-            );
-        }
-
-        let node_fields = decode_fields(&node_raw, accessor);
-
-        let key = field_value(&node_fields, "key").unwrap_or(FieldValue::Null);
-        if matches!(key, FieldValue::Null) {
-            dbg_log!(
-                "walk_hashmap_chain: node 0x{:X} \
-                 missing 'key'",
-                node_id
-            );
-        }
-        let value = field_value(&node_fields, val_field_name).unwrap_or(FieldValue::Null);
-        if matches!(value, FieldValue::Null) {
-            dbg_log!(
-                "walk_hashmap_chain: node 0x{:X} \
-                 missing '{}'",
-                node_id,
-                val_field_name
-            );
-        }
-
-        let next_opt = extract_obj_ref_id(&node_fields, "next");
-        if next_opt.is_none() {
-            dbg_log!(
-                "walk_hashmap_chain: node 0x{:X} \
-                 missing 'next'",
-                node_id
-            );
-        }
-        result.push((key, value));
-        node_id = next_opt.unwrap_or(0);
-
-        if entries_so_far + result.len() >= max_entries {
-            break ChainStop::Halted;
-        }
-    };
-    (result, stop)
 }
 
 /// Walks a HashMap chain to find a specific target node

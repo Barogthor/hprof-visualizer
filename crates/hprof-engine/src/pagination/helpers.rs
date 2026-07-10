@@ -6,7 +6,7 @@ use hprof_parser::{
     PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_SHORT,
 };
 
-use crate::engine::{CollectionPage, EntryInfo, FieldValue};
+use crate::engine::FieldValue;
 use crate::hprof_accessor::HprofAccessor;
 use crate::runtime_warning::{RuntimeWarning, RuntimeWarningLog};
 
@@ -56,46 +56,6 @@ pub(super) fn preresolve_kv_page(
         let batch = accessor.batch_find_instances(&obj_ids);
         accessor.insert_offset_batch(&batch.offsets);
     }
-}
-
-/// Paginates key-value pairs collected from hash maps.
-///
-/// `base_index` is the logical index of the first element in `all`
-/// (non-zero when resuming from a skip-index checkpoint). `total` drives the
-/// reported `total_count`, already capped by [`resolve_total_count`]. `declared`
-/// is the raw `size` from the dump and drives the `has_more` comparison, guarded
-/// by `exhausted`: when the walk saw the whole map, `has_more` is forced to
-/// `false`, which is what makes that guard load-bearing rather than a tautology.
-pub(super) fn paginate_kv_entries(
-    all: &[(FieldValue, FieldValue)],
-    total: u64,
-    declared: u64,
-    offset: usize,
-    limit: usize,
-    base_index: usize,
-    exhausted: bool,
-) -> Option<CollectionPage> {
-    let clamped_offset = offset.min(all.len());
-    let remaining = all.len() - clamped_offset;
-    let actual_limit = limit.min(remaining);
-
-    let entries: Vec<EntryInfo> = all[clamped_offset..clamped_offset + actual_limit]
-        .iter()
-        .enumerate()
-        .map(|(i, (k, v))| EntryInfo {
-            index: base_index + clamped_offset + i,
-            key: Some(k.clone()),
-            value: v.clone(),
-        })
-        .collect();
-    let actual_end = base_index + clamped_offset + entries.len();
-
-    Some(CollectionPage {
-        entries,
-        total_count: total,
-        offset: base_index + clamped_offset,
-        has_more: !exhausted && (actual_end as u64) < declared,
-    })
 }
 
 /// Pushes `warning` when a sink is attached.

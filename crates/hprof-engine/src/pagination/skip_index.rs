@@ -91,6 +91,15 @@ impl SkipIndex {
     pub(crate) fn is_complete(&self) -> bool {
         self.complete
     }
+
+    /// Drops every checkpoint and clears the complete flag.
+    ///
+    /// Used when a resume finds corrupt metadata (a cycle) and the extractor must
+    /// re-walk from the head with no stale checkpoint to seek to.
+    pub(crate) fn clear(&mut self) {
+        self.checkpoints.clear();
+        self.complete = false;
+    }
 }
 
 #[cfg(test)]
@@ -191,5 +200,15 @@ mod tests {
         let (idx, cp) = si.nearest_before(7).unwrap();
         assert_eq!(idx, 5);
         assert_eq!(*cp, cp5);
+    }
+
+    #[test]
+    fn clear_drops_checkpoints_and_complete() {
+        let mut si = SkipIndex::new(3);
+        si.record(0, SkipCheckpoint::LinkedListNode { node_id: 1 });
+        si.mark_complete();
+        si.clear();
+        assert!(si.nearest_before(0).is_none());
+        assert!(!si.is_complete());
     }
 }

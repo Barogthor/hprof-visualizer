@@ -1982,6 +1982,41 @@ mod truthful_pagination {
         assert!(log.snapshot().is_empty());
     }
 
+    /// ENG-07 for HashMap: a deep page keeps only the window and reports the
+    /// correct indices/values.
+    #[test]
+    fn hash_map_deep_page_matches_ground_truth_slice() {
+        let bytes = build_hash_map_fixture_sized(50, 50);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 50, None)).unwrap();
+        let deep = get_page(&hfile, 0x100, PaginationContext::new(40, 5, None)).unwrap();
+
+        assert_eq!(deep.entries.len(), 5);
+        assert_eq!(deep.offset, 40);
+        for (i, e) in deep.entries.iter().enumerate() {
+            assert_eq!(e.index, 40 + i);
+            assert_eq!(e.value, full.entries[40 + i].value, "value at {}", 40 + i);
+            assert_eq!(e.key, full.entries[40 + i].key, "key at {}", 40 + i);
+        }
+    }
+
+    #[test]
+    fn hash_map_offset_past_end_is_empty_and_exhausted() {
+        let bytes = build_hash_map_fixture_sized(10, 6);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(20, 5, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert!(page.entries.is_empty());
+        assert_eq!(page.offset, 6);
+        assert_eq!(page.total_count, 6);
+        assert!(!page.has_more);
+        assert_eq!(log.snapshot().len(), 1);
+    }
+
     /// D6: `limit == 0` is a valid request. It yields no entries, and `has_more`
     /// answers the only question left: is anything at or past `offset`?
     #[test]
