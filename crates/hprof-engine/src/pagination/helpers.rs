@@ -109,11 +109,12 @@ pub(super) fn emit(warnings: Option<&RuntimeWarningLog>, warning: RuntimeWarning
 ///
 /// When the walk `exhausted` the chain and saw fewer entries than the dump
 /// declared, the declared count is a lie: cap it to `observed` and warn once per
-/// collection. An unreadable node counts as exhaustion here — `walk_linked_list_chain`
-/// zeroes `node_id` when `read_instance` fails, so the truncated list caps and warns.
-/// This conflation is intentional: the warning is how a mid-chain read failure
-/// surfaces. Any stop that may leave the chain live (page full, iteration cap,
-/// cycle) leaves `declared` untouched.
+/// collection. An unreadable node counts as exhaustion here — callers treat
+/// [`ChainStop::ReadFailed`](super::chain_walker::ChainStop::ReadFailed) the same
+/// as [`ChainStop::Ended`](super::chain_walker::ChainStop::Ended), so a truncated
+/// list caps and warns. This conflation is intentional: the warning is how a
+/// mid-chain read failure surfaces. Any stop that may leave the chain live (page
+/// full, cycle) leaves `declared` untouched.
 pub(super) fn resolve_total_count(
     exhausted: bool,
     observed: u64,

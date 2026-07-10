@@ -1,14 +1,59 @@
 //! LinkedList pagination extractor.
 
+use std::collections::HashSet;
+use std::ops::ControlFlow;
+
 use hprof_parser::RawInstance;
 
 use super::PaginationContext;
-use super::chain_walker::walk_linked_list_chain;
+use super::chain_walker::{ChainSink, ChainStop, walk_chain};
 use super::helpers::resolve_total_count;
-use super::skip_index::SkipCheckpoint;
-use crate::engine::{CollectionPage, EntryInfo, FieldValue};
+use super::skip_index::{SkipCheckpoint, SkipIndex};
+use crate::engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
-use crate::resolvers::{decode_fields, extract_int, extract_obj_ref_id};
+use crate::resolvers::{decode_fields, extract_int, extract_obj_ref_id, field_value};
+
+/// Collects a LinkedList page: records a checkpoint at every node, keeps only the
+/// items inside `[window_start, window_start + limit)`, and stops once the window
+/// is filled. `seen` counts every node visited (window or not).
+struct ListPageSink<'a> {
+    window_start: usize,
+    limit: usize,
+    checkpoint_base: usize,
+    skip_index: Option<&'a mut SkipIndex>,
+    items: Vec<FieldValue>,
+    seen: usize,
+}
+
+impl ChainSink for ListPageSink<'_> {
+    fn on_node(&mut self, node_id: u64, fields: &[FieldInfo]) -> ControlFlow<()> {
+        if let Some(si) = self.skip_index.as_deref_mut() {
+            si.record(
+                self.checkpoint_base + self.seen,
+                SkipCheckpoint::LinkedListNode { node_id },
+            );
+        }
+        if self.seen >= self.window_start && self.items.len() < self.limit {
+            let item = field_value(fields, "item").unwrap_or(FieldValue::Null);
+            self.items.push(item);
+        }
+        self.seen += 1;
+        if self.seen >= self.window_start + self.limit {
+            // The window is full. If this node is also the true end of the
+            // chain (`next == 0`), let `walk_chain` discover that on its own
+            // next iteration instead of breaking here — that costs no extra
+            // read (`fields` for this node is already decoded) and lets a
+            // page that exactly exhausts the chain report `ChainStop::Ended`
+            // rather than `Halted`, so the caller marks the collection
+            // (and its skip-index) truthfully complete.
+            let next = extract_obj_ref_id(fields, "next").unwrap_or(0);
+            if next != 0 {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
 
 /// Walks `first` → `next` chain for LinkedList.
 ///
@@ -53,63 +98,57 @@ pub(super) fn extract_linked_list(
     }
 
     let adjusted_offset = offset - checkpoint_index;
-    let target_count = adjusted_offset + limit;
-    let max_iter = (total as usize).saturating_sub(checkpoint_index);
-    let mut visited = std::collections::HashSet::new();
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut sink = ListPageSink {
+        window_start: adjusted_offset,
+        limit,
+        checkpoint_base: checkpoint_index,
+        skip_index: skip_index.as_deref_mut(),
+        items: Vec::new(),
+        seen: 0,
+    };
+    let stop = walk_chain(accessor, node_id, &mut visited, &mut sink);
+    let seen = sink.seen;
+    let items = sink.items;
 
-    let (items, final_node_id) = walk_linked_list_chain(
-        accessor,
-        node_id,
-        &mut visited,
-        skip_index.as_deref_mut(),
-        checkpoint_index,
-        target_count,
-        max_iter,
-    );
-
-    let exhausted = final_node_id == 0;
+    let exhausted = matches!(stop, ChainStop::Ended | ChainStop::ReadFailed);
     if exhausted && let Some(si) = skip_index {
         si.mark_complete();
     }
 
-    let observed = (checkpoint_index + items.len()) as u64;
+    let observed = (checkpoint_index + seen) as u64;
     let total_reported = resolve_total_count(exhausted, observed, total, collection_id, warnings);
 
-    // Batch pre-resolve uncached item object IDs
-    let clamped_offset = (adjusted_offset as u64).min(total) as usize;
-    let ll_end = (clamped_offset + limit).min(items.len());
-    if clamped_offset < ll_end {
-        let obj_ids: Vec<u64> = items[clamped_offset..ll_end]
-            .iter()
-            .filter_map(|fv| match fv {
-                FieldValue::ObjectRef { id, .. } if *id != 0 => Some(*id),
-                _ => None,
-            })
-            .filter(|id| !accessor.contains_offset(id))
-            .collect();
-        if !obj_ids.is_empty() {
-            let batch = accessor.batch_find_instances(&obj_ids);
-            accessor.insert_offset_batch(&batch.offsets);
-        }
+    let window_start = adjusted_offset.min(seen);
+    let obj_ids: Vec<u64> = items
+        .iter()
+        .filter_map(|fv| match fv {
+            FieldValue::ObjectRef { id, .. } if *id != 0 => Some(*id),
+            _ => None,
+        })
+        .filter(|id| !accessor.contains_offset(id))
+        .collect();
+    if !obj_ids.is_empty() {
+        let batch = accessor.batch_find_instances(&obj_ids);
+        accessor.insert_offset_batch(&batch.offsets);
     }
 
-    let page_items: Vec<EntryInfo> = items
+    let page_offset = checkpoint_index + window_start;
+    let entries: Vec<EntryInfo> = items
         .into_iter()
-        .skip(clamped_offset)
-        .take(limit)
         .enumerate()
         .map(|(i, value)| EntryInfo {
-            index: checkpoint_index + clamped_offset + i,
+            index: page_offset + i,
             key: None,
             value,
         })
         .collect();
-    let actual_end = checkpoint_index + clamped_offset + page_items.len();
+    let actual_end = page_offset + entries.len();
 
     Some(CollectionPage {
-        entries: page_items,
+        entries,
         total_count: total_reported,
-        offset: checkpoint_index + clamped_offset,
-        has_more: !exhausted && (actual_end as u64) < total,
+        offset: page_offset,
+        has_more: !exhausted && (actual_end as u64) < total_reported,
     })
 }

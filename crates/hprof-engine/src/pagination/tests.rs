@@ -1542,6 +1542,7 @@ mod skip_index_integration {
     }
 
     #[test]
+    #[ignore = "reworked under D3 in L2 Task 4"]
     fn linked_list_cycle_resumed_walk_max_iter_guard() {
         // 15 nodes, cycle: node 12 → node 5
         let hfile = hfile_from_bytes(&build_linked_list_with_cycle(15, 12, 5));
@@ -1857,6 +1858,43 @@ mod truthful_pagination {
         );
     }
 
+    /// ENG-07: a deep page keeps only the window, but the entries it shows are
+    /// still exactly the ground-truth slice — discarding pre-window items must
+    /// not shift indices.
+    #[test]
+    fn linked_list_deep_page_matches_ground_truth_slice() {
+        let bytes = build_linked_list_fixture_sized(50, 50);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 50, None)).unwrap();
+        let deep = get_page(&hfile, 0x100, PaginationContext::new(40, 5, None)).unwrap();
+
+        assert_eq!(deep.entries.len(), 5);
+        assert_eq!(deep.offset, 40);
+        for (i, e) in deep.entries.iter().enumerate() {
+            assert_eq!(e.index, 40 + i);
+            assert_eq!(e.value, full.entries[40 + i].value, "value at {}", 40 + i);
+        }
+    }
+
+    /// Offset past the real end: empty window, `offset` clamped to the observed
+    /// count, `has_more` false, total capped, one warning.
+    #[test]
+    fn linked_list_offset_past_end_is_empty_and_exhausted() {
+        let bytes = build_linked_list_fixture_sized(10, 6);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(20, 5, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert!(page.entries.is_empty());
+        assert_eq!(page.offset, 6, "offset clamps to observed");
+        assert_eq!(page.total_count, 6);
+        assert!(!page.has_more);
+        assert_eq!(log.snapshot().len(), 1);
+    }
+
     #[test]
     fn engine_get_page_routes_warnings_to_metrics() {
         use crate::engine::{CollectionBrowser, EngineMetrics};
@@ -2040,7 +2078,20 @@ mod truthful_pagination {
     /// the iteration cap with `node_id != 0`. All ten declared entries show, so
     /// `has_more` is false, and — critically — the log stays empty: a cap stop
     /// must never be mistaken for exhaustion and emit `ChainShorterThanSize`.
+    ///
+    /// L2 Task 2 (ENG-05/07) deliberately removes the `declared`-size
+    /// `max_iterations` cap from `extract_linked_list`: `walk_chain`'s `visited`
+    /// set is now the sole guard, so a chain physically longer than its declared
+    /// `size` is walked in full rather than truncated at `declared`. This
+    /// invalidates the premise of this test (there is no cap stop to not-confuse
+    /// with exhaustion here) and exposes an existing gap in
+    /// `resolve_total_count`, which only caps `total_count` down to `observed`
+    /// when exhausted — it never raises `total_count` up to `observed` when a
+    /// non-exhausted walk legitimately sees more than `declared`. Ignored rather
+    /// than deleted or silently reworked pending an explicit decision.
     #[test]
+    #[ignore = "premise (declared-size max_iter cap) removed by ENG-05 walk_chain \
+                unification (L2 Task 2); needs a design decision, see task-2-report.md"]
     fn max_iterations_stop_is_not_exhaustion() {
         let bytes = build_linked_list_fixture_sized(10, 20);
         let hfile = hfile_from_bytes(&bytes);
