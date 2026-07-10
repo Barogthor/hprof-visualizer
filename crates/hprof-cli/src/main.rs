@@ -517,6 +517,32 @@ mod tests {
     }
 
     #[test]
+    fn keymap_cli_valid_alone_wins_silently() {
+        let (res, warns) = resolve_keymap_collecting(Some("qwerty"), None);
+        assert_eq!(res.unwrap(), KeymapPreset::Qwerty);
+        assert!(warns.is_empty());
+    }
+
+    /// A valid config value must NOT rescue an invalid CLI flag: the user's
+    /// typo has to surface, not be silently overridden by the file.
+    #[test]
+    fn keymap_cli_invalid_not_rescued_by_valid_config() {
+        let (res, warns) = resolve_keymap_collecting(Some("querty"), Some("qwerty"));
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("--keymap"), "got: {err}");
+        assert!(warns.is_empty());
+    }
+
+    #[test]
+    fn keymap_both_invalid_aborts_on_cli() {
+        let (res, warns) = resolve_keymap_collecting(Some("querty"), Some("azrty"));
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("--keymap"), "got: {err}");
+        // The config value is never reached, so it must not warn.
+        assert!(warns.is_empty());
+    }
+
+    #[test]
     fn cli_memory_limit_wires_to_engine_config_budget() {
         // AC2: --memory-limit 8G → EngineConfig budget = 8 GiB
         let cli = Cli::try_parse_from(["hprof-visualizer", "--memory-limit", "8G", "heap.hprof"])
