@@ -5,16 +5,17 @@
 //! skip-index checkpoints incrementally. Deep page jumps
 //! become fast once the walker has covered that range.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
-use rustc_hash::FxHashSet;
-
+use crate::engine::FieldInfo;
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::decode_fields;
 use crate::resolvers::extract_obj_ref_id;
 
+use super::chain_walker::{ChainSink, walk_chain};
 use super::skip_index::{SKIP_INTERVAL, SkipCheckpoint};
 
 /// Maximum number of concurrent background walkers.
@@ -34,6 +35,94 @@ pub(crate) enum WalkMessage {
     },
     /// Walk completed — all entries traversed.
     Complete,
+}
+
+/// Checkpoint flavour a [`BackgroundSink`] records. Set per bucket for a HashMap
+/// (the slot index changes); fixed for a LinkedList.
+enum CheckpointStyle {
+    Map { slot: usize },
+    List,
+}
+
+/// [`ChainSink`] for the background pre-walk: counts entries, drops a checkpoint
+/// every `SKIP_INTERVAL`, batch-sends every `BATCH_SEND_INTERVAL`, and stops the
+/// walk when cancellation is requested.
+struct BackgroundSink<'a> {
+    tx: &'a Sender<WalkMessage>,
+    progress: &'a Arc<AtomicUsize>,
+    cancel: &'a Arc<AtomicBool>,
+    style: CheckpointStyle,
+    batch_buf: Vec<(usize, SkipCheckpoint)>,
+    entry_count: usize,
+    /// Set when a `tx.send` failed — the driver stops walking further buckets.
+    disconnected: bool,
+}
+
+impl<'a> BackgroundSink<'a> {
+    fn new(
+        tx: &'a Sender<WalkMessage>,
+        progress: &'a Arc<AtomicUsize>,
+        cancel: &'a Arc<AtomicBool>,
+        style: CheckpointStyle,
+    ) -> Self {
+        Self {
+            tx,
+            progress,
+            cancel,
+            style,
+            batch_buf: Vec::new(),
+            entry_count: 0,
+            disconnected: false,
+        }
+    }
+
+    fn checkpoint(&self, node_id: u64) -> SkipCheckpoint {
+        match self.style {
+            CheckpointStyle::Map { slot } => SkipCheckpoint::HashMapSlot {
+                slot_index: slot,
+                node_id,
+            },
+            CheckpointStyle::List => SkipCheckpoint::LinkedListNode { node_id },
+        }
+    }
+
+    /// Sends any buffered checkpoints. Marks `disconnected` if the receiver is gone.
+    fn flush(&mut self) {
+        if self.batch_buf.is_empty() {
+            return;
+        }
+        if self
+            .tx
+            .send(WalkMessage::Batch {
+                checkpoints: std::mem::take(&mut self.batch_buf),
+            })
+            .is_err()
+        {
+            self.disconnected = true;
+        }
+    }
+}
+
+impl ChainSink for BackgroundSink<'_> {
+    fn on_node(&mut self, node_id: u64, _fields: &[FieldInfo]) -> ControlFlow<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.flush();
+            return ControlFlow::Break(());
+        }
+        if self.entry_count.is_multiple_of(SKIP_INTERVAL) {
+            let cp = self.checkpoint(node_id);
+            self.batch_buf.push((self.entry_count, cp));
+        }
+        self.entry_count += 1;
+        self.progress.store(self.entry_count, Ordering::Relaxed);
+        if self.entry_count.is_multiple_of(BATCH_SEND_INTERVAL) {
+            self.flush();
+            if self.disconnected {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Handle to a running background walker thread.
@@ -202,8 +291,8 @@ fn walk_hash_map(
     walk_hash_map_entries(accessor, &table_elements, tx, progress, cancel);
 }
 
-/// Iterates HashMap table slots and chains, emitting
-/// skip-index checkpoints and progress updates.
+/// Iterates HashMap table slots and chains, emitting skip-index checkpoints
+/// and progress updates via a [`BackgroundSink`].
 fn walk_hash_map_entries(
     accessor: &dyn HprofAccessor,
     table_elements: &[u64],
@@ -211,67 +300,25 @@ fn walk_hash_map_entries(
     progress: &Arc<AtomicUsize>,
     cancel: &Arc<AtomicBool>,
 ) {
-    let mut batch_buf: Vec<(usize, SkipCheckpoint)> = Vec::new();
-    let mut entry_count: usize = 0;
-    let mut visited = FxHashSet::default();
+    let mut sink = BackgroundSink::new(tx, progress, cancel, CheckpointStyle::Map { slot: 0 });
+    let mut visited = std::collections::HashSet::new();
 
     for (slot_idx, &slot_id) in table_elements.iter().enumerate() {
         if slot_id == 0 {
             continue;
         }
-        let mut node_id = slot_id;
-        while node_id != 0 {
-            if cancel.load(Ordering::Relaxed) {
-                if !batch_buf.is_empty() {
-                    let _ = tx.send(WalkMessage::Batch {
-                        checkpoints: std::mem::take(&mut batch_buf),
-                    });
-                }
-                return;
-            }
-            if !visited.insert(node_id) {
-                break;
-            }
-            let Some(node_raw) = accessor.read_instance(node_id) else {
-                break;
-            };
-
-            if entry_count.is_multiple_of(SKIP_INTERVAL) {
-                batch_buf.push((
-                    entry_count,
-                    SkipCheckpoint::HashMapSlot {
-                        slot_index: slot_idx,
-                        node_id,
-                    },
-                ));
-            }
-
-            let node_fields = decode_fields(&node_raw, accessor);
-            node_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
-            entry_count += 1;
-            progress.store(entry_count, Ordering::Relaxed);
-
-            if entry_count.is_multiple_of(BATCH_SEND_INTERVAL)
-                && tx
-                    .send(WalkMessage::Batch {
-                        checkpoints: std::mem::take(&mut batch_buf),
-                    })
-                    .is_err()
-            {
-                return;
-            }
+        sink.style = CheckpointStyle::Map { slot: slot_idx };
+        let stop = walk_chain(accessor, slot_id, &mut visited, &mut sink);
+        if matches!(stop, super::chain_walker::ChainStop::Halted)
+            && (sink.disconnected || cancel.load(Ordering::Relaxed))
+        {
+            return;
         }
     }
-
-    // Flush remaining checkpoints
-    if !batch_buf.is_empty() {
-        let _ = tx.send(WalkMessage::Batch {
-            checkpoints: batch_buf,
-        });
-    }
+    sink.flush();
 }
 
-/// Background walk for LinkedList.
+/// Background walk for LinkedList via a [`BackgroundSink`].
 fn walk_linked_list(
     accessor: &dyn HprofAccessor,
     raw: &hprof_parser::RawInstance,
@@ -280,58 +327,15 @@ fn walk_linked_list(
     cancel: &Arc<AtomicBool>,
 ) {
     let fields = decode_fields(raw, accessor);
-
-    let mut node_id = extract_obj_ref_id(&fields, "first").unwrap_or(0);
-
-    if node_id == 0 {
+    let first = extract_obj_ref_id(&fields, "first").unwrap_or(0);
+    if first == 0 {
         return;
     }
 
-    let mut batch_buf: Vec<(usize, SkipCheckpoint)> = Vec::new();
-    let mut entry_count: usize = 0;
-    let mut visited = FxHashSet::default();
-
-    while node_id != 0 {
-        if cancel.load(Ordering::Relaxed) {
-            if !batch_buf.is_empty() {
-                let _ = tx.send(WalkMessage::Batch {
-                    checkpoints: std::mem::take(&mut batch_buf),
-                });
-            }
-            return;
-        }
-        if !visited.insert(node_id) {
-            break;
-        }
-        let Some(node_raw) = accessor.read_instance(node_id) else {
-            break;
-        };
-
-        if entry_count.is_multiple_of(SKIP_INTERVAL) {
-            batch_buf.push((entry_count, SkipCheckpoint::LinkedListNode { node_id }));
-        }
-
-        let node_fields = decode_fields(&node_raw, accessor);
-        node_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
-        entry_count += 1;
-        progress.store(entry_count, Ordering::Relaxed);
-
-        if entry_count.is_multiple_of(BATCH_SEND_INTERVAL)
-            && tx
-                .send(WalkMessage::Batch {
-                    checkpoints: std::mem::take(&mut batch_buf),
-                })
-                .is_err()
-        {
-            return;
-        }
-    }
-
-    if !batch_buf.is_empty() {
-        let _ = tx.send(WalkMessage::Batch {
-            checkpoints: batch_buf,
-        });
-    }
+    let mut sink = BackgroundSink::new(tx, progress, cancel, CheckpointStyle::List);
+    let mut visited = std::collections::HashSet::new();
+    walk_chain(accessor, first, &mut visited, &mut sink);
+    sink.flush();
 }
 
 /// HashSet/LinkedHashSet: delegate to HashMap walk via

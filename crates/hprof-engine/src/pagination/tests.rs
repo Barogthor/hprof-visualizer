@@ -1464,7 +1464,11 @@ mod skip_index_integration {
 
     /// Builds a LinkedList with `n` nodes where node at
     /// `cycle_from` links back to node at `cycle_to`.
-    fn build_linked_list_with_cycle(n: usize, cycle_from: usize, cycle_to: usize) -> Vec<u8> {
+    pub(super) fn build_linked_list_with_cycle(
+        n: usize,
+        cycle_from: usize,
+        cycle_to: usize,
+    ) -> Vec<u8> {
         let id_size: u32 = 8;
         let str_size = 10u64;
         let str_first = 11u64;
@@ -2111,5 +2115,83 @@ mod truthful_pagination {
             log.snapshot().is_empty(),
             "L2/D3 will warn on cycles; today the residual must stay silent"
         );
+    }
+}
+
+/// Direct coverage of the shared `walk_chain` primitive: it must classify a
+/// self-terminating chain, a cycle, and a dangling `next` distinctly, and stop
+/// early when the sink says so.
+mod walk_chain_primitive {
+    use std::collections::HashSet;
+    use std::ops::ControlFlow;
+
+    use super::skip_index_integration::{build_linked_list_n, build_linked_list_with_cycle};
+    use super::*;
+    use crate::engine::FieldInfo;
+    use crate::pagination::chain_walker::{ChainSink, ChainStop, walk_chain};
+
+    /// Records visited node ids; optionally breaks after `stop_after` nodes.
+    struct CollectSink {
+        seen: Vec<u64>,
+        stop_after: Option<usize>,
+    }
+
+    impl ChainSink for CollectSink {
+        fn on_node(&mut self, node_id: u64, _fields: &[FieldInfo]) -> ControlFlow<()> {
+            self.seen.push(node_id);
+            match self.stop_after {
+                Some(n) if self.seen.len() >= n => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    #[test]
+    fn ended_when_next_is_zero() {
+        // 4-node LinkedList: 0x200..0x203, last next == 0.
+        let hfile = hfile_from_bytes(&build_linked_list_n(4));
+        let first = 0x200u64;
+        let mut visited = HashSet::new();
+        let mut sink = CollectSink {
+            seen: Vec::new(),
+            stop_after: None,
+        };
+
+        let stop = walk_chain(&hfile, first, &mut visited, &mut sink);
+
+        assert!(matches!(stop, ChainStop::Ended));
+        assert_eq!(sink.seen.len(), 4);
+    }
+
+    #[test]
+    fn cycle_detected_and_each_node_seen_once() {
+        // 15 nodes, node 12 links back to node 5.
+        let hfile = hfile_from_bytes(&build_linked_list_with_cycle(15, 12, 5));
+        let mut visited = HashSet::new();
+        let mut sink = CollectSink {
+            seen: Vec::new(),
+            stop_after: None,
+        };
+
+        let stop = walk_chain(&hfile, 0x200, &mut visited, &mut sink);
+
+        assert!(matches!(stop, ChainStop::CycleDetected));
+        let unique: HashSet<u64> = sink.seen.iter().copied().collect();
+        assert_eq!(unique.len(), sink.seen.len(), "no node visited twice");
+    }
+
+    #[test]
+    fn halted_when_sink_breaks() {
+        let hfile = hfile_from_bytes(&build_linked_list_n(10));
+        let mut visited = HashSet::new();
+        let mut sink = CollectSink {
+            seen: Vec::new(),
+            stop_after: Some(3),
+        };
+
+        let stop = walk_chain(&hfile, 0x200, &mut visited, &mut sink);
+
+        assert!(matches!(stop, ChainStop::Halted));
+        assert_eq!(sink.seen.len(), 3);
     }
 }

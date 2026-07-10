@@ -5,8 +5,9 @@
 //! length and nesting depth.
 
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 
-use crate::engine::FieldValue;
+use crate::engine::{FieldInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::decode_fields;
 use crate::resolvers::{extract_obj_ref_id, field_value};
@@ -16,21 +17,63 @@ use super::skip_index::{SkipCheckpoint, SkipIndex};
 /// A single key-value entry collected during chain walk.
 pub(super) type KvEntry = (FieldValue, FieldValue);
 
-/// Why a bucket-chain walk stopped.
+/// Why a chain walk stopped.
 ///
-/// Distinguishes the two stop reasons that must NOT be conflated: a
-/// `ReadFailed` truncates only its own bucket (the slot loop still visits the
-/// rest, so the reachable map is fully seen), whereas a `CycleDetected` is
-/// corrupt metadata that leaves the map non-exhausted.
+/// `ReadFailed` truncates only the current chain (for a HashMap the slot loop
+/// still visits the remaining buckets, so the reachable map is fully seen),
+/// whereas `CycleDetected` is corrupt metadata that leaves the collection
+/// non-exhausted. `Halted` means the [`ChainSink`] asked to stop (page filled or
+/// cancellation) — the chain may hold more.
 pub(super) enum ChainStop {
-    /// `next == 0`: the bucket ended on its own.
+    /// `next == 0`: the chain ended on its own.
     Ended,
-    /// The page filled (`max_entries`); the bucket may hold more.
-    PageFull,
-    /// A node could not be read; the bucket is truncated here.
+    /// The sink returned `ControlFlow::Break`.
+    Halted,
+    /// A node could not be read; the chain is truncated here.
     ReadFailed,
     /// The chain revisits a node: corrupt metadata.
     CycleDetected,
+}
+
+/// Per-node visitor for [`walk_chain`].
+///
+/// `walk_chain` owns the traversal (cycle guard, reads, following `"next"`); the
+/// sink owns what each node means — collecting entries, recording checkpoints,
+/// counting, or honouring a cancel flag.
+pub(super) trait ChainSink {
+    /// Handles the node at `node_id` with its decoded `fields`. Returning
+    /// [`ControlFlow::Break`] stops the walk with [`ChainStop::Halted`].
+    fn on_node(&mut self, node_id: u64, fields: &[FieldInfo]) -> ControlFlow<()>;
+}
+
+/// Walks a `"next"`-linked node chain from `start`, invoking `sink` per node.
+///
+/// Cycle-safe: a node already in `visited` ends the walk as
+/// [`ChainStop::CycleDetected`]. Reads each node via `read_instance`; a failed
+/// read stops as [`ChainStop::ReadFailed`]. Returns why the walk stopped.
+pub(super) fn walk_chain(
+    accessor: &dyn HprofAccessor,
+    start: u64,
+    visited: &mut HashSet<u64>,
+    sink: &mut dyn ChainSink,
+) -> ChainStop {
+    let mut node_id = start;
+    loop {
+        if node_id == 0 {
+            return ChainStop::Ended;
+        }
+        if !visited.insert(node_id) {
+            return ChainStop::CycleDetected;
+        }
+        let Some(raw) = accessor.read_instance(node_id) else {
+            return ChainStop::ReadFailed;
+        };
+        let fields = decode_fields(&raw, accessor);
+        if sink.on_node(node_id, &fields).is_break() {
+            return ChainStop::Halted;
+        }
+        node_id = extract_obj_ref_id(&fields, "next").unwrap_or(0);
+    }
 }
 
 /// Walks a single HashMap bucket chain starting from
@@ -111,7 +154,7 @@ pub(super) fn walk_hashmap_chain(
         node_id = next_opt.unwrap_or(0);
 
         if entries_so_far + result.len() >= max_entries {
-            break ChainStop::PageFull;
+            break ChainStop::Halted;
         }
     };
     (result, stop)
