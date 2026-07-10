@@ -32,7 +32,10 @@ pub trait ParseProgressObserver {
     /// monotonically increasing — the counter is
     /// incremented on the main thread after each
     /// segment result is merged.
-    fn on_segment_completed(&mut self, done: usize, total: usize);
+    ///
+    /// Default no-op — legacy signal superseded by
+    /// [`ParseProgressObserver::on_heap_bytes_extracted`].
+    fn on_segment_completed(&mut self, _done: usize, _total: usize) {}
 
     /// Thread name resolution progress.
     ///

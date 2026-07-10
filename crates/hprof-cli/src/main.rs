@@ -83,17 +83,24 @@ fn run() -> Result<(), CliError> {
 /// Initializes `tracing-chrome` + rolling file logging for the `dev-profiling`
 /// feature.
 ///
-/// Returns the [`tracing_chrome::FlushGuard`] that must be held for the
-/// process lifetime, otherwise the trace file is truncated on drop.
+/// Artifacts are written under `{temp_dir}/hprof-visualizer/` rather than the
+/// current working directory. Returns the [`tracing_chrome::FlushGuard`] that
+/// must be held for the process lifetime, otherwise the trace file is
+/// truncated on drop.
 #[cfg(feature = "dev-profiling")]
 fn init_profiling() -> tracing_chrome::FlushGuard {
     use tracing_subscriber::prelude::*;
     use tracing_subscriber::{EnvFilter, fmt};
 
+    let base = std::env::temp_dir().join("hprof-visualizer");
+    let logs = base.join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let trace_path = base.join("trace.json");
+
     let (chrome_layer, guard) = tracing_chrome::ChromeLayerBuilder::new()
-        .file("trace.json")
+        .file(trace_path.to_string_lossy().into_owned())
         .build();
-    let file_appender = tracing_appender::rolling::never(".", "logs/hprof-debug.log");
+    let file_appender = tracing_appender::rolling::never(&logs, "hprof-debug.log");
     let file_layer = fmt::layer()
         .with_writer(file_appender)
         .with_ansi(false)
@@ -104,7 +111,7 @@ fn init_profiling() -> tracing_chrome::FlushGuard {
         .with(chrome_layer)
         .with(file_layer)
         .init();
-    tracing::debug!("=== hprof-debug logging active ===");
+    tracing::debug!("profiling artifacts under {}", base.display());
     guard
 }
 
