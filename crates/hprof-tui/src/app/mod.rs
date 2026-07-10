@@ -23,7 +23,7 @@ use ratatui::{
 
 use crate::{
     favorites::{PinnedItem, PinnedSnapshot, snapshot_from_cursor},
-    input::{self, InputEvent},
+    input::{self, InputEvent, InputMode},
     keymap::Keymap,
     views::{
         favorites_panel::{FavoritesPanel, FavoritesPanelState},
@@ -1030,6 +1030,20 @@ impl<E: NavigationEngine> App<E> {
     /// Returns whether the favorites panel is visible given the current state.
     fn favorites_visible(&self) -> bool {
         !self.pinned.is_empty() && self.last_area_width >= MIN_WIDTH_FAVORITES_PANEL
+    }
+
+    /// Returns the keyboard translation context for the next key event.
+    ///
+    /// [`InputMode::TextEntry`] iff the thread list holds focus **and** its
+    /// search field is active. The focus condition matters: `Tab` moves focus
+    /// out of the list without deactivating the search, and text-entry capture
+    /// must not leak into the stack or favorites panels.
+    pub(crate) fn input_mode(&self) -> InputMode {
+        if self.focus == Focus::ThreadList && self.thread_list.is_search_active() {
+            InputMode::TextEntry
+        } else {
+            InputMode::Normal
+        }
     }
 
     fn handle_thread_list_input(&mut self, event: InputEvent) -> AppAction {
@@ -2690,7 +2704,7 @@ fn run_loop<E: NavigationEngine + Send + Sync + 'static>(
         if event::poll(Duration::from_millis(16))?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
-            && let Some(ev) = input::from_key(key, &app.keymap, input::InputMode::Normal)
+            && let Some(ev) = input::from_key(key, &app.keymap, app.input_mode())
             && app.handle_input(ev) == AppAction::Quit
         {
             return Ok(());

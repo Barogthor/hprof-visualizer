@@ -510,6 +510,48 @@ mod thread_navigation {
     }
 
     #[test]
+    fn input_mode_is_normal_before_search_activates() {
+        let engine = StubEngine::with_threads(&["main"]);
+        let app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        assert_eq!(app.input_mode(), InputMode::Normal);
+    }
+
+    #[test]
+    fn input_mode_is_text_entry_while_searching_the_thread_list() {
+        let engine = StubEngine::with_threads(&["main"]);
+        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        app.handle_input(InputEvent::SearchActivate);
+        assert_eq!(app.input_mode(), InputMode::TextEntry);
+    }
+
+    /// R1a: `Tab` moves focus without deactivating the search. The mode must
+    /// follow the focus, otherwise the whole app stays in text entry and the
+    /// bound letters go dead in the stack panel.
+    ///
+    /// `Tab` only moves focus away from the thread list when a stack is
+    /// already open (see `tab_from_thread_list_with_search_active_moves_to_stack_frames`),
+    /// so a stack is opened first and focus is reset to `ThreadList` to
+    /// simulate returning to it, mirroring that existing test's setup.
+    #[test]
+    fn tab_during_search_leaves_text_entry_mode() {
+        let frames = vec![make_frame(10)];
+        let engine = StubEngine::with_threads_and_frames(&["main"], frames);
+        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        app.handle_input(InputEvent::Enter); // → StackFrames, stack_state = Some(...)
+        app.focus = Focus::ThreadList; // simulate returning to thread list
+        app.handle_input(InputEvent::SearchActivate);
+        assert_eq!(app.input_mode(), InputMode::TextEntry);
+
+        app.handle_input(InputEvent::Tab);
+
+        assert!(
+            app.thread_list.is_search_active(),
+            "Tab must not deactivate the search — the mode must depend on focus too"
+        );
+        assert_eq!(app.input_mode(), InputMode::Normal);
+    }
+
+    #[test]
     fn handle_input_search_char_appends_to_filter_query() {
         let engine = StubEngine::with_threads(&["main", "worker"]);
         let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
