@@ -12,6 +12,7 @@ use super::skip_index::{SkipCheckpoint, SkipIndex};
 use crate::engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::{decode_fields, extract_int, extract_obj_ref_id, field_value};
+use crate::runtime_warning::{DegradedRegistry, RuntimeWarningLog};
 
 /// Collects a LinkedList page: records a checkpoint at every node, keeps only the
 /// items inside `[window_start, window_start + limit)`, and stops once the window
@@ -27,6 +28,10 @@ struct ListPageSink<'a> {
     skip_index: Option<&'a mut SkipIndex>,
     items: Vec<FieldValue>,
     seen: usize,
+    /// Set when the walk stopped because it reached `max_entries` rather than
+    /// the window or a natural chain end. Read by the resume-cycle degrade
+    /// check in `extract_linked_list`.
+    reached_bound: bool,
 }
 
 impl ChainSink for ListPageSink<'_> {
@@ -49,13 +54,18 @@ impl ChainSink for ListPageSink<'_> {
             self.items.push(item);
         }
         self.seen += 1;
-        if self.seen >= self.window_start + self.limit || self.seen >= self.max_entries {
+        let bound_hit = self.seen >= self.max_entries;
+        if self.seen >= self.window_start + self.limit || bound_hit {
             // The window (or the declared-size bound) is reached. If this node is
             // also the true end of the chain (`next == 0`), let `walk_chain`
             // discover that on its next iteration instead of breaking here — a
             // free check (`fields` is already decoded) so an exactly-exhausting
             // page reports `ChainStop::Ended`, not `Halted`, and marks complete.
+            // `reached_bound` is set only in this break arm: a natural end
+            // (`next == 0`) at exactly the bound is the benign exactly-exhausting
+            // case above, not a bound overrun.
             if extract_obj_ref_id(fields, "next").unwrap_or(0) != 0 {
+                self.reached_bound = bound_hit;
                 return ControlFlow::Break(());
             }
         }
@@ -78,6 +88,7 @@ pub(super) fn extract_linked_list(
     let limit = ctx.limit;
     let collection_id = ctx.collection_id;
     let warnings = ctx.warnings;
+    let degraded = ctx.degraded;
     let mut skip_index = ctx.skip_index;
     let fields = decode_fields(raw, accessor);
 
@@ -116,10 +127,30 @@ pub(super) fn extract_linked_list(
         skip_index: skip_index.as_deref_mut(),
         items: Vec::new(),
         seen: 0,
+        reached_bound: false,
     };
     let stop = walk_chain(accessor, node_id, &mut visited, &mut sink);
     let seen = sink.seen;
+    let reached_bound = sink.reached_bound;
     let items = sink.items;
+
+    // D3: a resumed walk (`checkpoint_index > 0`) that revisits a node or
+    // overruns the declared bound means the checkpoint disagrees with `size` —
+    // corrupt metadata. A from-head walk hitting the bound is the benign
+    // over-long case (Task 2) and must NOT take this path, hence the guard.
+    let corrupt = matches!(stop, ChainStop::CycleDetected) || reached_bound;
+    if checkpoint_index > 0 && corrupt {
+        return degrade_and_rewalk_list(
+            accessor,
+            raw,
+            offset,
+            limit,
+            collection_id,
+            warnings,
+            degraded,
+            skip_index,
+        );
+    }
 
     let exhausted = matches!(stop, ChainStop::Ended | ChainStop::ReadFailed);
     if exhausted && let Some(si) = skip_index {
@@ -161,4 +192,37 @@ pub(super) fn extract_linked_list(
         offset: page_offset,
         has_more: !exhausted && (actual_end as u64) < total_reported,
     })
+}
+
+/// D3: a resumed walk hit a cycle. Clear the stale checkpoints, record the
+/// collection degraded (warn once), and re-walk from the head with no skip-index.
+#[allow(clippy::too_many_arguments)]
+fn degrade_and_rewalk_list(
+    accessor: &dyn HprofAccessor,
+    raw: &RawInstance,
+    offset: usize,
+    limit: usize,
+    collection_id: u64,
+    warnings: Option<&RuntimeWarningLog>,
+    degraded: Option<&DegradedRegistry>,
+    skip_index: Option<&mut SkipIndex>,
+) -> Option<CollectionPage> {
+    if let Some(si) = skip_index {
+        si.clear();
+    }
+    if let Some(reg) = degraded
+        && reg.mark(collection_id)
+    {
+        super::helpers::emit(
+            warnings,
+            crate::runtime_warning::RuntimeWarning::DegradedCollection { collection_id },
+        );
+    }
+    let mut ctx = PaginationContext::new(offset, limit, None);
+    ctx.collection_id = collection_id;
+    let ctx = match warnings {
+        Some(w) => ctx.with_warnings(w),
+        None => ctx,
+    };
+    extract_linked_list(accessor, raw, ctx)
 }

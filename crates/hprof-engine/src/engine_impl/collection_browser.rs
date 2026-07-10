@@ -106,6 +106,12 @@ impl Engine {
             return;
         }
 
+        // Degraded (corrupt, cyclic metadata): no skip-index to build, and
+        // walking it again would just re-hit the cycle.
+        if self.degraded.contains(collection_id) {
+            return;
+        }
+
         // Already complete: skip re-walk
         {
             let mut si_guard = self.skip_indexes.lock_or_recover();
@@ -189,7 +195,8 @@ impl CollectionBrowser for Engine {
             self,
             collection_id,
             crate::pagination::PaginationContext::new(offset, limit, si)
-                .with_warnings(&self.runtime_warnings),
+                .with_warnings(&self.runtime_warnings)
+                .with_degraded(&self.degraded),
         )
     }
 

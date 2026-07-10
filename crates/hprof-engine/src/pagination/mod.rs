@@ -17,7 +17,7 @@ use hprof_parser::RawInstance;
 
 use crate::engine::CollectionPage;
 use crate::hprof_accessor::HprofAccessor;
-use crate::runtime_warning::RuntimeWarningLog;
+use crate::runtime_warning::{DegradedRegistry, RuntimeWarningLog};
 use hashmap::MapKind;
 
 pub(crate) use background_walker::{
@@ -36,6 +36,9 @@ pub(crate) struct PaginationContext<'a> {
     pub(crate) collection_id: u64,
     /// Sink for navigation-time warnings. `None` in unit tests that ignore them.
     pub(crate) warnings: Option<&'a RuntimeWarningLog>,
+    /// Registry of collections found to have corrupt (cyclic) metadata. `None`
+    /// in unit tests that do not exercise degradation.
+    pub(crate) degraded: Option<&'a DegradedRegistry>,
 }
 
 impl<'a> PaginationContext<'a> {
@@ -46,12 +49,19 @@ impl<'a> PaginationContext<'a> {
             skip_index,
             collection_id: 0,
             warnings: None,
+            degraded: None,
         }
     }
 
     /// Attaches the sink the extractors report chain truncation to.
     pub(crate) fn with_warnings(mut self, warnings: &'a RuntimeWarningLog) -> Self {
         self.warnings = Some(warnings);
+        self
+    }
+
+    /// Attaches the degraded-collection registry.
+    pub(crate) fn with_degraded(mut self, degraded: &'a DegradedRegistry) -> Self {
+        self.degraded = Some(degraded);
         self
     }
 }
@@ -110,6 +120,11 @@ pub(crate) fn get_page(
     mut ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
     ctx.collection_id = collection_id;
+    if let Some(reg) = ctx.degraded
+        && reg.contains(collection_id)
+    {
+        ctx.skip_index = None;
+    }
     let offset = ctx.offset;
     let limit = ctx.limit;
 

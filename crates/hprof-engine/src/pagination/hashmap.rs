@@ -13,7 +13,7 @@ use super::{PaginationContext, SkipIndex};
 use crate::engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::{decode_fields, extract_obj_ref_id, field_value, find_collection_size};
-use crate::runtime_warning::RuntimeWarningLog;
+use crate::runtime_warning::{DegradedRegistry, RuntimeWarningLog};
 
 /// Distinguishes standard HashMap from ConcurrentHashMap,
 /// which uses different field names for node values.
@@ -45,6 +45,9 @@ struct MapWalk<'a> {
     /// Carrier of the runtime warnings emitted for this page.
     collection_id: u64,
     warnings: Option<&'a RuntimeWarningLog>,
+    /// Registry of collections with corrupt (cyclic) metadata. `None` in unit
+    /// tests that do not exercise degradation.
+    degraded: Option<&'a DegradedRegistry>,
 }
 
 /// Collects a HashMap page across bucket walks: records a checkpoint at every
@@ -62,6 +65,10 @@ struct MapPageSink<'a> {
     skip_index: Option<&'a mut SkipIndex>,
     entries: Vec<KvEntry>,
     seen: usize,
+    /// Set when the walk stopped because it reached `max_entries` rather than
+    /// the window. Read by the resume-cycle degrade check in
+    /// `extract_hash_map`.
+    reached_bound: bool,
 }
 
 impl ChainSink for MapPageSink<'_> {
@@ -88,7 +95,9 @@ impl ChainSink for MapPageSink<'_> {
             self.entries.push((key, value));
         }
         self.seen += 1;
-        if self.seen >= self.window_start + self.limit || self.seen >= self.max_entries {
+        let bound_hit = self.seen >= self.max_entries;
+        if self.seen >= self.window_start + self.limit || bound_hit {
+            self.reached_bound = bound_hit;
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
@@ -124,6 +133,7 @@ pub(super) fn extract_hash_map(
         val_field_name,
         collection_id,
         warnings,
+        degraded: ctx.degraded,
     };
 
     let SlotStart {
@@ -149,6 +159,17 @@ pub(super) fn extract_hash_map(
     ) else {
         return extract_hash_map_full(accessor, &table_elements, &walk, skip_index);
     };
+
+    // D3: a resumed walk (`checkpoint_index > 0`) that revisits a node or
+    // overruns the declared bound means the checkpoint disagrees with `size` —
+    // corrupt metadata. The re-walk below passes `skip_index: None`, so its
+    // `resolve_slot_start` always returns `checkpoint_index == 0`, which keeps
+    // this guard false and prevents re-entry: recursion depth is exactly 1. A
+    // from-head bucket cycle simply sets `cycle_detected` and is reported as
+    // non-exhausted (unchanged L1 behaviour), matching the LinkedList guard.
+    if checkpoint_index > 0 && (slots.cycle_detected || slots.reached_bound) {
+        return degrade_and_rewalk_map(accessor, raw, map_kind, &walk, skip_index);
+    }
 
     finish_hash_map_page(
         accessor,
@@ -219,6 +240,9 @@ struct SlotWalk {
     cycle_detected: bool,
     /// Every remaining slot was consumed before the window filled.
     slots_completed: bool,
+    /// The declared-size bound (`max_entries`) was reached without the chain
+    /// ending. Read by the resume-cycle degrade check in `extract_hash_map`.
+    reached_bound: bool,
 }
 
 /// Walks `table_elements[start_slot..]`, chaining each non-empty bucket via
@@ -251,6 +275,7 @@ fn walk_slots(
         skip_index,
         entries: Vec::new(),
         seen: 0,
+        reached_bound: false,
     };
     let mut cycle_detected = false;
     let mut slots_completed = true;
@@ -282,6 +307,7 @@ fn walk_slots(
         seen: sink.seen,
         cycle_detected,
         slots_completed,
+        reached_bound: sink.reached_bound,
     })
 }
 
@@ -363,4 +389,35 @@ fn extract_hash_map_full(
         skip_index.as_deref_mut(),
     )?;
     finish_hash_map_page(accessor, walk, slots, 0, walk.offset, skip_index)
+}
+
+/// D3 for HashMap: clear checkpoints, mark degraded (warn once), re-walk from
+/// slot 0 with no skip-index.
+fn degrade_and_rewalk_map(
+    accessor: &dyn HprofAccessor,
+    raw: &RawInstance,
+    map_kind: MapKind,
+    walk: &MapWalk<'_>,
+    skip_index: Option<&mut SkipIndex>,
+) -> Option<CollectionPage> {
+    if let Some(si) = skip_index {
+        si.clear();
+    }
+    if let Some(reg) = walk.degraded
+        && reg.mark(walk.collection_id)
+    {
+        super::helpers::emit(
+            walk.warnings,
+            crate::runtime_warning::RuntimeWarning::DegradedCollection {
+                collection_id: walk.collection_id,
+            },
+        );
+    }
+    let mut ctx = PaginationContext::new(walk.offset, walk.limit, None);
+    ctx.collection_id = walk.collection_id;
+    let ctx = match walk.warnings {
+        Some(w) => ctx.with_warnings(w),
+        None => ctx,
+    };
+    extract_hash_map(accessor, raw, map_kind, ctx)
 }

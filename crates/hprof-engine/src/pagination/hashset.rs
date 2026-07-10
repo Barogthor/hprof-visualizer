@@ -18,6 +18,7 @@ pub(super) fn extract_hash_set(
     let limit = ctx.limit;
     let collection_id = ctx.collection_id;
     let warnings = ctx.warnings;
+    let degraded = ctx.degraded;
     let skip_index = ctx.skip_index;
     let fields = decode_fields(raw, accessor);
 
@@ -34,6 +35,7 @@ pub(super) fn extract_hash_set(
             skip_index,
             collection_id,
             warnings,
+            degraded,
         },
     )?;
 

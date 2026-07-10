@@ -2411,6 +2411,106 @@ fn skip_index_lazy_creation_via_engine() {
     );
 }
 
+// -- L2 Task 4: degraded-collection Engine integration (ENG-04 / D3) --
+
+/// Builds a LinkedList with `n` nodes where node at `cycle_from` links back to
+/// node at `cycle_to` (mirrors `pagination::tests::build_linked_list_with_cycle`,
+/// not reusable here across the crate's separate `#[cfg(test)]` module trees).
+fn build_linked_list_with_cycle_bytes(n: usize, cycle_from: usize, cycle_to: usize) -> Vec<u8> {
+    use hprof_parser::HprofTestBuilder;
+    let id_size: u32 = 8;
+    let (str_size, str_first, str_last, str_item, str_next, str_prev) =
+        (10u64, 11u64, 12u64, 13u64, 14u64, 15u64);
+    let (str_cn, str_node_cn) = (16u64, 17u64);
+
+    let mut ll_data = Vec::new();
+    ll_data.extend_from_slice(&(n as i32).to_be_bytes());
+    ll_data.extend_from_slice(&0x200u64.to_be_bytes());
+    ll_data.extend_from_slice(&(0x200u64 + (n - 1) as u64).to_be_bytes());
+
+    let mut builder = HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+        .add_string(str_size, "size")
+        .add_string(str_first, "first")
+        .add_string(str_last, "last")
+        .add_string(str_item, "item")
+        .add_string(str_next, "next")
+        .add_string(str_prev, "prev")
+        .add_string(str_cn, "java/util/LinkedList")
+        .add_string(str_node_cn, "java/util/LinkedList$Node")
+        .add_class(1, 1000, 0, str_cn)
+        .add_class(2, 2000, 0, str_node_cn)
+        .add_class_dump(
+            1000,
+            0,
+            4 + id_size * 2,
+            &[(str_size, 10), (str_first, 2), (str_last, 2)],
+        )
+        .add_class_dump(
+            2000,
+            0,
+            id_size * 3,
+            &[(str_item, 2), (str_next, 2), (str_prev, 2)],
+        )
+        .add_instance(0x100, 0, 1000, &ll_data);
+
+    for i in 0..n {
+        let node_id = 0x200u64 + i as u64;
+        let item_id = 0x10u64 + i as u64;
+        let next_id = if i == cycle_from {
+            0x200u64 + cycle_to as u64
+        } else if i + 1 < n {
+            0x200u64 + (i + 1) as u64
+        } else {
+            0u64
+        };
+        let mut node_data = Vec::new();
+        node_data.extend_from_slice(&item_id.to_be_bytes());
+        node_data.extend_from_slice(&next_id.to_be_bytes());
+        node_data.extend_from_slice(&0u64.to_be_bytes());
+        builder = builder.add_instance(node_id, 0, 2000, &node_data);
+    }
+
+    builder.build()
+}
+
+/// A resumed walk that lands on corrupt (cyclic) metadata degrades the
+/// collection: it warns once and `spawn_walker` becomes a no-op thereafter, so
+/// the cycle is never re-hit by a background walk.
+#[test]
+fn degraded_collection_warns_once_and_blocks_spawn_walker() {
+    use crate::runtime_warning::RuntimeWarning;
+
+    // 105 nodes, node 102 -> node 95: the checkpoint at the production
+    // SKIP_INTERVAL (100) lands just before the cycle re-enters visited
+    // territory, so a resume from it overruns the declared bound.
+    let bytes = build_linked_list_with_cycle_bytes(105, 102, 95);
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&bytes).unwrap();
+    tmp.flush().unwrap();
+
+    let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+
+    // First call at offset=100 lazily allocates the skip-index and records a
+    // checkpoint at 100 while walking from the head (checkpoint_index == 0,
+    // so this call itself is the benign from-head-cycle case).
+    let _ = engine.get_page(0x100, 100, 5);
+    assert!(engine.runtime_warnings().is_empty());
+
+    // Second call resumes from the checkpoint at 100 and hits the bound
+    // before the chain naturally ends: degrade + warn once.
+    let _ = engine.get_page(0x100, 100, 5);
+    assert_eq!(
+        engine.runtime_warnings(),
+        vec![RuntimeWarning::DegradedCollection {
+            collection_id: 0x100
+        }]
+    );
+
+    // spawn_walker refuses to walk a degraded collection.
+    engine.spawn_walker(0x100);
+    assert!(engine.walker_progress(0x100).is_none());
+}
+
 // -- Story 11.7: Background walker Engine integration --
 
 mod walker_integration {

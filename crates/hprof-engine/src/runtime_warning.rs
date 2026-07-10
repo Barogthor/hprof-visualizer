@@ -137,9 +137,52 @@ impl RuntimeWarningLog {
     }
 }
 
+/// Maximum degraded-collection ids retained before further ones are treated as
+/// already-known (bounds memory for pathological dumps).
+const MAX_DEGRADED: usize = 1024;
+
+/// Session-scoped set of collection ids whose metadata is corrupt (a cycle was
+/// found). Lives outside the skip-index LRU: a degraded flag on an evictable
+/// entry would be lost on eviction and the collection would be rebuilt, re-cycled,
+/// and re-degraded in a loop.
+#[derive(Default)]
+pub(crate) struct DegradedRegistry {
+    inner: Mutex<FxHashSet<u64>>,
+}
+
+impl DegradedRegistry {
+    /// Marks `id` degraded. Returns `true` the first time `id` is added (so the
+    /// caller emits the warning once); `false` if already present or at capacity.
+    pub(crate) fn mark(&self, id: u64) -> bool {
+        let mut set = self.inner.lock_or_recover();
+        if set.contains(&id) {
+            return false;
+        }
+        if set.len() >= MAX_DEGRADED {
+            return false;
+        }
+        set.insert(id);
+        true
+    }
+
+    /// Returns `true` if `id` is degraded.
+    pub(crate) fn contains(&self, id: u64) -> bool {
+        self.inner.lock_or_recover().contains(&id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degraded_registry_first_mark_returns_true() {
+        let reg = DegradedRegistry::default();
+        assert!(reg.mark(1));
+        assert!(!reg.mark(1));
+        assert!(reg.contains(1));
+        assert!(!reg.contains(2));
+    }
 
     #[test]
     fn display_is_human_readable() {

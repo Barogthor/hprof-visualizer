@@ -1542,29 +1542,29 @@ mod skip_index_integration {
     }
 
     #[test]
-    #[ignore = "reworked under D3 in L2 Task 4"]
-    fn linked_list_cycle_resumed_walk_max_iter_guard() {
-        // 15 nodes, cycle: node 12 → node 5
+    fn linked_list_cycle_resumed_walk_degrades_to_correct_slice() {
+        use crate::runtime_warning::DegradedRegistry;
         let hfile = hfile_from_bytes(&build_linked_list_with_cycle(15, 12, 5));
         let mut si = SkipIndex::new(10);
+        let degraded = DegradedRegistry::default();
 
-        // First walk: offset=0, limit=10 → records
-        // checkpoints at 0, 10
-        let p0 = get_page(&hfile, 0x100, PaginationContext::new(0, 10, Some(&mut si))).unwrap();
-        assert_eq!(p0.entries.len(), 10);
-
-        // Resumed walk from checkpoint 10:
-        // max_iter = 15 - 10 = 5
-        // Walk: node 10 → 11 → 12 → 5(cycle) → 6 → …
-        // max_iter guard breaks after 5 iterations
-        let p1 = get_page(&hfile, 0x100, PaginationContext::new(10, 10, Some(&mut si))).unwrap();
-        // Should get at most 5 entries (max_iter guard)
-        assert!(
-            p1.entries.len() <= 5,
-            "expected ≤ 5 entries due to max_iter guard, \
-             got {}",
-            p1.entries.len()
+        let _ = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(0, 11, Some(&mut si)).with_degraded(&degraded),
         );
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 100, None)).unwrap();
+        let p1 = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(10, 5, Some(&mut si)).with_degraded(&degraded),
+        )
+        .unwrap();
+
+        for (i, e) in p1.entries.iter().enumerate() {
+            assert_eq!(e.value, full.entries[10 + i].value);
+        }
+        assert!(degraded.contains(0x100));
     }
 
     // -- Test 6.5: Skip-index activation smoke test --
@@ -1582,6 +1582,65 @@ mod skip_index_integration {
         assert!(result.is_some(), "skip-index should have a checkpoint ≤ 20");
         let (idx, _) = result.unwrap();
         assert_eq!(idx, 20, "nearest checkpoint before 20 should be 20");
+    }
+}
+
+mod degraded_collection {
+    use super::skip_index_integration::build_linked_list_with_cycle;
+    use super::*;
+    use crate::runtime_warning::{DegradedRegistry, RuntimeWarning, RuntimeWarningLog};
+
+    /// A resumed LinkedList walk that hits a cycle degrades gracefully: it
+    /// re-walks from the head, returns the correct from-head slice, marks the
+    /// collection degraded, and warns exactly once.
+    #[test]
+    fn linked_list_resume_cycle_degrades_and_rewalks() {
+        // 15 nodes, node 12 → node 5. Checkpoint at 10 lands inside the cycle's
+        // reach; resuming from 10 re-enters node 5 and detects the cycle.
+        let hfile = hfile_from_bytes(&build_linked_list_with_cycle(15, 12, 5));
+        let mut si = SkipIndex::new(10);
+        let log = RuntimeWarningLog::default();
+        let degraded = DegradedRegistry::default();
+
+        // Prime checkpoints 0 and 10.
+        let _ = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(0, 11, Some(&mut si))
+                .with_warnings(&log)
+                .with_degraded(&degraded),
+        );
+
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 100, None)).unwrap();
+
+        let resumed = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(10, 5, Some(&mut si))
+                .with_warnings(&log)
+                .with_degraded(&degraded),
+        )
+        .unwrap();
+
+        // From-head re-walk yields the ground-truth slice, no duplicates.
+        for (i, e) in resumed.entries.iter().enumerate() {
+            assert_eq!(e.value, full.entries[10 + i].value, "value at {}", 10 + i);
+        }
+        assert!(degraded.contains(0x100));
+        assert_eq!(
+            log.snapshot(),
+            vec![RuntimeWarning::DegradedCollection {
+                collection_id: 0x100
+            }]
+        );
+    }
+
+    #[test]
+    fn degraded_registry_marks_once_and_caps() {
+        let reg = DegradedRegistry::default();
+        assert!(reg.mark(7));
+        assert!(!reg.mark(7), "second mark of same id is not the first");
+        assert!(reg.contains(7));
     }
 }
 

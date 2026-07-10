@@ -64,6 +64,10 @@ pub struct Engine {
     /// Warnings emitted during navigation (deduped, capped). Populated by
     /// pagination and cache paths in later lots.
     pub(super) runtime_warnings: crate::runtime_warning::RuntimeWarningLog,
+    /// Session-scoped set of collections with corrupt (cyclic) metadata,
+    /// found on a resumed walk (D3). Consulted by `get_page` (paginate
+    /// without a skip-index) and `spawn_walker` (refuse to walk).
+    pub(super) degraded: crate::runtime_warning::DegradedRegistry,
 }
 
 impl Engine {
@@ -95,6 +99,7 @@ impl Engine {
             walkers: Mutex::new(StdHashMap::new()),
             string_cache: Mutex::new(FxHashMap::default()),
             runtime_warnings: crate::runtime_warning::RuntimeWarningLog::default(),
+            degraded: crate::runtime_warning::DegradedRegistry::default(),
         })
     }
 
@@ -131,6 +136,7 @@ impl Engine {
             walkers: Mutex::new(StdHashMap::new()),
             string_cache: Mutex::new(FxHashMap::default()),
             runtime_warnings: crate::runtime_warning::RuntimeWarningLog::default(),
+            degraded: crate::runtime_warning::DegradedRegistry::default(),
         })
     }
 
