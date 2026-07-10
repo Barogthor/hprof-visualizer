@@ -257,16 +257,12 @@ pub(crate) fn batch_lookup_by_filter(
         return (result_map, warnings);
     }
 
-    // Assert filters are sorted by segment_index
-    // (ADR-4: non-monotonic = unrecoverable data error).
-    for w in filters.windows(2) {
-        assert!(
-            w[0].segment_index <= w[1].segment_index,
-            "segment filters not sorted: {} > {}",
-            w[0].segment_index,
-            w[1].segment_index,
-        );
-    }
+    // Filter order does not affect correctness here: each filter is scanned
+    // independently and entry-point lookup is a binary search over
+    // entry_points, not filters. One nuance: the merge is first-found-wins,
+    // so if a corrupt dump yields the same ID in several segments, the
+    // retained offset depends on filter order — harmless for valid dumps.
+    // A wrong order degrades nothing (PAR-11).
 
     // Pre-compute segment_index → [(range_start, range_end)]
     // so the inner loop is O(overlapping ranges per segment)
@@ -348,14 +344,22 @@ pub(crate) fn batch_lookup_by_filter(
         }
     }
 
-    // Warn about target IDs not found
+    // Aggregate missing IDs into one warning to avoid flooding the
+    // capped warning buffer (PAR-18). Report the lowest missing ID:
+    // target_ids is a HashSet, so "first seen" would be nondeterministic.
+    let mut missing_count = 0usize;
+    let mut lowest = u64::MAX;
     for id in target_ids {
         if !result_map.contains_key(id) {
-            warnings.push(format!(
-                "object ID 0x{id:X} not found in any \
-                 segment filter"
-            ));
+            missing_count += 1;
+            lowest = lowest.min(*id);
         }
+    }
+    if missing_count > 0 {
+        warnings.push(format!(
+            "{missing_count} object ID(s) not found in any segment filter \
+             (lowest: 0x{lowest:X})"
+        ));
     }
 
     (result_map, warnings)
@@ -427,6 +431,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn batch_lookup_finds_known_objects_id4() {
+        let id_size = IdSize::Four;
+        let mut data = Vec::new();
+        data.extend(make_instance_sub(0xA, 100, id_size));
+        let pos_b = data.len();
+        data.extend(make_instance_sub(0xB, 100, id_size));
+
+        let filters = build_filter_seg0(&[0xA, 0xB]);
+        let ep = vec![SegmentEntryPoint {
+            segment_index: 0,
+            scan_offset: 0,
+        }];
+        let target: HashSet<u64> = [0xA, 0xB].into_iter().collect();
+        let ranges = single_range(data.len());
+        let (found, _) = batch_lookup_by_filter(&filters, &ep, &data, id_size, &target, &ranges);
+
+        assert_eq!(found.get(&0xA), Some(&0), "0xA at offset 0 (id=4)");
+        assert_eq!(found.get(&0xB), Some(&(pos_b as u64)), "0xB offset (id=4)");
+    }
+
     // ── 2.5: target ID not in any segment ──
 
     #[test]
@@ -448,6 +473,26 @@ mod tests {
         assert!(
             warns.iter().any(|w| w.contains("0xDEAD")),
             "must warn about missing ID"
+        );
+    }
+
+    #[test]
+    fn batch_lookup_aggregates_missing_id_warnings() {
+        let id_size = IdSize::Eight;
+        let data = make_instance_sub(0xA, 100, id_size);
+        let filters = build_filter_seg0(&[0xA]);
+        let ep = vec![SegmentEntryPoint {
+            segment_index: 0,
+            scan_offset: 0,
+        }];
+        let target: HashSet<u64> = (0..500u64).map(|i| 0x1000 + i).collect();
+        let ranges = single_range(data.len());
+        let (_found, warns) =
+            batch_lookup_by_filter(&filters, &ep, &data, id_size, &target, &ranges);
+        assert_eq!(
+            warns.iter().filter(|w| w.contains("not found")).count(),
+            1,
+            "500 missing IDs must collapse to a single aggregated warning"
         );
     }
 
@@ -516,5 +561,24 @@ mod tests {
         let found = scan_segment_for_objects(&data, 0, data.len(), id_size, &target);
 
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn batch_lookup_tolerates_unsorted_filters_without_panic() {
+        // Non-monotonic segment_index must not panic in release-path logic.
+        // This test's only assertion is the absence of a panic: reaching
+        // the end of the function body is the pass condition (PAR-11).
+        let id_size = IdSize::Eight;
+        let mut b1 = SegmentFilterBuilder::new();
+        b1.add(2 * SEGMENT_SIZE, 0xA);
+        let (mut f_hi, _) = b1.finish();
+        let mut b0 = SegmentFilterBuilder::new();
+        b0.add(0, 0xB);
+        let (mut f_lo, _) = b0.finish();
+        let mut filters = Vec::new();
+        filters.append(&mut f_hi); // seg 2 first — deliberately unsorted
+        filters.append(&mut f_lo); // seg 0 second
+        let target: HashSet<u64> = [0xA].into_iter().collect();
+        let (_found, _warns) = batch_lookup_by_filter(&filters, &[], &[], id_size, &target, &[]);
     }
 }

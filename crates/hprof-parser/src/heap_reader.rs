@@ -453,6 +453,66 @@ mod tests {
     }
 
     #[test]
+    fn gc_root_unknown_ff_yields_record_and_continues() {
+        let id_size = IdSize::Eight;
+        // GC_ROOT_UNKNOWN canonical byte 0xFF: just an object_id...
+        let mut data = vec![0xFF];
+        data.extend_from_slice(&42u64.to_be_bytes());
+        // ...followed by a sentinel instance proving iteration continues.
+        data.extend(make_instance(99, 200, &[], id_size));
+
+        let records: Vec<_> = HeapSubRecordIter::new(&data, id_size).collect();
+        assert_eq!(records.len(), 2, "0xFF root must not stop iteration");
+        match &records[0] {
+            HeapSubRecord::GcRootOther { tag, object_id } => {
+                assert_eq!(*tag, 0xFF);
+                assert_eq!(*object_id, 42);
+            }
+            other => panic!("expected GcRootOther, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gc_root_jni_global_reads_two_ids_id4() {
+        let id_size = IdSize::Four;
+        let extra = 0xDEADBEEF_u32.to_be_bytes(); // jni_global_ref_id (id=4)
+        assert_gc_root_then_instance(0x01, &extra, id_size);
+    }
+
+    #[test]
+    fn gc_root_native_stack_reads_id_plus_u32_id4() {
+        let id_size = IdSize::Four;
+        let extra = 7_u32.to_be_bytes(); // thread_serial
+        assert_gc_root_then_instance(0x04, &extra, id_size);
+    }
+
+    #[test]
+    fn gc_root_thread_block_reads_id_plus_u32_id4() {
+        let id_size = IdSize::Four;
+        let extra = 3_u32.to_be_bytes(); // thread_serial
+        assert_gc_root_then_instance(0x06, &extra, id_size);
+    }
+
+    #[test]
+    fn gc_root_sticky_class_reads_id_only_id4() {
+        assert_gc_root_then_instance(0x05, &[], IdSize::Four);
+    }
+
+    #[test]
+    fn gc_root_unknown_ff_continues_id4() {
+        let id_size = IdSize::Four;
+        let mut data = vec![0xFF];
+        data.extend_from_slice(&42u32.to_be_bytes()); // object_id (id=4)
+        data.extend(make_instance(99, 200, &[], id_size));
+        let records: Vec<_> = HeapSubRecordIter::new(&data, id_size).collect();
+        assert_eq!(
+            records.len(),
+            2,
+            "0xFF root must not stop iteration at id=4"
+        );
+    }
+
+    #[test]
     fn tag_position_tracks_sub_record_offsets() {
         let id_size = IdSize::Eight;
         let inst1 = make_instance(1, 100, &[], id_size);

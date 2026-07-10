@@ -94,16 +94,6 @@ impl OffsetCache {
             .contains_key(id)
     }
 
-    /// Returns all values as a `Vec`.
-    pub(crate) fn values(&self) -> Vec<u64> {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .copied()
-            .collect()
-    }
-
     /// Returns all keys as a `Vec`.
     #[cfg(test)]
     pub(crate) fn keys(&self) -> Vec<u64> {

@@ -335,6 +335,9 @@ impl<'a> RecordReader<'a> {
             let _index = self.read_u16()?;
             let cp_type = self.read_u8()?;
             let val_size = value_byte_size(cp_type, self.id_size);
+            if val_size == 0 {
+                return None;
+            }
             if !self.skip(val_size) {
                 return None;
             }
@@ -398,7 +401,11 @@ impl<'a> RecordReader<'a> {
             let Some(cp_type) = self.read_u8() else {
                 return false;
             };
-            if !self.skip(value_byte_size(cp_type, self.id_size)) {
+            let val_size = value_byte_size(cp_type, self.id_size);
+            if val_size == 0 {
+                return false;
+            }
+            if !self.skip(val_size) {
                 return false;
             }
         }
@@ -834,5 +841,47 @@ mod tests {
         let info = r.parse_class_dump().expect("clean class dump should parse");
         assert!(!info.partial, "clean parse must not be partial");
         assert_eq!(info.static_fields.len(), 1);
+    }
+
+    /// Builds a minimal `CLASS_DUMP` body (8-byte IDs) with `cp_count=1`
+    /// and an out-of-table constant-pool type (0x63), shared by the
+    /// `parse_class_dump` and `skip_class_dump_body` abort tests.
+    fn class_dump_with_unknown_cp_type() -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&1u64.to_be_bytes()); // class_object_id
+        buf.extend_from_slice(&0u32.to_be_bytes()); // stack_trace_serial
+        buf.extend_from_slice(&0u64.to_be_bytes()); // super_class_id
+        buf.extend_from_slice(&[0u8; 5 * 8]); // 5 reserved refs
+        buf.extend_from_slice(&0u32.to_be_bytes()); // instance_size
+        buf.extend_from_slice(&1u16.to_be_bytes()); // cp_count = 1
+        buf.extend_from_slice(&0u16.to_be_bytes()); // cp index
+        buf.push(0x63); // unknown cp_type
+        buf.extend_from_slice(&0u16.to_be_bytes()); // static_fields_count
+        buf.extend_from_slice(&0u16.to_be_bytes()); // instance_fields_count
+        buf
+    }
+
+    #[test]
+    fn class_dump_unknown_constant_pool_type_is_rejected() {
+        let id_size = IdSize::Eight;
+        let buf = class_dump_with_unknown_cp_type();
+
+        let mut r = RecordReader::new(&buf, id_size);
+        assert!(
+            r.parse_class_dump().is_none(),
+            "unknown constant-pool type must abort, not skip(0)"
+        );
+    }
+
+    #[test]
+    fn skip_class_dump_body_unknown_constant_pool_type_is_rejected() {
+        let id_size = IdSize::Eight;
+        let buf = class_dump_with_unknown_cp_type();
+
+        let mut r = RecordReader::new(&buf, id_size);
+        assert!(
+            !r.skip_class_dump_body(),
+            "unknown constant-pool type must abort scan, not skip(0)"
+        );
     }
 }

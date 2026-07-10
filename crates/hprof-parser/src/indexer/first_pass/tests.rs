@@ -58,18 +58,55 @@ fn primitive_element_size(type_byte: u8) -> usize {
     }
 }
 
-/// Returns the skip size for fixed-size GC root sub-tags, or `None` otherwise.
+/// Returns the full post-tag body size for fixed-size GC root sub-tags,
+/// or `None` otherwise. Delegates to production `gc_root_remaining_size`
+/// so tests and the parser agree on the layout (PAR-04).
+///
+/// JavaFrame/ThreadObj are special-cased because the production iterator
+/// handles them in dedicated arms (heap_reader.rs:144-163):
+/// `gc_root_remaining_size` returns `None` and `gc_root_has_object_id`
+/// is `false` for them — the generic arm cannot cover them.
+/// Residual (inherited) divergence: this helper returns `None` for
+/// `GcRootUnknown`, which production parses (object_id) — tolerated, the
+/// callers bail out via `skip_heap_object` -> `None` on unknown tags.
 #[cfg(feature = "test-utils")]
 fn gc_root_skip_size(sub_tag: crate::tags::HeapSubTag, id_size: IdSize) -> Option<usize> {
+    use crate::heap_reader::{gc_root_has_object_id, gc_root_remaining_size};
     use crate::tags::HeapSubTag;
     let id = id_size.as_usize();
     match sub_tag {
-        HeapSubTag::GcRootJniGlobal | HeapSubTag::GcRootThreadBlock => Some(id),
-        HeapSubTag::GcRootJniLocal => Some(2 * id),
-        HeapSubTag::GcRootJavaFrame | HeapSubTag::GcRootThreadObj => Some(id + 4 + 4),
-        HeapSubTag::GcRootNativeStack | HeapSubTag::GcRootInternedString => Some(id + 8),
-        HeapSubTag::GcRootStickyClass | HeapSubTag::GcRootMonitorUsed => Some(id + 4),
+        HeapSubTag::GcRootJavaFrame | HeapSubTag::GcRootThreadObj => Some(id + 8),
+        t if gc_root_has_object_id(t) => gc_root_remaining_size(t, id_size).map(|r| id + r),
         _ => None,
+    }
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn gc_root_skip_size_matches_spec_both_widths() {
+    use crate::tags::HeapSubTag::*;
+    // (sub_tag, spec body-after-tag as f(id)) per HotSpot hprof_b_spec.
+    // body = object_id(id) + remaining.
+    for id_size in [IdSize::Four, IdSize::Eight] {
+        let id = id_size.as_usize();
+        let cases: &[(crate::tags::HeapSubTag, usize)] = &[
+            (GcRootJniGlobal, id + id),
+            (GcRootJniLocal, id + 8),
+            (GcRootJavaFrame, id + 8),
+            (GcRootNativeStack, id + 4),
+            (GcRootStickyClass, id),
+            (GcRootThreadBlock, id + 4),
+            (GcRootMonitorUsed, id),
+            (GcRootThreadObj, id + 8),
+            (GcRootInternedString, id),
+        ];
+        for &(tag, expected) in cases {
+            assert_eq!(
+                gc_root_skip_size(tag, id_size),
+                Some(expected),
+                "tag {tag:?} at id_size {id}"
+            );
+        }
     }
 }
 
@@ -407,6 +444,27 @@ fn make_instance_sub(obj_id: u64, class_id: u64) -> Vec<u8> {
     p
 }
 
+/// Appends an object ID to `buf` at the width of `id_size`.
+fn push_id(buf: &mut Vec<u8>, id: u64, id_size: IdSize) {
+    if id_size == IdSize::Eight {
+        buf.write_u64::<BigEndian>(id).unwrap();
+    } else {
+        buf.write_u32::<BigEndian>(id as u32).unwrap();
+    }
+}
+
+/// Builds an `INSTANCE_DUMP` sub-record with empty field data,
+/// encoding IDs at the width of `id_size`.
+fn make_instance_sub_at(obj_id: u64, class_id: u64, id_size: IdSize) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.write_u8(0x21).unwrap();
+    push_id(&mut p, obj_id, id_size);
+    p.write_u32::<BigEndian>(0).unwrap();
+    push_id(&mut p, class_id, id_size);
+    p.write_u32::<BigEndian>(0).unwrap();
+    p
+}
+
 // --- Progress observer tests ---
 
 /// Collects `BytesScanned` positions from a
@@ -580,6 +638,28 @@ mod heap_parsing_tests {
         let result = run_fp(&data, IdSize::Eight);
         assert_eq!(result.segment_filters.len(), 1);
         assert!(result.segment_filters[0].contains(obj_id));
+    }
+
+    #[test]
+    fn first_pass_indexes_instance_after_ff_root_both_widths() {
+        for id_size in [IdSize::Four, IdSize::Eight] {
+            // GC_ROOT_UNKNOWN canonical byte 0xFF + object_id,
+            // then a sentinel INSTANCE_DUMP (id 0x99, class 0x50).
+            let mut payload = vec![0xFF];
+            push_id(&mut payload, 42, id_size);
+            payload.extend(make_instance_sub_at(0x99, 0x50, id_size));
+            let data = make_record(0x1C, &payload);
+            let result = run_fp(&data, id_size);
+
+            assert!(
+                !result.has_heap_parse_anomalies,
+                "0xFF root must not be an anomaly (id_size {id_size:?})"
+            );
+            assert!(
+                result.segment_filters.iter().any(|f| f.contains(0x99)),
+                "sentinel instance must be indexed past the 0xFF root"
+            );
+        }
     }
 
     #[test]

@@ -80,7 +80,9 @@ fn check_super_class_cycles(result: &mut IndexResult, suppressed: &mut usize) {
                 break;
             }
             if path_set.contains(&current) {
-                let cycle_start = path.iter().position(|&id| id == current).unwrap();
+                let Some(cycle_start) = path.iter().position(|&id| id == current) else {
+                    break;
+                };
                 for &cid in &path[cycle_start..] {
                     in_cycle.insert(cid);
                 }

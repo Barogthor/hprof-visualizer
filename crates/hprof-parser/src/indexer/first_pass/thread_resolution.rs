@@ -169,7 +169,7 @@ pub(super) fn resolve_all(
 
     if !thread_ids.is_empty() {
         // Round 0: locate thread object instances.
-        let (_, w0) = run_batch_round(
+        let (found0, w0) = run_batch_round(
             &lookup,
             index,
             &thread_ids,
@@ -180,10 +180,10 @@ pub(super) fn resolve_all(
             push_warning_capped(&mut warnings, &mut suppressed, || w);
         }
 
-        // Round 1: collect name/holder refs.
+        // Round 1: collect name/holder refs from round-0 instances only.
         let mut round1_ids: HashSet<u64> = HashSet::new();
         let mut name_ref_ids: HashSet<u64> = HashSet::new();
-        for offset in index.instance_offsets.values() {
+        for &offset in found0.values() {
             let Some(inst) = read_raw_instance_at(ctx.data, offset, ctx.id_size) else {
                 continue;
             };
@@ -193,7 +193,6 @@ pub(super) fn resolve_all(
                 &["name", "holder"],
                 index,
                 ctx.id_size,
-                ctx.data,
             ) {
                 if !index.instance_offsets.contains(&r.ref_id) {
                     round1_ids.insert(r.ref_id);
@@ -232,7 +231,6 @@ pub(super) fn resolve_all(
                     &["value"],
                     index,
                     ctx.id_size,
-                    ctx.data,
                 ) {
                     if !index.instance_offsets.contains(&r.ref_id) {
                         round2_ids.insert(r.ref_id);
@@ -291,7 +289,6 @@ fn extract_obj_refs(
     target_names: &[&str],
     index: &PreciseIndex,
     id_size: IdSize,
-    records_data: &[u8],
 ) -> Vec<ObjRef> {
     let mut chain: Vec<u64> = Vec::new();
     let mut visited = HashSet::new();
@@ -327,14 +324,13 @@ fn extract_obj_refs(
                     return results;
                 };
                 if ref_id != 0 {
-                    let name: String = index
-                        .strings
-                        .get(&field.name_string_id)
-                        .map(|sref| sref.resolve(records_data))
-                        .unwrap_or_default();
-                    if target_names.contains(&name.as_str()) {
+                    // field_names is preloaded in phase 3; look up by
+                    // name_string_id without re-parsing strings (PAR-13).
+                    if let Some(name) = index.field_names.get(&field.name_string_id)
+                        && target_names.contains(&name.as_str())
+                    {
                         results.push(ObjRef {
-                            field_name: name,
+                            field_name: name.clone(),
                             ref_id,
                         });
                     }
@@ -345,4 +341,116 @@ fn extract_obj_refs(
         }
     }
     results
+}
+
+#[cfg(test)]
+mod par_tests {
+    use super::*;
+    use crate::indexer::precise::PreciseIndex;
+
+    #[test]
+    fn extract_obj_refs_reads_names_from_field_names_map() {
+        for id_size in [IdSize::Four, IdSize::Eight] {
+            // class 100 has one object-ref field "name" (name_string_id = 7).
+            let mut index = PreciseIndex::new();
+            index.class_dumps.insert(
+                100,
+                crate::types::ClassDumpInfo {
+                    class_object_id: 100,
+                    super_class_id: 0,
+                    instance_size: id_size.as_usize() as u32,
+                    static_fields: vec![],
+                    instance_fields: vec![crate::types::FieldDef {
+                        name_string_id: 7,
+                        field_type: PRIM_TYPE_OBJECT_REF,
+                    }],
+                    partial: false,
+                },
+            );
+            index.field_names.insert(7, "name".to_string());
+            // field_data: one object ref = 0xABCD.
+            let field_data_full = 0xABCDu64.to_be_bytes();
+            let field_data = &field_data_full[8 - id_size.as_usize()..];
+            let refs = extract_obj_refs(field_data, 100, &["name"], &index, id_size);
+            assert_eq!(refs.len(), 1, "id_size {id_size:?}");
+            assert_eq!(refs[0].field_name, "name", "id_size {id_size:?}");
+            assert_eq!(refs[0].ref_id, 0xABCD, "id_size {id_size:?}");
+        }
+    }
+
+    /// Builds raw `INSTANCE_DUMP` sub-record bytes for `obj_id` (class
+    /// `class_id`, one object-ref field pointing at `ref_id`), mirroring
+    /// the `make_instance` encoding in `heap_reader.rs` tests. Returns
+    /// `(data, offset)`; since this is the only record in `data`, the
+    /// offset is always `0`.
+    fn build_raw_instance_block(
+        obj_id: u64,
+        class_id: u64,
+        ref_id: u64,
+        id_size: IdSize,
+    ) -> (Vec<u8>, u64) {
+        let sz = id_size.as_usize();
+        let ref_bytes_full = ref_id.to_be_bytes();
+        let field_data = &ref_bytes_full[8 - sz..];
+        let mut buf = vec![0x21u8];
+        buf.extend_from_slice(&obj_id.to_be_bytes()[8 - sz..]);
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&class_id.to_be_bytes()[8 - sz..]);
+        buf.extend_from_slice(&(field_data.len() as u32).to_be_bytes());
+        buf.extend_from_slice(field_data);
+        (buf, 0)
+    }
+
+    /// Seeds `index` with a `CLASS_DUMP` for `class_id` declaring a
+    /// single object-ref field named `"name"` keyed by `name_string_id`.
+    fn seed_class_with_name_field(index: &mut PreciseIndex, class_id: u64, name_string_id: u64) {
+        index.class_dumps.insert(
+            class_id,
+            crate::types::ClassDumpInfo {
+                class_object_id: class_id,
+                super_class_id: 0,
+                instance_size: 8,
+                static_fields: vec![],
+                instance_fields: vec![crate::types::FieldDef {
+                    name_string_id,
+                    field_type: PRIM_TYPE_OBJECT_REF,
+                }],
+                partial: false,
+            },
+        );
+        index.field_names.insert(name_string_id, "name".to_string());
+    }
+
+    #[test]
+    fn round1_ignores_preseeded_non_thread_cache_entries() {
+        let id_size = IdSize::Eight;
+        // Ghost instance 0x99 (class 100, one "name" ref -> 0x777) placed
+        // at offset 0 of `data`; 0x777 exists nowhere.
+        let (data, ghost_offset) = build_raw_instance_block(0x99, 100, 0x777, id_size);
+        let mut index = PreciseIndex::new();
+        // class 100 + field_names as in the PAR-13 test above.
+        seed_class_with_name_field(&mut index, 100, 7);
+        index.instance_offsets.insert(0x99, ghost_offset);
+        // Rounds are skipped entirely when thread_object_ids is empty
+        // (resolve_all guard) — seed one thread whose instance is absent
+        // so round 0 runs and returns an empty found0.
+        index.thread_object_ids.insert(1, 0x10);
+
+        let ctx = ResolveCtx {
+            data: &data,
+            id_size,
+            heap_record_ranges: &[],
+            filters: &[],
+            entry_points: &[],
+        };
+        let mut obs = hprof_api::NullProgressObserver;
+        let mut notifier = ProgressNotifier::new(&mut obs);
+        let out = resolve_all(&ctx, &mut index, vec![], vec![], &mut notifier);
+
+        assert!(
+            out.warnings.iter().all(|w| !w.contains("0x777")),
+            "round 1 must not harvest refs from pre-seeded non-thread entries: {:?}",
+            out.warnings
+        );
+    }
 }
