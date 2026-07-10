@@ -1,0 +1,228 @@
+//! Runtime warning channel: typed, deduplicated, capped warnings emitted by
+//! the engine during navigation (cycles, truncated chains, budget pressure).
+//!
+//! Distinct from parse-time warnings (`EngineMetrics::warnings`). Variants are
+//! typed — never free-form strings — so consumers can match instead of parse.
+
+use std::sync::Mutex;
+
+use rustc_hash::FxHashSet;
+
+use crate::mutex_ext::MutexExt;
+
+/// Maximum distinct runtime warnings retained before further ones are counted
+/// as suppressed. Mirrors the parser's `MAX_WARNINGS`.
+const MAX_RUNTIME_WARNINGS: usize = 100;
+
+/// A non-fatal condition detected while navigating the heap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeWarning {
+    /// A collection's real chain was shorter than its declared `size` field.
+    ChainShorterThanSize {
+        /// Object id of the collection.
+        collection_id: u64,
+        /// Entry count declared by the dump.
+        declared: u64,
+        /// Entries actually walked.
+        observed: u64,
+    },
+    /// A collection was marked degraded (cycle in corrupt metadata); its
+    /// pagination is disabled for the rest of the session.
+    DegradedCollection {
+        /// Object id of the degraded collection.
+        collection_id: u64,
+    },
+    /// The memory budget is below the non-evictable skeleton floor; object
+    /// cache churn is expected.
+    BudgetBelowSkeleton {
+        /// Configured budget in bytes.
+        budget: u64,
+        /// Skeleton size in bytes at construction.
+        skeleton: usize,
+    },
+}
+
+impl RuntimeWarning {
+    /// Deduplication key: `(variant discriminant, carrier id)`. Two warnings
+    /// with the same key are considered the same event.
+    fn dedup_key(&self) -> (u8, u64) {
+        match self {
+            RuntimeWarning::ChainShorterThanSize { collection_id, .. } => (0, *collection_id),
+            RuntimeWarning::DegradedCollection { collection_id } => (1, *collection_id),
+            RuntimeWarning::BudgetBelowSkeleton { .. } => (2, 0),
+        }
+    }
+}
+
+impl std::fmt::Display for RuntimeWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RuntimeWarning::ChainShorterThanSize {
+                collection_id,
+                declared,
+                observed,
+            } => write!(
+                f,
+                "collection {collection_id:#x}: chain shorter than declared size \
+                 (declared {declared}, observed {observed})"
+            ),
+            RuntimeWarning::DegradedCollection { collection_id } => write!(
+                f,
+                "collection {collection_id:#x}: degraded (cycle in corrupt \
+                 metadata); pagination disabled"
+            ),
+            RuntimeWarning::BudgetBelowSkeleton { budget, skeleton } => write!(
+                f,
+                "memory budget ({budget} B) below skeleton floor ({skeleton} B); \
+                 object cache churn expected"
+            ),
+        }
+    }
+}
+
+/// Deduplicated, capped log of runtime warnings with a monotonic sequence
+/// counter for cheap polling.
+#[derive(Default)]
+pub(crate) struct RuntimeWarningLog {
+    inner: Mutex<RuntimeWarningState>,
+}
+
+#[derive(Default)]
+struct RuntimeWarningState {
+    warnings: Vec<RuntimeWarning>,
+    seen: FxHashSet<(u8, u64)>,
+    suppressed: u64,
+}
+
+impl RuntimeWarningLog {
+    /// Records `warning` unless its carrier was already recorded, or the cap is
+    /// reached — in which case it is counted as suppressed.
+    ///
+    /// The dedup lookup precedes the cap check so a repeated event never
+    /// inflates the suppressed count. Keys enter `seen` only alongside a stored
+    /// warning, keeping it bounded by [`MAX_RUNTIME_WARNINGS`].
+    pub(crate) fn push(&self, warning: RuntimeWarning) {
+        let key = warning.dedup_key();
+        let mut state = self.inner.lock_or_recover();
+        if state.seen.contains(&key) {
+            return;
+        }
+        if state.warnings.len() >= MAX_RUNTIME_WARNINGS {
+            state.suppressed += 1;
+            return;
+        }
+        state.seen.insert(key);
+        state.warnings.push(warning);
+    }
+
+    /// Returns a clone of the recorded warnings.
+    pub(crate) fn snapshot(&self) -> Vec<RuntimeWarning> {
+        self.inner.lock_or_recover().warnings.clone()
+    }
+
+    /// Returns the count of distinct warnings recorded so far. Increases only
+    /// when a new warning is stored — cheap for a TUI poll loop.
+    pub(crate) fn seq(&self) -> u64 {
+        self.inner.lock_or_recover().warnings.len() as u64
+    }
+
+    /// Returns how many warnings were dropped after the cap was hit.
+    pub(crate) fn suppressed(&self) -> u64 {
+        self.inner.lock_or_recover().suppressed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_is_human_readable() {
+        let w = RuntimeWarning::DegradedCollection {
+            collection_id: 0x2a,
+        };
+        assert!(w.to_string().contains("0x2a"));
+        assert!(w.to_string().contains("degraded"));
+    }
+
+    #[test]
+    fn dedup_key_ignores_non_carrier_fields() {
+        let a = RuntimeWarning::ChainShorterThanSize {
+            collection_id: 7,
+            declared: 10,
+            observed: 6,
+        };
+        let b = RuntimeWarning::ChainShorterThanSize {
+            collection_id: 7,
+            declared: 10,
+            observed: 3,
+        };
+        assert_eq!(a.dedup_key(), b.dedup_key());
+    }
+
+    #[test]
+    fn dedup_key_distinguishes_variants() {
+        let chain = RuntimeWarning::ChainShorterThanSize {
+            collection_id: 1,
+            declared: 2,
+            observed: 1,
+        };
+        let degraded = RuntimeWarning::DegradedCollection { collection_id: 1 };
+        assert_ne!(chain.dedup_key(), degraded.dedup_key());
+    }
+
+    #[test]
+    fn push_dedups_by_carrier_and_bumps_seq_once() {
+        let log = RuntimeWarningLog::default();
+        log.push(RuntimeWarning::DegradedCollection { collection_id: 7 });
+        log.push(RuntimeWarning::DegradedCollection { collection_id: 7 });
+
+        assert_eq!(log.snapshot().len(), 1);
+        assert_eq!(log.seq(), 1);
+        assert_eq!(log.suppressed(), 0);
+    }
+
+    #[test]
+    fn push_records_distinct_carriers() {
+        let log = RuntimeWarningLog::default();
+        log.push(RuntimeWarning::DegradedCollection { collection_id: 1 });
+        log.push(RuntimeWarning::DegradedCollection { collection_id: 2 });
+
+        assert_eq!(log.snapshot().len(), 2);
+        assert_eq!(log.seq(), 2);
+    }
+
+    #[test]
+    fn push_caps_at_max_and_counts_suppressed() {
+        let log = RuntimeWarningLog::default();
+        for id in 0..(MAX_RUNTIME_WARNINGS as u64 + 5) {
+            log.push(RuntimeWarning::DegradedCollection { collection_id: id });
+        }
+
+        assert_eq!(log.snapshot().len(), MAX_RUNTIME_WARNINGS);
+        assert_eq!(log.seq(), MAX_RUNTIME_WARNINGS as u64);
+        assert_eq!(log.suppressed(), 5);
+    }
+
+    #[test]
+    fn duplicate_after_cap_is_not_counted_as_suppressed() {
+        let log = RuntimeWarningLog::default();
+        for id in 0..(MAX_RUNTIME_WARNINGS as u64) {
+            log.push(RuntimeWarning::DegradedCollection { collection_id: id });
+        }
+        log.push(RuntimeWarning::DegradedCollection { collection_id: 0 });
+
+        assert_eq!(log.suppressed(), 0);
+        assert_eq!(log.snapshot().len(), MAX_RUNTIME_WARNINGS);
+    }
+
+    #[test]
+    fn dedup_set_stays_bounded_by_the_cap() {
+        let log = RuntimeWarningLog::default();
+        for id in 0..(MAX_RUNTIME_WARNINGS as u64 * 10) {
+            log.push(RuntimeWarning::DegradedCollection { collection_id: id });
+        }
+
+        assert_eq!(log.inner.lock_or_recover().seen.len(), MAX_RUNTIME_WARNINGS);
+    }
+}

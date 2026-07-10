@@ -48,6 +48,35 @@ fn memory_used_equals_precise_index_static_size_for_empty_file() {
 }
 
 #[test]
+fn runtime_warnings_empty_after_construction() {
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&minimal_hprof_bytes()).unwrap();
+    tmp.flush().unwrap();
+
+    let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+
+    assert!(engine.runtime_warnings().is_empty());
+    assert_eq!(engine.runtime_warning_seq(), 0);
+    assert_eq!(engine.runtime_warnings_suppressed(), 0);
+}
+
+#[test]
+fn record_runtime_warning_is_visible_via_metrics() {
+    use crate::runtime_warning::RuntimeWarning;
+
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&minimal_hprof_bytes()).unwrap();
+    tmp.flush().unwrap();
+
+    let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+    engine.record_runtime_warning(RuntimeWarning::DegradedCollection { collection_id: 7 });
+    engine.record_runtime_warning(RuntimeWarning::DegradedCollection { collection_id: 7 });
+
+    assert_eq!(engine.runtime_warnings().len(), 1);
+    assert_eq!(engine.runtime_warning_seq(), 1);
+}
+
+#[test]
 fn warnings_returns_empty_slice_for_clean_file() {
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
     tmp.write_all(&minimal_hprof_bytes()).unwrap();
