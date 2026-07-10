@@ -2282,6 +2282,57 @@ mod collection_paging {
             "Right on empty collection entry must not start page load"
         );
     }
+
+    #[test]
+    fn poll_pages_fallback_grafts_to_collection_parent_path_not_moved_cursor() {
+        // Arrange: a stack with two distinct navigable paths — collection_path
+        // (where the failed page belongs) and cursor_path (where the user moved).
+        let mut app = make_collection_app(3);
+        nav_to_collection_field(&mut app);
+        let collection_path = match app.stack_state.as_ref().unwrap().cursor() {
+            RenderCursor::At(p) => p.clone(),
+            other => panic!("expected cursor on collection field, got {other:?}"),
+        };
+        let collection_cid = 888u64;
+
+        // Move the cursor away from the collection node — simulates the user
+        // navigating elsewhere while the collection page is still loading.
+        app.handle_input(InputEvent::Up);
+        let cursor_path = match app.stack_state.as_ref().unwrap().cursor() {
+            RenderCursor::At(p) => p.clone(),
+            other => panic!("expected cursor on var node, got {other:?}"),
+        };
+        assert_ne!(
+            collection_path, cursor_path,
+            "cursor must have moved to a distinct path"
+        );
+
+        // Inject a failed offset-0 page for the collection:
+        let (tx, rx) = mpsc::channel::<Option<CollectionPage>>();
+        tx.send(None).unwrap(); // Ok(None) → fallback path
+        app.pending_pages.insert(
+            (collection_cid, 0),
+            PendingPage {
+                rx,
+                started: Instant::now(),
+                loading_shown: false,
+                parent_path: Some(collection_path.clone()),
+            },
+        );
+
+        app.poll_pages();
+
+        // Assert: fallback expansion keyed on the collection's own path,
+        // never the moved cursor path.
+        assert!(
+            app.pending_expansions.contains_key(&collection_path),
+            "fallback must expand at the collection's parent_path"
+        );
+        assert!(
+            !app.pending_expansions.contains_key(&cursor_path),
+            "fallback must NOT graft onto the moved cursor path"
+        );
+    }
 }
 
 mod camera {

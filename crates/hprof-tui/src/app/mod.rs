@@ -2042,7 +2042,7 @@ impl<E: NavigationEngine> App<E> {
         E: Send + Sync + 'static,
     {
         let mut done = Vec::new();
-        let mut fallback = Vec::new();
+        let mut fallback: Vec<(u64, Option<NavigationPath>)> = Vec::new();
         let mut nav_resume_cid: Option<u64> = None;
         for (&(cid, offset), pp) in self.pending_pages.iter_mut() {
             match pp.rx.try_recv() {
@@ -2110,7 +2110,7 @@ impl<E: NavigationEngine> App<E> {
                         self.ui_status =
                             Some("Failed to navigate — object not resolvable".to_string());
                     }
-                    fallback.push(cid);
+                    fallback.push((cid, pp.parent_path.clone()));
                     done.push((cid, offset));
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -2158,15 +2158,12 @@ impl<E: NavigationEngine> App<E> {
             }
         }
 
-        for cid in fallback {
-            // Fallback: collection page failed, try regular expand.
-            // Use current cursor path if available.
-            let path = self.stack_state.as_ref().and_then(|s| match s.cursor() {
-                RenderCursor::At(p) => Some(p.clone()),
-                _ => None,
-            });
-            if let Some(p) = path {
-                self.start_object_expansion(cid, p);
+        for (cid, parent_path) in fallback {
+            // Fallback: collection page failed, try a regular object expand
+            // keyed on the collection's OWN path (captured at request time),
+            // never the live cursor — the user may have moved it during the load.
+            if let Some(path) = parent_path {
+                self.start_object_expansion(cid, path);
             }
         }
 
