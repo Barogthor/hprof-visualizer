@@ -55,6 +55,11 @@ const MINIMUM_SPINNER_DURATION: Duration = Duration::from_millis(400);
 /// outranks the latest session warning on the status bar (TUI-13).
 const STATUS_TTL: Duration = Duration::from_secs(3);
 
+/// How long the thread-list selection must be stable before the stack
+/// preview is actually refreshed (TUI-17). Prevents one synchronous
+/// `get_stack_frames` engine call per key repeat while holding Up/Down.
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
+
 /// Status bar spinner state — mutual exclusion by construction.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum SpinnerState {
@@ -194,6 +199,8 @@ pub struct App<E: NavigationEngine> {
     /// non-idle. Arms on `Idle → non-Idle`; resets to `None` on return
     /// to `Idle`.
     loading_until: Option<Instant>,
+    /// Earliest instant the preview may be refreshed after a selection change.
+    preview_dirty_since: Option<Instant>,
     /// Active keyboard layout mapping for configurable key bindings.
     keymap: Keymap,
 }
@@ -240,6 +247,7 @@ impl<E: NavigationEngine> App<E> {
             spinner_state: SpinnerState::Idle,
             spinner_tick: 0,
             loading_until: None,
+            preview_dirty_since: None,
             keymap,
         }
     }
@@ -833,6 +841,24 @@ impl<E: NavigationEngine> App<E> {
         self.preview_stack_state = preview_stack_state;
     }
 
+    /// Marks the thread preview as needing a refresh; the actual (synchronous)
+    /// engine call is deferred to `maybe_refresh_preview` once the selection
+    /// has been stable for `PREVIEW_DEBOUNCE`.
+    fn mark_preview_dirty(&mut self) {
+        self.preview_dirty_since = Some(Instant::now());
+    }
+
+    /// Refreshes the preview stack at most once the selection has been stable
+    /// for `PREVIEW_DEBOUNCE`, then clears the dirty flag. No-op otherwise.
+    fn maybe_refresh_preview(&mut self) {
+        if let Some(since) = self.preview_dirty_since
+            && since.elapsed() >= PREVIEW_DEBOUNCE
+        {
+            self.preview_dirty_since = None;
+            self.refresh_preview_stack();
+        }
+    }
+
     /// Processes one input event and returns the next `AppAction`.
     pub fn handle_input(&mut self, event: InputEvent) -> AppAction
     where
@@ -1080,7 +1106,7 @@ impl<E: NavigationEngine> App<E> {
                 refresh_preview = true;
             }
             if refresh_preview {
-                self.refresh_preview_stack();
+                self.mark_preview_dirty();
             }
             return AppAction::Continue;
         }
@@ -1187,7 +1213,7 @@ impl<E: NavigationEngine> App<E> {
             }
         }
         if refresh_preview {
-            self.refresh_preview_stack();
+            self.mark_preview_dirty();
         }
         AppAction::Continue
     }
@@ -2775,6 +2801,9 @@ fn run_loop<E: NavigationEngine + Send + Sync + 'static>(
 
         // 4. Recompute consolidated spinner state once per tick.
         app.update_spinner_state();
+
+        // Debounced synchronous preview refresh (TUI-17).
+        app.maybe_refresh_preview();
 
         // 5. Render.
         terminal.draw(|f| app.render(f))?;

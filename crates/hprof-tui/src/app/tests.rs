@@ -141,6 +141,7 @@ struct StubEngine {
     class_by_object: HashMap<u64, u64>,
     static_by_class: HashMap<u64, Vec<FieldInfo>>,
     cancel_walker_calls: std::sync::Mutex<Vec<u64>>,
+    get_stack_frames_call_count: std::sync::Mutex<usize>,
 }
 
 impl StubEngine {
@@ -162,6 +163,7 @@ impl StubEngine {
             class_by_object: HashMap::new(),
             static_by_class: HashMap::new(),
             cancel_walker_calls: std::sync::Mutex::new(Vec::new()),
+            get_stack_frames_call_count: std::sync::Mutex::new(0),
         }
     }
 
@@ -204,6 +206,11 @@ impl StubEngine {
     fn cancel_walker_calls(&self) -> Vec<u64> {
         self.cancel_walker_calls.lock().unwrap().clone()
     }
+
+    /// Number of times `get_stack_frames` has been called (TUI-17).
+    fn get_stack_frames_calls(&self) -> usize {
+        *self.get_stack_frames_call_count.lock().unwrap()
+    }
 }
 
 impl ThreadNavigation for StubEngine {
@@ -217,6 +224,7 @@ impl ThreadNavigation for StubEngine {
             .cloned()
     }
     fn get_stack_frames(&self, thread_serial: u32) -> Vec<FrameInfo> {
+        *self.get_stack_frames_call_count.lock().unwrap() += 1;
         self.frames_by_thread
             .get(&thread_serial)
             .cloned()
@@ -788,7 +796,54 @@ mod stack_navigation {
         app.handle_input(InputEvent::Down);
         assert_eq!(app.focus, Focus::ThreadList);
         assert!(app.stack_state.is_none());
+        // TUI-17: preview refresh is now debounced through run_loop rather than
+        // performed synchronously in the handler — simulate the debounce window
+        // having elapsed and drive the refresh explicitly.
+        app.preview_dirty_since = Some(Instant::now() - Duration::from_millis(100));
+        app.maybe_refresh_preview();
         assert_eq!(app.preview_stack_state.selected_frame_id(), Some(20));
+    }
+
+    #[test]
+    fn rapid_selection_moves_do_not_refresh_preview_each_keystroke() {
+        let engine = StubEngine::with_threads(&["a", "b", "c", "d", "e"]);
+        let mut app = App::new(engine, "t.hprof".to_string(), Keymap::default());
+        let before = app.engine.get_stack_frames_calls();
+
+        for _ in 0..10 {
+            app.handle_input(InputEvent::Down);
+        }
+
+        // No synchronous refresh happened inside the handler.
+        assert_eq!(
+            app.engine.get_stack_frames_calls(),
+            before,
+            "moving the selection must not call get_stack_frames synchronously"
+        );
+        assert!(
+            app.preview_dirty_since.is_some(),
+            "the preview must be marked dirty"
+        );
+    }
+
+    #[test]
+    fn preview_refreshes_once_after_debounce_window() {
+        let engine = StubEngine::with_threads(&["a", "b", "c"]);
+        let mut app = App::new(engine, "t.hprof".to_string(), Keymap::default());
+        let before = app.engine.get_stack_frames_calls();
+
+        for _ in 0..5 {
+            app.handle_input(InputEvent::Down);
+        }
+        // Simulate the debounce window having elapsed.
+        app.preview_dirty_since = Some(Instant::now() - Duration::from_millis(100));
+        app.maybe_refresh_preview();
+
+        assert_eq!(app.engine.get_stack_frames_calls(), before + 1);
+        assert!(
+            app.preview_dirty_since.is_none(),
+            "dirty flag cleared after refresh"
+        );
     }
 
     #[test]
