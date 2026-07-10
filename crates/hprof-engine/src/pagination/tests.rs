@@ -2089,6 +2089,24 @@ mod truthful_pagination {
         assert!(!page.has_more);
     }
 
+    /// HashMap counterpart of the LinkedList corruption case: declared `size` 0
+    /// but the table holds nodes. The `max_entries` push-guard must bound the page
+    /// to 0 entries so `entries.len() <= total_count` holds.
+    #[test]
+    fn hash_map_declared_zero_but_nonempty_yields_consistent_empty_page() {
+        let bytes = build_hash_map_fixture_sized(0, 3);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).unwrap();
+
+        assert!(
+            page.entries.is_empty(),
+            "declared 0 bounds the page to 0 entries"
+        );
+        assert_eq!(page.total_count, 0);
+        assert!(!page.has_more);
+    }
+
     #[test]
     fn hash_map_limit_zero_matches_offset_predicate() {
         let bytes = build_hash_map_fixture_sized(4, 4);
