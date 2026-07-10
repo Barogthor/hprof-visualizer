@@ -19,6 +19,10 @@ use crate::resolvers::{decode_fields, extract_int, extract_obj_ref_id, field_val
 struct ListPageSink<'a> {
     window_start: usize,
     limit: usize,
+    /// Max entries this walk may yield before it has produced everything the
+    /// declared `size` allows (`declared - checkpoint_base`). Caps an over-long
+    /// or cyclic chain to the declared count.
+    max_entries: usize,
     checkpoint_base: usize,
     skip_index: Option<&'a mut SkipIndex>,
     items: Vec<FieldValue>,
@@ -38,16 +42,13 @@ impl ChainSink for ListPageSink<'_> {
             self.items.push(item);
         }
         self.seen += 1;
-        if self.seen >= self.window_start + self.limit {
-            // The window is full. If this node is also the true end of the
-            // chain (`next == 0`), let `walk_chain` discover that on its own
-            // next iteration instead of breaking here — that costs no extra
-            // read (`fields` for this node is already decoded) and lets a
-            // page that exactly exhausts the chain report `ChainStop::Ended`
-            // rather than `Halted`, so the caller marks the collection
-            // (and its skip-index) truthfully complete.
-            let next = extract_obj_ref_id(fields, "next").unwrap_or(0);
-            if next != 0 {
+        if self.seen >= self.window_start + self.limit || self.seen >= self.max_entries {
+            // The window (or the declared-size bound) is reached. If this node is
+            // also the true end of the chain (`next == 0`), let `walk_chain`
+            // discover that on its next iteration instead of breaking here — a
+            // free check (`fields` is already decoded) so an exactly-exhausting
+            // page reports `ChainStop::Ended`, not `Halted`, and marks complete.
+            if extract_obj_ref_id(fields, "next").unwrap_or(0) != 0 {
                 return ControlFlow::Break(());
             }
         }
@@ -98,10 +99,12 @@ pub(super) fn extract_linked_list(
     }
 
     let adjusted_offset = offset - checkpoint_index;
+    let max_entries = (total as usize).saturating_sub(checkpoint_index);
     let mut visited: HashSet<u64> = HashSet::new();
     let mut sink = ListPageSink {
         window_start: adjusted_offset,
         limit,
+        max_entries,
         checkpoint_base: checkpoint_index,
         skip_index: skip_index.as_deref_mut(),
         items: Vec::new(),

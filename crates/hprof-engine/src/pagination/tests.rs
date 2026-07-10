@@ -2090,8 +2090,6 @@ mod truthful_pagination {
     /// non-exhausted walk legitimately sees more than `declared`. Ignored rather
     /// than deleted or silently reworked pending an explicit decision.
     #[test]
-    #[ignore = "premise (declared-size max_iter cap) removed by ENG-05 walk_chain \
-                unification (L2 Task 2); needs a design decision, see task-2-report.md"]
     fn max_iterations_stop_is_not_exhaustion() {
         let bytes = build_linked_list_fixture_sized(10, 20);
         let hfile = hfile_from_bytes(&bytes);
