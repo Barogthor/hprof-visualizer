@@ -183,7 +183,7 @@ impl HprofFile {
     /// must point to the sub-tag byte (0x23). Returns
     /// `(element_type, raw_bytes)`.
     pub fn read_prim_array_at_offset(&self, offset: u64) -> Option<(u8, Vec<u8>)> {
-        use crate::java_types::value_byte_size;
+        use crate::java_types::prim_array_elem_size;
 
         let records = self.records_bytes();
         let start = usize::try_from(offset).ok()?;
@@ -199,10 +199,7 @@ impl HprofFile {
         let _stack_serial = reader.read_u32()?;
         let num_elements = reader.read_u32()? as usize;
         let elem_type = reader.read_u8()?;
-        let elem_size = value_byte_size(elem_type, self.header.id_size);
-        if elem_size == 0 {
-            return None;
-        }
+        let elem_size = prim_array_elem_size(elem_type)?;
         let byte_count = num_elements.checked_mul(elem_size)?;
         let data = reader.read_bytes(byte_count)?;
         Some((elem_type, data.to_vec()))
@@ -219,8 +216,6 @@ impl HprofFile {
     where
         F: Fn(&[u8], u64) -> Option<T>,
     {
-        use crate::indexer::segment::SEGMENT_SIZE;
-
         let records = self.records_bytes();
 
         let candidate_segs: Vec<usize> = self
@@ -237,23 +232,25 @@ impl HprofFile {
         for r in &self.heap_record_ranges {
             let payload_end = r.payload_start + r.payload_length;
 
-            let overlaps = candidate_segs.iter().any(|&seg| {
-                let seg_start = seg as u64 * SEGMENT_SIZE as u64;
-                let seg_end = seg_start + SEGMENT_SIZE as u64;
-                r.payload_start < seg_end && payload_end > seg_start
-            });
-
-            if !overlaps {
-                continue;
-            }
-
-            let start = r.payload_start as usize;
-            if start >= records.len() {
-                continue;
-            }
-            let end = (payload_end as usize).min(records.len());
-            if let Some(result) = scanner(&records[start..end], r.payload_start) {
-                return Some(result);
+            for &seg in &candidate_segs {
+                let Some((scan_from, scan_to)) =
+                    self.scan_window_for(seg, r.payload_start, payload_end)
+                else {
+                    continue;
+                };
+                let Ok(start) = usize::try_from(scan_from) else {
+                    continue;
+                };
+                if start >= records.len() {
+                    continue;
+                }
+                let end = (scan_to as usize).min(records.len());
+                if start >= end {
+                    continue;
+                }
+                if let Some(result) = scanner(&records[start..end], scan_from) {
+                    return Some(result);
+                }
             }
         }
 
@@ -317,6 +314,8 @@ impl HprofFile {
         object_ids: &[u64],
         segment_size: usize,
     ) -> BatchResult {
+        use crate::indexer::segment::SEGMENT_SIZE;
+
         let mut result = BatchResult {
             instances: FxHashMap::default(),
             offsets: FxHashMap::default(),
@@ -373,11 +372,24 @@ impl HprofFile {
                     if !overlaps {
                         continue;
                     }
-                    let start = r.payload_start as usize;
+                    let (scan_from, scan_to) = if segment_size == SEGMENT_SIZE {
+                        match self.scan_window_for(seg_idx, r.payload_start, payload_end) {
+                            Some(window) => window,
+                            None => continue,
+                        }
+                    } else {
+                        (r.payload_start, payload_end)
+                    };
+                    let Ok(start) = usize::try_from(scan_from) else {
+                        continue;
+                    };
                     if start >= records.len() {
                         continue;
                     }
-                    let end = (payload_end as usize).min(records.len());
+                    let end = (scan_to as usize).min(records.len());
+                    if start >= end {
+                        continue;
+                    }
                     let found = scan_segment_for_instances(&records[start..end], targets, id_size);
                     for (obj_id, raw, offset) in found {
                         let abs_offset = start as u64 + offset;
@@ -546,8 +558,76 @@ mod tests {
 #[cfg(all(test, feature = "test-utils"))]
 mod builder_tests {
     use crate::hprof_file::HprofFile;
+    use crate::indexer::first_pass::offset_lookup::SegmentEntryPoint;
     use crate::test_utils::HprofTestBuilder;
+    use std::cell::Cell;
     use std::io::Write;
+
+    #[test]
+    fn scan_candidate_segments_starts_at_entry_point() {
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_instance(0x99, 0, 100, &[0xAA])
+            .build();
+        let mut hfile = hfile_from_bytes(&bytes);
+        let payload_start = hfile.heap_record_ranges[0].payload_start;
+        let forged = payload_start + 3;
+        hfile.entry_points = vec![SegmentEntryPoint {
+            segment_index: 0,
+            scan_offset: forged as usize,
+        }];
+
+        let observed: Cell<Option<u64>> = Cell::new(None);
+        let _: Option<()> = hfile.scan_candidate_segments(0x99, |_slice, scan_from| {
+            observed.set(Some(scan_from));
+            None
+        });
+        assert_eq!(
+            observed.get(),
+            Some(forged),
+            "scanner must start at the entry point, not payload_start"
+        );
+    }
+
+    #[test]
+    fn batch_find_inner_small_segment_size_matches_default() {
+        let mut builder = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8);
+        for i in 1u64..=6 {
+            builder = builder.add_instance(i, 0, i * 10, &[i as u8]);
+        }
+        let bytes = builder.build();
+        let hfile = hfile_from_bytes(&bytes);
+        let ids: Vec<u64> = (1..=6).collect();
+        let small = hfile.batch_find_instances_inner(&ids, 1024);
+        let default = hfile.batch_find_instances(&ids);
+        assert_eq!(small.instances.len(), default.instances.len());
+        for i in ids {
+            assert_eq!(
+                small.instances[&i].class_object_id, default.instances[&i].class_object_id,
+                "the 1024 fallback must match the SEGMENT_SIZE window for ID {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_find_instances_honours_entry_point_window() {
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_instance(0x99, 0, 100, &[0xAA])
+            .build();
+        let mut hfile = hfile_from_bytes(&bytes);
+        let payload_end =
+            hfile.heap_record_ranges[0].payload_start + hfile.heap_record_ranges[0].payload_length;
+        // Entry point at payload_end empties the window, so the batch
+        // scan must skip the object. Reverting Step 14 finds it.
+        hfile.entry_points = vec![SegmentEntryPoint {
+            segment_index: 0,
+            scan_offset: payload_end as usize,
+        }];
+        let result = hfile.batch_find_instances(&[0x99]);
+        assert!(
+            result.instances.is_empty(),
+            "an entry point at payload_end must empty the batch window"
+        );
+    }
 
     #[test]
     fn find_instance_returns_some_for_known_object_id() {
@@ -910,6 +990,28 @@ mod builder_tests {
     }
 
     #[test]
+    fn read_prim_array_at_offset_rejects_object_ref_elem_type() {
+        let id_size = 8u32;
+        let mut payload = Vec::new();
+        payload.push(0x23); // PRIM_ARRAY_DUMP
+        payload.extend_from_slice(&0xCAFEu64.to_be_bytes()); // array id
+        payload.extend_from_slice(&0u32.to_be_bytes()); // stack serial
+        payload.extend_from_slice(&2u32.to_be_bytes()); // num_elements
+        payload.push(2); // PRIM_TYPE_OBJECT_REF — not a primitive
+        payload.extend_from_slice(&[0u8; 16]); // 2 * id_size bytes
+
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+            .add_raw_heap_segment(&payload)
+            .build();
+        let hfile = hfile_from_bytes(&bytes);
+        let payload_start = hfile.heap_record_ranges[0].payload_start;
+        assert!(
+            hfile.read_prim_array_at_offset(payload_start).is_none(),
+            "elem_type=2 (object ref) is not a valid primitive array element type"
+        );
+    }
+
+    #[test]
     fn read_prim_array_at_offset_returns_correct_data() {
         let arr_id = 0xCAFE_u64;
         let elem_data = vec![0x00u8, 0x68, 0x00, 0x69];
@@ -935,6 +1037,30 @@ mod builder_tests {
         tmp.write_all(bytes).unwrap();
         tmp.flush().unwrap();
         HprofFile::from_path(tmp.path()).unwrap()
+    }
+
+    #[test]
+    fn scan_candidate_segments_bounded_window_still_finds_instance() {
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_instance(0x99, 0, 100, &[0xAA])
+            .build();
+        let hfile = hfile_from_bytes(&bytes);
+        let payload_start = hfile.heap_record_ranges[0].payload_start;
+        let payload_end = payload_start + hfile.heap_record_ranges[0].payload_length;
+
+        assert!(
+            !hfile.entry_points.is_empty(),
+            "first pass must have persisted at least one entry point"
+        );
+        assert_eq!(
+            hfile.scan_window_for(0, payload_start, payload_end),
+            Some((payload_start, payload_end)),
+            "segment 0's window covers the whole single-record payload"
+        );
+        assert!(
+            hfile.find_instance(0x99).is_some(),
+            "the bounded scan must still find the instance"
+        );
     }
 
     #[test]

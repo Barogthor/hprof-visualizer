@@ -68,3 +68,6 @@ pub use resolution::{BatchResult, ObjectArrayMeta};
 pub(crate) mod test_utils;
 #[cfg(feature = "test-utils")]
 pub use test_utils::HprofTestBuilder;
+
+#[cfg(test)]
+mod decoder_differential;

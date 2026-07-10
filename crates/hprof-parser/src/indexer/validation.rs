@@ -135,6 +135,7 @@ mod tests {
             segment_filters: Vec::new(),
             heap_record_ranges: Vec::new(),
             has_heap_parse_anomalies: false,
+            entry_points: Vec::new(),
             #[cfg(feature = "test-utils")]
             diagnostics: crate::indexer::DiagnosticInfo::default(),
         }

@@ -663,6 +663,22 @@ mod heap_parsing_tests {
     }
 
     #[test]
+    fn first_pass_persists_entry_points() {
+        let id_size = IdSize::Eight;
+        let mut payload = Vec::new();
+        payload.extend(make_instance_sub_at(0x99, 0x50, id_size));
+        let data = make_record(0x1C, &payload);
+        let result = run_fp(&data, id_size);
+
+        assert_eq!(
+            result.entry_points.len(),
+            1,
+            "the single segment-0 entry point must reach IndexResult"
+        );
+        assert_eq!(result.entry_points[0].segment_index, 0);
+    }
+
+    #[test]
     fn truncated_gc_root_java_frame_stops_silently() {
         let mut payload = Vec::new();
         payload.write_u8(0x03).unwrap();
@@ -704,6 +720,37 @@ mod heap_parsing_tests {
         let result = run_fp(&data, IdSize::Eight);
         assert_eq!(result.segment_filters.len(), 1);
         assert!(result.segment_filters[0].contains(obj_id));
+    }
+
+    #[test]
+    fn partial_class_dump_stops_segment_and_drops_trailing_instance() {
+        for id_size in [IdSize::Four, IdSize::Eight] {
+            let mut payload = Vec::new();
+            payload.write_u8(0x20).unwrap(); // CLASS_DUMP
+            push_id(&mut payload, 0x100, id_size); // class_object_id
+            payload.write_u32::<BigEndian>(0).unwrap(); // stack_trace_serial
+            push_id(&mut payload, 0, id_size); // super_class_id
+            for _ in 0..5 {
+                push_id(&mut payload, 0, id_size); // 5 reserved refs
+            }
+            payload.write_u32::<BigEndian>(0).unwrap(); // instance_size
+            payload.write_u16::<BigEndian>(0).unwrap(); // cp_count
+            payload.write_u16::<BigEndian>(1).unwrap(); // static_fields_count
+            push_id(&mut payload, 0x200, id_size); // static name_string_id
+            payload.write_u8(0x03).unwrap(); // unknown static type -> partial
+            payload.extend(make_instance_sub_at(0x99, 0x50, id_size)); // must be dropped
+            let data = make_record(0x1C, &payload);
+            let result = run_fp(&data, id_size);
+
+            assert!(
+                result.has_heap_parse_anomalies,
+                "partial class dump must raise a heap parse anomaly (id_size {id_size:?})"
+            );
+            assert!(
+                !result.segment_filters.iter().any(|f| f.contains(0x99)),
+                "trailing instance after a partial class dump must not be indexed"
+            );
+        }
     }
 }
 

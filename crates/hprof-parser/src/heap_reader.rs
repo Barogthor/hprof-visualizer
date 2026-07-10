@@ -63,6 +63,10 @@ pub enum HeapSubRecord<'a> {
 pub struct HeapSubRecordIter<'a> {
     reader: RecordReader<'a>,
     last_tag_pos: u64,
+    /// Set once a partial `CLASS_DUMP` is yielded: the
+    /// cursor is mid-record, so continuing would decode
+    /// misaligned bytes. Iteration ends after that yield.
+    stopped: bool,
 }
 
 impl<'a> HeapSubRecordIter<'a> {
@@ -72,6 +76,7 @@ impl<'a> HeapSubRecordIter<'a> {
         Self {
             reader: RecordReader::new(segment_data, id_size),
             last_tag_pos: 0,
+            stopped: false,
         }
     }
 
@@ -91,6 +96,9 @@ impl<'a> Iterator for HeapSubRecordIter<'a> {
     type Item = HeapSubRecord<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.stopped {
+            return None;
+        }
         self.last_tag_pos = self.reader.position();
         let raw = self.reader.read_u8()?;
         let sub_tag = HeapSubTag::from(raw);
@@ -124,10 +132,7 @@ impl<'a> Iterator for HeapSubRecordIter<'a> {
                 let _serial = self.reader.read_u32()?;
                 let num_elements = self.reader.read_u32()?;
                 let element_type = self.reader.read_u8()?;
-                let elem_size = primitive_element_size(element_type);
-                if elem_size == 0 {
-                    return None;
-                }
+                let elem_size = crate::java_types::prim_array_elem_size(element_type)?;
                 let byte_count = (num_elements as usize).checked_mul(elem_size)?;
                 let data = self.reader.read_bytes(byte_count)?;
                 Some(HeapSubRecord::PrimArray {
@@ -139,6 +144,9 @@ impl<'a> Iterator for HeapSubRecordIter<'a> {
             }
             HeapSubTag::ClassDump => {
                 let info = self.reader.parse_class_dump()?;
+                if info.partial {
+                    self.stopped = true;
+                }
                 Some(HeapSubRecord::ClassDump(Box::new(info)))
             }
             HeapSubTag::GcRootJavaFrame => {
@@ -215,18 +223,6 @@ pub(crate) fn gc_root_remaining_size(tag: HeapSubTag, id_size: IdSize) -> Option
         | HeapSubTag::GcRootMonitorUsed
         | HeapSubTag::GcRootInternedString => Some(0),
         _ => None,
-    }
-}
-
-/// Returns the byte size of a primitive element type.
-fn primitive_element_size(type_byte: u8) -> usize {
-    use crate::java_types::*;
-    match type_byte {
-        PRIM_TYPE_BOOLEAN | PRIM_TYPE_BYTE => 1,
-        PRIM_TYPE_CHAR | PRIM_TYPE_SHORT => 2,
-        PRIM_TYPE_FLOAT | PRIM_TYPE_INT => 4,
-        PRIM_TYPE_DOUBLE | PRIM_TYPE_LONG => 8,
-        _ => 0,
     }
 }
 
@@ -509,6 +505,40 @@ mod tests {
             records.len(),
             2,
             "0xFF root must not stop iteration at id=4"
+        );
+    }
+
+    /// `CLASS_DUMP` (8-byte IDs) with a single static field of
+    /// unknown type `0x03`, forcing a partial parse.
+    fn make_partial_class_dump() -> Vec<u8> {
+        let mut b = vec![0x20];
+        b.extend_from_slice(&0x100u64.to_be_bytes()); // class_object_id
+        b.extend_from_slice(&0u32.to_be_bytes()); // stack_trace_serial
+        b.extend_from_slice(&0u64.to_be_bytes()); // super_class_id
+        b.extend_from_slice(&[0u8; 5 * 8]); // 5 reserved refs
+        b.extend_from_slice(&0u32.to_be_bytes()); // instance_size
+        b.extend_from_slice(&0u16.to_be_bytes()); // cp_count
+        b.extend_from_slice(&1u16.to_be_bytes()); // static_fields_count
+        b.extend_from_slice(&0x200u64.to_be_bytes()); // static name_string_id
+        b.push(0x03); // unknown static type -> partial
+        b
+    }
+
+    #[test]
+    fn iter_stops_after_partial_class_dump() {
+        let id_size = IdSize::Eight;
+        let mut data = make_partial_class_dump();
+        data.extend(make_instance(0x99, 0x50, &[], id_size));
+        let mut iter = HeapSubRecordIter::new(&data, id_size);
+        match iter.next() {
+            Some(HeapSubRecord::ClassDump(info)) => {
+                assert!(info.partial, "expected a partial class dump");
+            }
+            other => panic!("expected partial ClassDump, got {other:?}"),
+        }
+        assert!(
+            iter.next().is_none(),
+            "iteration must stop after a partial class dump"
         );
     }
 

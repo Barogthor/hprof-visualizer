@@ -73,6 +73,12 @@ pub struct IndexResult {
     /// `true` when at least one heap segment had
     /// unrecognised or truncated sub-tags.
     pub has_heap_parse_anomalies: bool,
+    /// Byte position of the first sub-record at or after each
+    /// 64 MiB boundary, sorted by `segment_index`.
+    ///
+    /// Lets runtime resolution jump into the right window
+    /// instead of re-parsing a multi-GB segment (PAR-15).
+    pub(crate) entry_points: Vec<first_pass::offset_lookup::SegmentEntryPoint>,
     /// Post-extraction allocation diagnostics.
     ///
     /// Only populated with the `test-utils` feature.
@@ -105,6 +111,7 @@ mod tests {
             segment_filters: Vec::new(),
             heap_record_ranges: Vec::new(),
             has_heap_parse_anomalies: false,
+            entry_points: Vec::new(),
             #[cfg(feature = "test-utils")]
             diagnostics: DiagnosticInfo::default(),
         }

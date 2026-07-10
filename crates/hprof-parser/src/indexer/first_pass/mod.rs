@@ -304,6 +304,7 @@ pub fn run_first_pass(
             filter_lookup_ms: resolve.filter_lookup_ms,
             precise_index_heap_bytes: 0,
         },
+        entry_points,
     };
 
     #[cfg(feature = "test-utils")]
