@@ -6,6 +6,8 @@ use hprof_engine::{
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+
 use super::*;
 use crate::keymap::Keymap;
 
@@ -3323,6 +3325,44 @@ mod focus {
     //! Quit from various contexts, and object-ID toggle.
     use super::*;
 
+    /// Feeds a raw character through the real translation layer, exactly as
+    /// `run_loop` does: the mode is read from the app state *before* the event
+    /// is handled.
+    fn type_char(app: &mut App<StubEngine>, c: char, mods: KeyModifiers) {
+        let key = KeyEvent {
+            code: KeyCode::Char(c),
+            modifiers: mods,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let ev = crate::input::from_key(key, &app.keymap, app.input_mode())
+            .expect("printable key must translate to an event");
+        app.handle_input(ev);
+    }
+
+    #[test]
+    fn typing_f_during_search_filters_instead_of_toggling_favorite() {
+        let engine = StubEngine::with_threads(&["main"]);
+        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        app.handle_input(InputEvent::SearchActivate);
+
+        type_char(&mut app, 'f', KeyModifiers::NONE);
+
+        assert_eq!(app.thread_list.filter(), "f");
+    }
+
+    #[test]
+    fn typing_q_during_search_filters_instead_of_quitting() {
+        let engine = StubEngine::with_threads(&["request-queue"]);
+        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        app.handle_input(InputEvent::SearchActivate);
+
+        type_char(&mut app, 'q', KeyModifiers::NONE);
+
+        assert_eq!(app.thread_list.filter(), "q");
+        assert!(app.thread_list.is_search_active());
+    }
+
     #[test]
     fn handle_input_quit_returns_app_action_quit() {
         let engine = StubEngine::with_threads(&["main"]);
@@ -3370,8 +3410,12 @@ mod focus {
         assert!(app.thread_list.is_search_active());
     }
 
+    /// TUI-22: with search active, the only key that can still produce
+    /// `InputEvent::Quit` is Ctrl+C. `q` types a literal `q` (see
+    /// `typing_q_during_search_filters_instead_of_quitting`). This test asserts
+    /// the escape hatch still fires at the `App` layer.
     #[test]
-    fn quit_from_thread_list_with_search_active_returns_quit() {
+    fn ctrl_c_quit_event_with_search_active_returns_quit() {
         let engine = StubEngine::with_threads(&["main"]);
         let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
         app.handle_input(InputEvent::SearchActivate);

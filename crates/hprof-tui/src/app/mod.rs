@@ -1100,18 +1100,6 @@ impl<E: NavigationEngine> App<E> {
                     self.thread_list.page_up();
                     refresh_preview = true;
                 }
-                InputEvent::ToggleFavorite => {
-                    let mut q = self.thread_list.filter().to_string();
-                    q.push('f');
-                    self.thread_list.apply_filter(&q);
-                    refresh_preview = true;
-                }
-                InputEvent::FocusFavorites => {
-                    let mut q = self.thread_list.filter().to_string();
-                    q.push('F');
-                    self.thread_list.apply_filter(&q);
-                    refresh_preview = true;
-                }
                 InputEvent::Enter => {
                     self.thread_list.deactivate_search();
                     if let Some(serial) = self.thread_list.selected_serial() {
@@ -1121,6 +1109,8 @@ impl<E: NavigationEngine> App<E> {
                 InputEvent::Tab => {
                     self.cycle_focus();
                 }
+                // Ctrl+C only: in TextEntry mode `from_key` never yields Quit
+                // for a printable key. This is the unconditional escape hatch.
                 InputEvent::Quit => return AppAction::Quit,
                 _ => {}
             }
