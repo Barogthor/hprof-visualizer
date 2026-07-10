@@ -2036,6 +2036,24 @@ mod truthful_pagination {
         }
     }
 
+    /// Corrupt metadata: declared `size` 0 but the chain physically has nodes.
+    /// The declared bound must cap the page to 0 entries so it stays consistent
+    /// (`entries.len() <= total_count`), rather than leaking one node past the bound.
+    #[test]
+    fn linked_list_declared_zero_but_nonempty_yields_consistent_empty_page() {
+        let bytes = build_linked_list_fixture_sized(0, 3);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).unwrap();
+
+        assert!(
+            page.entries.is_empty(),
+            "declared 0 bounds the page to 0 entries"
+        );
+        assert_eq!(page.total_count, 0);
+        assert!(!page.has_more);
+    }
+
     #[test]
     fn hash_map_limit_zero_matches_offset_predicate() {
         let bytes = build_hash_map_fixture_sized(4, 4);

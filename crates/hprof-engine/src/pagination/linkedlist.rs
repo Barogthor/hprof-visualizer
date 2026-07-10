@@ -37,7 +37,14 @@ impl ChainSink for ListPageSink<'_> {
                 SkipCheckpoint::LinkedListNode { node_id },
             );
         }
-        if self.seen >= self.window_start && self.items.len() < self.limit {
+        // `self.seen < self.max_entries` also gates the push: with `max_entries == 0`
+        // (declared `size` 0 but a non-empty chain — corrupt metadata) a push before
+        // the bound would materialise one entry the declared count forbids, giving
+        // `entries.len() > total_count`.
+        if self.seen >= self.window_start
+            && self.items.len() < self.limit
+            && self.seen < self.max_entries
+        {
             let item = field_value(fields, "item").unwrap_or(FieldValue::Null);
             self.items.push(item);
         }
