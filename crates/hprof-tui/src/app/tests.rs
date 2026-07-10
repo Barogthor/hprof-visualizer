@@ -140,6 +140,7 @@ struct StubEngine {
     expand_results: HashMap<u64, Option<Vec<FieldInfo>>>,
     class_by_object: HashMap<u64, u64>,
     static_by_class: HashMap<u64, Vec<FieldInfo>>,
+    cancel_walker_calls: std::sync::Mutex<Vec<u64>>,
 }
 
 impl StubEngine {
@@ -160,6 +161,7 @@ impl StubEngine {
             expand_results: HashMap::new(),
             class_by_object: HashMap::new(),
             static_by_class: HashMap::new(),
+            cancel_walker_calls: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -196,6 +198,11 @@ impl StubEngine {
     fn with_static_fields(mut self, class_id: u64, fields: Vec<FieldInfo>) -> Self {
         self.static_by_class.insert(class_id, fields);
         self
+    }
+
+    /// Collection ids passed to `cancel_walker`, in call order.
+    fn cancel_walker_calls(&self) -> Vec<u64> {
+        self.cancel_walker_calls.lock().unwrap().clone()
     }
 }
 
@@ -346,6 +353,10 @@ impl CollectionBrowser for StubEngine {
             }
             _ => None,
         }
+    }
+
+    fn cancel_walker(&self, collection_id: u64) {
+        self.cancel_walker_calls.lock().unwrap().push(collection_id);
     }
 }
 
@@ -1623,6 +1634,60 @@ mod collection_paging {
 
         app.handle_input(InputEvent::Escape);
         assert_eq!(app.focus, Focus::ThreadList);
+    }
+
+    #[test]
+    fn collapsing_a_collection_cancels_its_walker() {
+        let mut app = make_var_collection_app(250);
+        app.handle_input(InputEvent::Enter); // StackFrames
+        app.handle_input(InputEvent::Enter); // expand frame
+        app.handle_input(InputEvent::Down); // → OnVar{0,0}
+        app.handle_input(InputEvent::Enter); // open coll, spawns walker(888)
+        poll_all_pages(&mut app);
+
+        app.handle_input(InputEvent::Left); // collapse → LeftCmd::CollapseCollection(888)
+
+        assert_eq!(
+            app.engine.cancel_walker_calls(),
+            vec![888],
+            "collapsing an open collection must cancel its walker exactly once"
+        );
+    }
+
+    #[test]
+    fn switching_threads_cancels_walkers_of_the_previous_stack() {
+        let frames = vec![{
+            let mut f = make_frame(10);
+            f.has_variables = true;
+            f
+        }];
+        let vars = vec![VariableInfo {
+            index: 0,
+            value: VariableValue::ObjectRef {
+                id: 888,
+                class_name: "Object[]".to_string(),
+                entry_count: Some(250),
+            },
+        }];
+        let engine =
+            StubEngine::with_threads_and_frames(&["main", "worker"], frames).with_vars(10, vars);
+        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+
+        app.handle_input(InputEvent::Enter); // enter thread 1 (main), StackFrames
+        app.handle_input(InputEvent::Enter); // expand frame
+        app.handle_input(InputEvent::Down); // → OnVar{0,0}
+        app.handle_input(InputEvent::Enter); // open coll, spawns walker(888)
+        poll_all_pages(&mut app);
+
+        app.handle_input(InputEvent::Escape); // back to ThreadList
+        app.handle_input(InputEvent::Down); // select thread 2 (worker)
+        app.handle_input(InputEvent::Enter); // open thread 2's stack
+
+        assert_eq!(
+            app.engine.cancel_walker_calls(),
+            vec![888],
+            "opening a different thread's stack must cancel walkers of the outgoing stack"
+        );
     }
 
     #[test]

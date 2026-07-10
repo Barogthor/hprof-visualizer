@@ -244,6 +244,13 @@ impl<E: NavigationEngine> App<E> {
             self.focus = Focus::StackFrames;
             return;
         }
+        // Cancel background walkers of the outgoing stack (TUI-20) — they are
+        // stack-scoped and would otherwise keep iterating after the switch.
+        if let Some(s) = &self.stack_state {
+            for &cid in s.expansion.collection_chunks.keys() {
+                self.engine.cancel_walker(cid);
+            }
+        }
         // Discard in-flight work from the previous thread to
         // prevent stale results from polluting the new state.
         self.pending_expansions.clear();
@@ -1571,6 +1578,7 @@ impl<E: NavigationEngine> App<E> {
                         }
                     }
                     Some(LeftCmd::CollapseCollection(cid, path)) => {
+                        self.engine.cancel_walker(cid);
                         if let Some(s) = &mut self.stack_state {
                             s.expansion.collection_chunks.remove(&cid);
                             s.expansion.collapse_at_path(&path);
@@ -1849,6 +1857,7 @@ impl<E: NavigationEngine> App<E> {
                         }
                     }
                     Some(Cmd::CollapseCollection(cid, path)) => {
+                        self.engine.cancel_walker(cid);
                         if let Some(s) = &mut self.stack_state {
                             s.expansion.collection_chunks.remove(&cid);
                             s.expansion.collapse_at_path(&path);
