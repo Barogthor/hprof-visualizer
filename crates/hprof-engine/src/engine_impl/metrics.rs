@@ -2,6 +2,7 @@
 
 use crate::engine::EngineMetrics;
 use crate::hprof_accessor::HprofAccessor;
+use crate::runtime_warning::RuntimeWarning;
 
 use super::Engine;
 
@@ -37,5 +38,17 @@ impl EngineMetrics for Engine {
 
     fn warnings(&self) -> &[String] {
         &self.hfile.stats.warnings
+    }
+
+    fn runtime_warnings(&self) -> Vec<RuntimeWarning> {
+        self.runtime_warnings.snapshot()
+    }
+
+    fn runtime_warning_seq(&self) -> u64 {
+        self.runtime_warnings.seq()
+    }
+
+    fn runtime_warnings_suppressed(&self) -> u64 {
+        self.runtime_warnings.suppressed()
     }
 }

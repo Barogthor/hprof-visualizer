@@ -40,6 +40,7 @@ pub(crate) mod hprof_accessor;
 mod mutex_ext;
 mod pagination;
 mod resolvers;
+mod runtime_warning;
 
 pub use engine::{
     CollectionBrowser, CollectionPage, EngineMetrics, EntryInfo, FieldInfo, FieldValue, FrameInfo,
@@ -47,6 +48,7 @@ pub use engine::{
     VariableInfo, VariableValue,
 };
 pub use engine_impl::Engine;
+pub use runtime_warning::RuntimeWarning;
 
 /// Configuration for the navigation engine.
 ///

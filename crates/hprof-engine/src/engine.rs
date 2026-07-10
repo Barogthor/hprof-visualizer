@@ -371,6 +371,32 @@ pub trait EngineMetrics {
     /// Returns non-fatal parse warnings collected
     /// during indexing.
     fn warnings(&self) -> &[String];
+
+    /// Returns a snapshot of warnings emitted at navigation time (cycles,
+    /// truncated chains, budget pressure). Distinct from
+    /// [`warnings`](Self::warnings), which returns parse-time warnings.
+    ///
+    /// Default: empty — implementors without a runtime channel opt out.
+    fn runtime_warnings(&self) -> Vec<crate::RuntimeWarning> {
+        Vec::new()
+    }
+
+    /// Returns a monotonic counter bumped each time a new runtime warning is
+    /// recorded. Cheap to poll from the TUI loop to detect new warnings
+    /// without cloning the vector.
+    ///
+    /// Default: `0`.
+    fn runtime_warning_seq(&self) -> u64 {
+        0
+    }
+
+    /// Returns how many runtime warnings were dropped once the retention cap
+    /// was reached.
+    ///
+    /// Default: `0`.
+    fn runtime_warnings_suppressed(&self) -> u64 {
+        0
+    }
 }
 
 /// Composite trait providing full navigation access.

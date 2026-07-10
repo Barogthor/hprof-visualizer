@@ -61,6 +61,9 @@ pub struct Engine {
     /// Not tracked by `memory_counter` — bounded by
     /// distinct string IDs (typically < 200 KB).
     pub(super) string_cache: Mutex<FxHashMap<u64, Arc<str>>>,
+    /// Warnings emitted during navigation (deduped, capped). Populated by
+    /// pagination and cache paths in later lots.
+    pub(super) runtime_warnings: crate::runtime_warning::RuntimeWarningLog,
 }
 
 impl Engine {
@@ -91,6 +94,7 @@ impl Engine {
             skip_indexes: Mutex::new(LruCache::unbounded()),
             walkers: Mutex::new(StdHashMap::new()),
             string_cache: Mutex::new(FxHashMap::default()),
+            runtime_warnings: crate::runtime_warning::RuntimeWarningLog::default(),
         })
     }
 
@@ -126,12 +130,24 @@ impl Engine {
             skip_indexes: Mutex::new(LruCache::unbounded()),
             walkers: Mutex::new(StdHashMap::new()),
             string_cache: Mutex::new(FxHashMap::default()),
+            runtime_warnings: crate::runtime_warning::RuntimeWarningLog::default(),
         })
     }
 
     /// Returns the identifier size used in this heap dump.
     fn id_size(&self) -> IdSize {
         self.hfile.id_size()
+    }
+
+    /// Records a runtime warning through the deduped, capped channel.
+    ///
+    /// Used by pagination and cache paths to surface non-fatal navigation
+    /// conditions (truncated chains, degraded collections, budget pressure).
+    // L0 ships the channel only; the first production caller lands in L1
+    // (`ChainShorterThanSize`). Remove this attribute there.
+    #[allow(dead_code)]
+    pub(super) fn record_runtime_warning(&self, warning: crate::runtime_warning::RuntimeWarning) {
+        self.runtime_warnings.push(warning);
     }
 
     /// Computes initial memory usage from PreciseIndex +
