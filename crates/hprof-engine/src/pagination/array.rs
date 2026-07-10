@@ -23,6 +23,10 @@ pub(super) fn try_object_array(
 }
 
 /// Extracts a page from a `PrimArrayDump` directly.
+///
+/// Returns `None` when `array_id` is not a primitive array, or when its element
+/// type is not one of the eight hprof primitives — an empty page would be
+/// indistinguishable from a genuinely empty array.
 pub(super) fn try_prim_array(
     accessor: &dyn HprofAccessor,
     array_id: u64,
@@ -30,14 +34,7 @@ pub(super) fn try_prim_array(
     limit: usize,
 ) -> Option<CollectionPage> {
     let (elem_type, bytes) = accessor.find_prim_array(array_id)?;
-    let Some(elem_size) = prim_elem_size(elem_type) else {
-        return Some(CollectionPage {
-            entries: vec![],
-            total_count: 0,
-            offset: 0,
-            has_more: false,
-        });
-    };
+    let elem_size = prim_elem_size(elem_type)?;
     let total = (bytes.len() / elem_size) as u64;
     let clamped_offset = (offset as u64).min(total) as usize;
     let remaining = (total - clamped_offset as u64) as usize;

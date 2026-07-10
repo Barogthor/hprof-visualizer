@@ -186,6 +186,16 @@ mod array_pagination {
     }
 
     #[test]
+    fn prim_array_with_unknown_element_type_is_not_a_page() {
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_prim_array(0xB, 0, 1, 3, &[0u8, 0, 0, 0])
+            .build();
+        let hfile = hfile_from_bytes(&bytes);
+
+        assert!(get_page(&hfile, 0xB, PaginationContext::new(0, 10, None)).is_none());
+    }
+
+    #[test]
     fn find_object_array_returns_elements() {
         let elements = vec![0x10u64, 0x20, 0x30];
         let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
