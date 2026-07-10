@@ -185,14 +185,109 @@ mod array_pagination {
         assert_eq!(page.entries[2].value, FieldValue::Int(4));
     }
 
+    /// Stub [`HprofAccessor`] that reports any ID as a primitive array
+    /// with an unassigned element type (`3`; valid hprof primitive
+    /// types are `4..=11`).
+    ///
+    /// A real on-disk fixture cannot exercise the `prim_elem_size`
+    /// guard in [`array::try_prim_array`]: `heap_reader.rs` already
+    /// drops `PrimArrayDump` records with an unknown element size
+    /// during first-pass indexing, so `HprofFile::find_prim_array`
+    /// never returns an unknown-type record. This stub bypasses the
+    /// parser to reach that branch directly.
+    struct UnknownElemTypeAccessor;
+
+    impl HprofAccessor for UnknownElemTypeAccessor {
+        fn class_name(&self, _: u64) -> Option<&str> {
+            None
+        }
+        fn field_name(&self, _: u64) -> Option<&str> {
+            None
+        }
+        fn class_dump(&self, _: u64) -> Option<&hprof_parser::ClassDumpInfo> {
+            None
+        }
+        fn class_by_serial(&self, _: u32) -> Option<&hprof_parser::ClassDef> {
+            None
+        }
+        fn read_instance(&self, _: u64) -> Option<RawInstance> {
+            None
+        }
+        fn find_object_array(&self, _: u64) -> Option<(u64, Vec<u64>)> {
+            None
+        }
+        fn find_object_array_meta(&self, _: u64) -> Option<hprof_parser::ObjectArrayMeta> {
+            None
+        }
+        fn read_object_array_element(
+            &self,
+            _meta: &hprof_parser::ObjectArrayMeta,
+            _index: u32,
+        ) -> Option<u64> {
+            None
+        }
+        fn find_prim_array(&self, _id: u64) -> Option<(u8, Vec<u8>)> {
+            Some((3, vec![0u8; 4]))
+        }
+        fn batch_find_instances(&self, _: &[u64]) -> hprof_parser::BatchResult {
+            hprof_parser::BatchResult {
+                instances: rustc_hash::FxHashMap::default(),
+                offsets: rustc_hash::FxHashMap::default(),
+            }
+        }
+        fn contains_offset(&self, _: &u64) -> bool {
+            false
+        }
+        fn insert_offset_batch(&self, _: &rustc_hash::FxHashMap<u64, u64>) {}
+        fn id_size(&self) -> hprof_parser::IdSize {
+            unimplemented!("not needed by this test")
+        }
+        fn thread_count(&self) -> usize {
+            0
+        }
+        fn threads_iter(
+            &self,
+        ) -> Box<dyn Iterator<Item = (&u32, &hprof_parser::HprofThread)> + '_> {
+            Box::new(std::iter::empty())
+        }
+        fn thread_by_serial(&self, _: u32) -> Option<&hprof_parser::HprofThread> {
+            None
+        }
+        fn thread_object_id(&self, _: u32) -> Option<u64> {
+            None
+        }
+        fn stack_trace_frame_ids(&self, _: u32) -> Option<&[u64]> {
+            None
+        }
+        fn stack_frame(&self, _: u64) -> Option<&hprof_parser::StackFrame> {
+            None
+        }
+        fn has_java_frame_roots(&self, _: u64) -> bool {
+            false
+        }
+        fn java_frame_roots(&self, _: u64) -> Option<&[u64]> {
+            None
+        }
+        fn resolve_hprof_string(&self, _: u64) -> Option<String> {
+            None
+        }
+        fn index_memory_size(&self) -> usize {
+            0
+        }
+    }
+
+    /// `try_prim_array` must return `None`, not an empty [`CollectionPage`],
+    /// when `prim_elem_size` cannot classify the element type.
+    ///
+    /// A file-driven fixture cannot prove this: `heap_reader.rs` drops
+    /// `PrimArrayDump` records with an unknown element size before they
+    /// ever reach `find_prim_array`, so `try_prim_array`'s own guard is
+    /// unreachable through `HprofFile`. The stub above hands `get_page`
+    /// an unknown-type record directly to reach that branch.
     #[test]
     fn prim_array_with_unknown_element_type_is_not_a_page() {
-        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
-            .add_prim_array(0xB, 0, 1, 3, &[0u8, 0, 0, 0])
-            .build();
-        let hfile = hfile_from_bytes(&bytes);
-
-        assert!(get_page(&hfile, 0xB, PaginationContext::new(0, 10, None)).is_none());
+        let accessor = UnknownElemTypeAccessor;
+        assert!(get_page(&accessor, 0xB, PaginationContext::new(0, 10, None)).is_none());
     }
 
     #[test]
