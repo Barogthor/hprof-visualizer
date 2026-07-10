@@ -184,6 +184,64 @@ fn build_hash_map_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> {
     builder.build()
 }
 
+/// Builds a HashSet hprof fixture backed by a HashMap whose `size` declares
+/// `declared` entries while its table holds only `node_count` single-node
+/// buckets.
+///
+/// Classes: HashSet(id=2500), HashMap(id=3000), Node(id=4000). Instance 0x100 is
+/// the set (`map` = 0x300); the backing map's table is the Object[] 0x900 and
+/// bucket `i` lives at `0x400 + i * 0x100`.
+fn build_hash_set_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> {
+    let id_size: u32 = 8;
+    let (str_map, str_size, str_table) = (19u64, 20u64, 21u64);
+    let (str_key, str_value, str_next) = (22u64, 23u64, 24u64);
+    let (str_set_cn, str_cn, str_node_cn) = (27u64, 25u64, 26u64);
+    let node_id = |i: usize| 0x400u64 + (i as u64) * 0x100;
+
+    let mut set_data = Vec::new();
+    set_data.extend_from_slice(&0x300u64.to_be_bytes());
+
+    let mut map_data = Vec::new();
+    map_data.extend_from_slice(&declared.to_be_bytes());
+    map_data.extend_from_slice(&0x900u64.to_be_bytes());
+
+    let table: Vec<u64> = (0..node_count).map(node_id).collect();
+
+    let mut builder = HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+        .add_string(str_map, "map")
+        .add_string(str_size, "size")
+        .add_string(str_table, "table")
+        .add_string(str_key, "key")
+        .add_string(str_value, "value")
+        .add_string(str_next, "next")
+        .add_string(str_set_cn, "java/util/HashSet")
+        .add_string(str_cn, "java/util/HashMap")
+        .add_string(str_node_cn, "java/util/HashMap$Node")
+        .add_class(1, 2500, 0, str_set_cn)
+        .add_class(2, 3000, 0, str_cn)
+        .add_class(3, 4000, 0, str_node_cn)
+        .add_class_dump(2500, 0, id_size, &[(str_map, 2)])
+        .add_class_dump(3000, 0, 4 + id_size, &[(str_size, 10), (str_table, 2)])
+        .add_class_dump(
+            4000,
+            0,
+            id_size * 3,
+            &[(str_key, 2), (str_value, 2), (str_next, 2)],
+        )
+        .add_instance(0x100, 0, 2500, &set_data)
+        .add_instance(0x300, 0, 3000, &map_data)
+        .add_object_array(0x900, 0, 100, &table);
+
+    for i in 0..node_count {
+        let mut n_data = Vec::new();
+        n_data.extend_from_slice(&(0x10u64 + i as u64).to_be_bytes());
+        n_data.extend_from_slice(&(0x50u64 + i as u64).to_be_bytes());
+        n_data.extend_from_slice(&0u64.to_be_bytes());
+        builder = builder.add_instance(node_id(i), 0, 4000, &n_data);
+    }
+    builder.build()
+}
+
 /// Pagination over `ObjectArrayDump` and `PrimArrayDump`, including edge cases
 /// and `FieldValue::ObjectRef` enrichment for nested arrays.
 mod array_pagination {
@@ -1788,6 +1846,31 @@ mod truthful_pagination {
         );
     }
 
+    /// A HashSet backed by a short map must warn under the *set's* object id,
+    /// not the backing map's, and propagate the capped total and `has_more`.
+    #[test]
+    fn hash_set_shorter_than_size_warns_with_set_id() {
+        let bytes = build_hash_set_fixture_sized(10, 6);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 100, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 6);
+        assert_eq!(page.total_count, 6, "declared 10 capped to the 6 observed");
+        assert!(!page.has_more);
+        assert_eq!(
+            log.snapshot(),
+            vec![RuntimeWarning::ChainShorterThanSize {
+                collection_id: 0x100,
+                declared: 10,
+                observed: 6,
+            }],
+            "the warning must carry the set's id, not the backing map's 0x300"
+        );
+    }
+
     #[test]
     fn hash_map_page_filled_early_keeps_has_more() {
         let bytes = build_hash_map_fixture_sized(10, 10);
@@ -1835,7 +1918,11 @@ mod truthful_pagination {
                 let ctx = PaginationContext::new(offset, limit, None);
                 let page = get_page(&hfile, 0xA, ctx).unwrap();
                 let shown = offset.min(total) + page.entries.len();
-                assert_eq!(page.entries.len(), limit.min(total.saturating_sub(offset)));
+                assert_eq!(
+                    page.entries.len(),
+                    limit.min(total.saturating_sub(offset)),
+                    "({offset}, {limit})"
+                );
                 assert_eq!(page.has_more, shown < total, "({offset}, {limit})");
             }
         }
@@ -1858,16 +1945,21 @@ mod truthful_pagination {
         let bytes = build_hash_map_fixture_sized(4, 4);
         let hfile = hfile_from_bytes(&bytes);
 
-        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 0, None)).unwrap();
-        assert!(page.entries.is_empty());
-        assert!(page.has_more);
+        for offset in [0usize, 1, 3, 4, 5] {
+            let page = get_page(&hfile, 0x100, PaginationContext::new(offset, 0, None)).unwrap();
+            assert!(page.entries.is_empty(), "offset {offset}");
+            assert_eq!(page.has_more, offset < 4, "offset {offset}");
+        }
     }
 
-    /// R6: a walk stopped by `max_iterations` has *not* exhausted the chain.
-    /// Declared 10, 20 real nodes: the walk is capped at 10 and must keep
-    /// `has_more` true while entries remain within the declared count.
+    /// A page that fills before the walk runs out is *not* exhaustion. Declared
+    /// 10 with 20 real nodes and `limit = 5`: the page fills at 5 (before the
+    /// `max_iterations` cap of 10), so `has_more` stays true and nothing warns.
+    /// This is the mutation sentinel for the `exhausted` derivation: wiring
+    /// `exhausted` to `items.len() < max_iter` (5 < 10) flips it to `true`,
+    /// which caps the total to 5 and emits a spurious warning — failing here.
     #[test]
-    fn max_iterations_stop_is_not_exhaustion() {
+    fn linked_list_page_fill_on_overlong_chain_keeps_has_more() {
         let bytes = build_linked_list_fixture_sized(10, 20);
         let hfile = hfile_from_bytes(&bytes);
         let log = RuntimeWarningLog::default();
@@ -1881,6 +1973,30 @@ mod truthful_pagination {
         assert!(
             log.snapshot().is_empty(),
             "the chain is longer, not shorter"
+        );
+    }
+
+    /// R6: a walk genuinely stopped by the `max_iterations` cap has *not*
+    /// exhausted the chain. Declared 10 with 20 real nodes and `limit = 15`:
+    /// `target_count = 15` but `max_iter = declared = 10`, so the walk halts on
+    /// the iteration cap with `node_id != 0`. All ten declared entries show, so
+    /// `has_more` is false, and — critically — the log stays empty: a cap stop
+    /// must never be mistaken for exhaustion and emit `ChainShorterThanSize`.
+    #[test]
+    fn max_iterations_stop_is_not_exhaustion() {
+        let bytes = build_linked_list_fixture_sized(10, 20);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 15, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 10, "capped at the 10 declared entries");
+        assert_eq!(page.total_count, 10);
+        assert!(!page.has_more, "all ten declared entries are shown");
+        assert!(
+            log.snapshot().is_empty(),
+            "a max_iterations stop must not be mistaken for exhaustion"
         );
     }
 }

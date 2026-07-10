@@ -3,13 +3,13 @@
 
 use hprof_parser::RawInstance;
 
-use super::chain_walker::{seek_to_checkpoint_node, walk_hashmap_chain};
+use super::chain_walker::{KvEntry, seek_to_checkpoint_node, walk_hashmap_chain};
 use super::helpers::{
     paginate_kv_entries, preresolve_head_ids, preresolve_kv_page, resolve_total_count,
 };
 use super::skip_index::SkipCheckpoint;
 use super::{PaginationContext, SkipIndex};
-use crate::engine::{CollectionPage, FieldValue};
+use crate::engine::CollectionPage;
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::{decode_fields, extract_obj_ref_id, find_collection_size};
 use crate::runtime_warning::RuntimeWarningLog;
@@ -77,12 +77,66 @@ pub(super) fn extract_hash_map(
         warnings,
     };
 
-    // Determine start position via skip-index checkpoint
-    let mut checkpoint_index: usize = 0;
-    let mut start_slot: usize = 0;
-    let mut resume_node_id: Option<u64> = None;
+    let SlotStart {
+        checkpoint_index,
+        start_slot,
+        resume_node_id,
+    } = resolve_slot_start(skip_index.as_deref(), offset, table_elements.len())?;
 
-    if let Some(si) = skip_index.as_deref()
+    preresolve_head_ids(accessor, &table_elements[start_slot..]);
+
+    let adjusted_offset = offset - checkpoint_index;
+    let target_count = adjusted_offset + limit;
+    let mut visited = std::collections::HashSet::new();
+    let Some(slots) = walk_slots(
+        accessor,
+        &table_elements,
+        &walk,
+        start_slot,
+        checkpoint_index,
+        target_count,
+        resume_node_id,
+        &mut visited,
+        skip_index.as_deref_mut(),
+    ) else {
+        return extract_hash_map_full(accessor, &table_elements, &walk, skip_index);
+    };
+
+    finish_hash_map_page(
+        accessor,
+        &walk,
+        slots,
+        checkpoint_index,
+        adjusted_offset,
+        skip_index,
+    )
+}
+
+/// Slot and node the HashMap walk should resume from.
+struct SlotStart {
+    /// Logical index of the first entry the resumed walk yields.
+    checkpoint_index: usize,
+    /// Table slot the walk begins at.
+    start_slot: usize,
+    /// Checkpoint node to seek to inside `start_slot`, if resuming.
+    resume_node_id: Option<u64>,
+}
+
+/// Resolves the walk's starting position from the skip-index checkpoint.
+///
+/// Returns a slot-0 start when no usable checkpoint applies, or `None` when the
+/// nearest checkpoint is the wrong variant (the caller must abort the page).
+fn resolve_slot_start(
+    skip_index: Option<&SkipIndex>,
+    offset: usize,
+    table_len: usize,
+) -> Option<SlotStart> {
+    let mut start = SlotStart {
+        checkpoint_index: 0,
+        start_slot: 0,
+        resume_node_id: None,
+    };
+    if let Some(si) = skip_index
         && offset > 0
         && let Some((ci, cp)) = si.nearest_before(offset)
     {
@@ -91,30 +145,55 @@ pub(super) fn extract_hash_map(
                 slot_index,
                 node_id,
             } => {
-                if *slot_index < table_elements.len() {
-                    checkpoint_index = ci;
-                    start_slot = *slot_index;
-                    resume_node_id = Some(*node_id);
+                if *slot_index < table_len {
+                    start.checkpoint_index = ci;
+                    start.start_slot = *slot_index;
+                    start.resume_node_id = Some(*node_id);
                 }
             }
             _ => {
-                dbg_log!(
-                    "mismatched checkpoint variant \
-                     in extract_hash_map"
-                );
+                dbg_log!("mismatched checkpoint variant in extract_hash_map");
                 return None;
             }
         }
     }
+    Some(start)
+}
 
-    preresolve_head_ids(accessor, &table_elements[start_slot..]);
+/// Outcome of walking a HashMap table's slots.
+struct SlotWalk {
+    /// Key-value entries gathered across the walked buckets.
+    entries: Vec<KvEntry>,
+    /// A cycle or unreadable node cut a bucket short.
+    aborted: bool,
+    /// Every remaining slot was consumed before the page filled.
+    slots_completed: bool,
+}
 
-    let adjusted_offset = offset - checkpoint_index;
-    let target_count = adjusted_offset + limit;
-    let mut all_entries: Vec<(FieldValue, FieldValue)> = Vec::new();
-    let mut visited = std::collections::HashSet::new();
+/// Walks `table_elements[start_slot..]`, chaining each non-empty bucket via
+/// [`walk_hashmap_chain`] until `target_count` entries are gathered or the table
+/// ends.
+///
+/// `resume_node_id` seeks into the first bucket for a checkpoint resume; when
+/// that seek fails the walk cannot continue and this returns `None`, signalling
+/// the caller to restart with a full walk. `checkpoint_base` is the logical
+/// index of the first gathered entry. Returns the [`SlotWalk`] outcome otherwise.
+#[allow(clippy::too_many_arguments)]
+fn walk_slots(
+    accessor: &dyn HprofAccessor,
+    table_elements: &[u64],
+    walk: &MapWalk<'_>,
+    start_slot: usize,
+    checkpoint_base: usize,
+    target_count: usize,
+    resume_node_id: Option<u64>,
+    visited: &mut std::collections::HashSet<u64>,
+    mut skip_index: Option<&mut SkipIndex>,
+) -> Option<SlotWalk> {
+    let mut entries: Vec<KvEntry> = Vec::new();
     let mut aborted = false;
     let mut slots_completed = true;
+    let mut resume = resume_node_id;
 
     for (slot_rel, &slot_id) in table_elements[start_slot..].iter().enumerate() {
         let current_slot = start_slot + slot_rel;
@@ -122,41 +201,55 @@ pub(super) fn extract_hash_map(
             continue;
         }
         let mut node_id = slot_id;
-
-        // Resume from checkpoint if needed
-        if let Some(target) = resume_node_id.take() {
-            node_id = seek_to_checkpoint_node(accessor, node_id, target, &mut visited);
+        if let Some(target) = resume.take() {
+            node_id = seek_to_checkpoint_node(accessor, node_id, target, visited);
             if node_id == 0 {
-                return extract_hash_map_full(accessor, &table_elements, &walk, skip_index);
+                return None;
             }
         }
-
         let (chain, chain_aborted) = walk_hashmap_chain(
             accessor,
             node_id,
             current_slot,
             walk.val_field_name,
-            &mut visited,
+            visited,
             skip_index.as_deref_mut(),
-            checkpoint_index,
-            all_entries.len(),
+            checkpoint_base,
+            entries.len(),
             target_count,
         );
         aborted |= chain_aborted;
-        all_entries.extend(chain);
-
-        if all_entries.len() >= target_count {
+        entries.extend(chain);
+        if entries.len() >= target_count {
             slots_completed = false;
             break;
         }
     }
+    Some(SlotWalk {
+        entries,
+        aborted,
+        slots_completed,
+    })
+}
 
-    let exhausted = slots_completed && !aborted;
+/// Resolves the reported total, warns on truncation, and builds the page.
+///
+/// Shared tail of both HashMap walk paths. `checkpoint_base` is the logical
+/// index of the first gathered entry (0 for a full walk) and `page_offset` is
+/// the offset relative to that base.
+fn finish_hash_map_page(
+    accessor: &dyn HprofAccessor,
+    walk: &MapWalk<'_>,
+    slots: SlotWalk,
+    checkpoint_base: usize,
+    page_offset: usize,
+    skip_index: Option<&mut SkipIndex>,
+) -> Option<CollectionPage> {
+    let exhausted = slots.slots_completed && !slots.aborted;
     if exhausted && let Some(si) = skip_index {
         si.mark_complete();
     }
-
-    let observed = (checkpoint_index + all_entries.len()) as u64;
+    let observed = (checkpoint_base + slots.entries.len()) as u64;
     let total_reported = resolve_total_count(
         exhausted,
         observed,
@@ -164,15 +257,14 @@ pub(super) fn extract_hash_map(
         walk.collection_id,
         walk.warnings,
     );
-
-    preresolve_kv_page(accessor, &all_entries, adjusted_offset, limit);
-
+    preresolve_kv_page(accessor, &slots.entries, page_offset, walk.limit);
     paginate_kv_entries(
-        &all_entries,
+        &slots.entries,
         total_reported,
-        adjusted_offset,
-        limit,
-        checkpoint_index,
+        walk.total,
+        page_offset,
+        walk.limit,
+        checkpoint_base,
         exhausted,
     )
 }
@@ -188,55 +280,17 @@ fn extract_hash_map_full(
     preresolve_head_ids(accessor, table_elements);
 
     let target_count = walk.offset + walk.limit;
-    let mut all_entries: Vec<(FieldValue, FieldValue)> = Vec::new();
     let mut visited = std::collections::HashSet::new();
-    let mut aborted = false;
-    let mut slots_completed = true;
-
-    for (current_slot, &slot_id) in table_elements.iter().enumerate() {
-        if slot_id == 0 {
-            continue;
-        }
-        let (chain, chain_aborted) = walk_hashmap_chain(
-            accessor,
-            slot_id,
-            current_slot,
-            walk.val_field_name,
-            &mut visited,
-            skip_index.as_deref_mut(),
-            0,
-            all_entries.len(),
-            target_count,
-        );
-        aborted |= chain_aborted;
-        all_entries.extend(chain);
-        if all_entries.len() >= target_count {
-            slots_completed = false;
-            break;
-        }
-    }
-
-    let exhausted = slots_completed && !aborted;
-    if exhausted && let Some(si) = skip_index {
-        si.mark_complete();
-    }
-
-    let observed = all_entries.len() as u64;
-    let total_reported = resolve_total_count(
-        exhausted,
-        observed,
-        walk.total,
-        walk.collection_id,
-        walk.warnings,
-    );
-
-    preresolve_kv_page(accessor, &all_entries, walk.offset, walk.limit);
-    paginate_kv_entries(
-        &all_entries,
-        total_reported,
-        walk.offset,
-        walk.limit,
+    let slots = walk_slots(
+        accessor,
+        table_elements,
+        walk,
         0,
-        exhausted,
-    )
+        0,
+        target_count,
+        None,
+        &mut visited,
+        skip_index.as_deref_mut(),
+    )?;
+    finish_hash_map_page(accessor, walk, slots, 0, walk.offset, skip_index)
 }

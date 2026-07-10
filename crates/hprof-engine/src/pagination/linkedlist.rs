@@ -110,6 +110,6 @@ pub(super) fn extract_linked_list(
         entries: page_items,
         total_count: total_reported,
         offset: checkpoint_index + clamped_offset,
-        has_more: !exhausted && (actual_end as u64) < total_reported,
+        has_more: !exhausted && (actual_end as u64) < total,
     })
 }

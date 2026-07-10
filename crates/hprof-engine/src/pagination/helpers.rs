@@ -61,12 +61,15 @@ pub(super) fn preresolve_kv_page(
 /// Paginates key-value pairs collected from hash maps.
 ///
 /// `base_index` is the logical index of the first element in `all`
-/// (non-zero when resuming from a skip-index checkpoint). `total` is the count
-/// the page reports, already capped by [`resolve_total_count`]. `exhausted`
-/// says the walk saw the whole map, which forces `has_more` to `false`.
+/// (non-zero when resuming from a skip-index checkpoint). `total` drives the
+/// reported `total_count`, already capped by [`resolve_total_count`]. `declared`
+/// is the raw `size` from the dump and drives the `has_more` comparison, guarded
+/// by `exhausted`: when the walk saw the whole map, `has_more` is forced to
+/// `false`, which is what makes that guard load-bearing rather than a tautology.
 pub(super) fn paginate_kv_entries(
     all: &[(FieldValue, FieldValue)],
     total: u64,
+    declared: u64,
     offset: usize,
     limit: usize,
     base_index: usize,
@@ -91,7 +94,7 @@ pub(super) fn paginate_kv_entries(
         entries,
         total_count: total,
         offset: base_index + clamped_offset,
-        has_more: !exhausted && (actual_end as u64) < total,
+        has_more: !exhausted && (actual_end as u64) < declared,
     })
 }
 
@@ -106,8 +109,11 @@ pub(super) fn emit(warnings: Option<&RuntimeWarningLog>, warning: RuntimeWarning
 ///
 /// When the walk `exhausted` the chain and saw fewer entries than the dump
 /// declared, the declared count is a lie: cap it to `observed` and warn once per
-/// collection. Any other stop reason (page full, iteration cap, cycle, unreadable
-/// node) leaves `declared` untouched — the chain may well continue.
+/// collection. An unreadable node counts as exhaustion here — `walk_linked_list_chain`
+/// zeroes `node_id` when `read_instance` fails, so the truncated list caps and warns.
+/// This conflation is intentional: the warning is how a mid-chain read failure
+/// surfaces. Any stop that may leave the chain live (page full, iteration cap,
+/// cycle) leaves `declared` untouched.
 pub(super) fn resolve_total_count(
     exhausted: bool,
     observed: u64,
