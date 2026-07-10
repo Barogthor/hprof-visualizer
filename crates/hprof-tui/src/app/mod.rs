@@ -2690,7 +2690,7 @@ fn run_loop<E: NavigationEngine + Send + Sync + 'static>(
         if event::poll(Duration::from_millis(16))?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
-            && let Some(ev) = input::from_key(key, &app.keymap)
+            && let Some(ev) = input::from_key(key, &app.keymap, input::InputMode::Normal)
             && app.handle_input(ev) == AppAction::Quit
         {
             return Ok(());
