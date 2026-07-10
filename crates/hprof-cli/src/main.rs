@@ -57,8 +57,7 @@ fn run() -> Result<(), CliError> {
     let cli = Cli::parse();
     splash::print_splash();
 
-    let binary_path = std::env::current_exe().unwrap_or_default();
-    let app_config = config::load(&binary_path);
+    let app_config = config::load(std::env::current_exe().ok().as_deref());
 
     // Validate cheap inputs (keymap, budget) before the expensive dump load.
     let keymap = resolve_keymap_preset(&cli, &app_config)?;

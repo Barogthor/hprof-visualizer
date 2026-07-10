@@ -24,42 +24,42 @@ pub struct AppConfig {
 /// Loads configuration from the first `config.toml` found in the standard
 /// lookup order: CWD → binary directory → built-in defaults.
 ///
-/// `binary_path` should be the value of `std::env::current_exe()`.
-pub fn load(binary_path: &Path) -> AppConfig {
+/// `binary_path` should be `std::env::current_exe().ok().as_deref()`. When it
+/// is `None` the binary-directory candidate is skipped.
+pub fn load(binary_path: Option<&Path>) -> AppConfig {
     let cwd = std::env::current_dir().unwrap_or_default();
     load_from(&cwd, binary_path)
 }
 
-fn load_from_with<F>(cwd: &Path, binary_path: &Path, mut warn: F) -> AppConfig
+/// The sink carries `[warn]` **and** `[info]` lines, hence `emit` not `warn`.
+fn load_from_with<F>(cwd: &Path, binary_path: Option<&Path>, mut emit: F) -> AppConfig
 where
     F: FnMut(String),
 {
-    let bin_dir_config = {
-        let resolved = binary_path
-            .canonicalize()
-            .unwrap_or_else(|_| binary_path.to_path_buf());
-        resolved.parent().map(|p| p.join("config.toml"))
-    };
+    let bin_dir_config = binary_path.and_then(|p| {
+        let resolved = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        resolved.parent().map(|parent| parent.join("config.toml"))
+    });
+    let candidates = [Some(cwd.join("config.toml")), bin_dir_config];
 
-    let candidates: &[&dyn Fn() -> Option<std::path::PathBuf>] =
-        &[&|| Some(cwd.join("config.toml")), &|| {
-            bin_dir_config.clone()
-        }];
-
-    for candidate_fn in candidates {
-        let Some(path) = candidate_fn() else { continue };
+    for path in candidates.into_iter().flatten() {
         let content = match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => {
-                warn(format!("[warn] config: {}: {}", path.display(), err));
-                return AppConfig::default();
+                emit(format!("[warn] config: {}: {err}", path.display()));
+                continue;
             }
         };
         return match toml::from_str::<AppConfig>(&content) {
-            Ok(cfg) => cfg,
+            Ok(cfg) => {
+                emit(format!("[info] config: loaded {}", path.display()));
+                cfg
+            }
+            // Malformed TOML: the intended file exists — warn and default,
+            // do NOT route to another candidate.
             Err(err) => {
-                warn(format!("[warn] config: {}: {}", path.display(), err));
+                emit(format!("[warn] config: {}: {err}", path.display()));
                 AppConfig::default()
             }
         };
@@ -69,16 +69,18 @@ where
 }
 
 /// Testable core: resolves config with explicitly injected `cwd` and
-/// `binary_path`.
+/// optional `binary_path`.
 ///
 /// Lookup order (early-return on first successful parse):
 /// 1. `cwd/config.toml` (AC1)
-/// 2. `parent(canonicalize(binary_path))/config.toml` (AC2)
+/// 2. `parent(canonicalize(binary_path))/config.toml`, skipped when
+///    `binary_path` is `None` (AC2)
 /// 3. `AppConfig::default()` silently (AC3)
 ///
-/// If a candidate file exists but contains malformed TOML, a warning is
-/// printed to **stderr** and `AppConfig::default()` is returned (AC4).
-pub(crate) fn load_from(cwd: &Path, binary_path: &Path) -> AppConfig {
+/// A candidate that cannot be read for any reason other than `NotFound` emits
+/// a warning and falls through to the next candidate. A candidate that exists
+/// but contains malformed TOML emits a warning and yields defaults (AC4).
+pub(crate) fn load_from(cwd: &Path, binary_path: Option<&Path>) -> AppConfig {
     load_from_with(cwd, binary_path, |msg| eprintln!("{msg}"))
 }
 
@@ -96,7 +98,7 @@ mod tests {
     fn no_file_returns_defaults() {
         let cfg = load_from(
             std::path::Path::new("/nonexistent/cwd"),
-            std::path::Path::new("/nonexistent/bin"),
+            Some(std::path::Path::new("/nonexistent/bin")),
         );
         assert!(cfg.memory_limit.is_none());
     }
@@ -105,7 +107,7 @@ mod tests {
     fn config_loaded_from_cwd() {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), r#"memory_limit = "4G""#);
-        let cfg = load_from(dir.path(), std::path::Path::new("/nonexistent/bin"));
+        let cfg = load_from(dir.path(), Some(std::path::Path::new("/nonexistent/bin")));
         assert_eq!(cfg.memory_limit.as_deref(), Some("4G"));
     }
 
@@ -117,7 +119,7 @@ mod tests {
         // → parent() = dir
         let cfg = load_from(
             std::path::Path::new("/nonexistent/cwd"),
-            &dir.path().join("bin"),
+            Some(&dir.path().join("bin")),
         );
         assert_eq!(cfg.memory_limit.as_deref(), Some("4G"));
     }
@@ -128,7 +130,7 @@ mod tests {
         let bin_dir = tempfile::tempdir().unwrap();
         write_config(cwd_dir.path(), r#"memory_limit = "2G""#);
         write_config(bin_dir.path(), r#"memory_limit = "8G""#);
-        let cfg = load_from(cwd_dir.path(), &bin_dir.path().join("bin"));
+        let cfg = load_from(cwd_dir.path(), Some(&bin_dir.path().join("bin")));
         assert_eq!(cfg.memory_limit.as_deref(), Some("2G"));
     }
 
@@ -136,7 +138,7 @@ mod tests {
     fn malformed_toml_returns_defaults() {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), "not valid toml !!!");
-        let cfg = load_from(dir.path(), std::path::Path::new("/nonexistent/bin"));
+        let cfg = load_from(dir.path(), Some(std::path::Path::new("/nonexistent/bin")));
         assert!(cfg.memory_limit.is_none());
     }
 
@@ -148,7 +150,7 @@ mod tests {
 
         let cfg = load_from_with(
             dir.path(),
-            std::path::Path::new("/nonexistent/bin"),
+            Some(std::path::Path::new("/nonexistent/bin")),
             |msg| warnings.push(msg),
         );
 
@@ -158,27 +160,39 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_config_emits_warning_and_defaults() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("config.toml")).unwrap();
+    fn unreadable_cwd_config_falls_through_to_binary_dir() {
+        let cwd = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        // A *directory* named config.toml in CWD → read_to_string fails (IsADirectory).
+        std::fs::create_dir(cwd.path().join("config.toml")).unwrap();
+        write_config(bin.path(), r#"memory_limit = "8G""#);
         let mut warnings = Vec::new();
 
-        let cfg = load_from_with(
-            dir.path(),
-            std::path::Path::new("/nonexistent/bin"),
-            |msg| warnings.push(msg),
-        );
+        let cfg = load_from_with(cwd.path(), Some(&bin.path().join("bin")), |m| {
+            warnings.push(m)
+        });
 
-        assert!(cfg.memory_limit.is_none());
-        assert_eq!(warnings.len(), 1);
+        assert_eq!(cfg.memory_limit.as_deref(), Some("8G"));
+        // Two messages through the sink: the [warn] for the unreadable CWD
+        // candidate, then the [info] for the bin-dir file that won.
+        assert_eq!(warnings.len(), 2);
         assert!(warnings[0].contains("[warn] config:"));
+        assert!(warnings[1].contains("[info] config: loaded"));
+    }
+
+    #[test]
+    fn no_binary_path_still_loads_from_cwd() {
+        let cwd = tempfile::tempdir().unwrap();
+        write_config(cwd.path(), r#"memory_limit = "2G""#);
+        let cfg = load_from(cwd.path(), None);
+        assert_eq!(cfg.memory_limit.as_deref(), Some("2G"));
     }
 
     #[test]
     fn unknown_key_ignored() {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), "unknown_key = 42\nmemory_limit = \"2G\"");
-        let cfg = load_from(dir.path(), std::path::Path::new("/nonexistent/bin"));
+        let cfg = load_from(dir.path(), Some(std::path::Path::new("/nonexistent/bin")));
         assert_eq!(cfg.memory_limit.as_deref(), Some("2G"));
     }
 
@@ -186,7 +200,7 @@ mod tests {
     fn keymap_azerty_deserializes() {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), r#"keymap = "azerty""#);
-        let cfg = load_from(dir.path(), std::path::Path::new("/nonexistent/bin"));
+        let cfg = load_from(dir.path(), Some(std::path::Path::new("/nonexistent/bin")));
         assert_eq!(cfg.keymap.as_deref(), Some("azerty"));
     }
 
@@ -194,7 +208,7 @@ mod tests {
     fn keymap_qwerty_deserializes() {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), r#"keymap = "qwerty""#);
-        let cfg = load_from(dir.path(), std::path::Path::new("/nonexistent/bin"));
+        let cfg = load_from(dir.path(), Some(std::path::Path::new("/nonexistent/bin")));
         assert_eq!(cfg.keymap.as_deref(), Some("qwerty"));
     }
 
@@ -202,7 +216,7 @@ mod tests {
     fn keymap_absent_is_none() {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), r#"memory_limit = "2G""#);
-        let cfg = load_from(dir.path(), std::path::Path::new("/nonexistent/bin"));
+        let cfg = load_from(dir.path(), Some(std::path::Path::new("/nonexistent/bin")));
         assert!(cfg.keymap.is_none());
     }
 }
