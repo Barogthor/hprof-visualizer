@@ -64,12 +64,20 @@ fn run() -> Result<(), CliError> {
 
     let engine = load_engine(&cli.file, budget_bytes)?;
 
-    for w in engine.warnings() {
-        eprintln!("[warn] {w}");
-    }
+    // Snapshot before `run_tui` takes ownership of the engine. The recap prints
+    // whether or not the TUI succeeded — a crash is exactly when the scrollback
+    // trace matters, and the terminal has already been restored by then.
+    let load_warnings: Vec<String> = engine.warnings().to_vec();
 
-    hprof_tui::run_tui(engine, cli.file.display().to_string(), keymap.build())
-        .map_err(CliError::TuiFailed)
+    let tui_result = hprof_tui::run_tui(engine, cli.file.display().to_string(), keymap.build());
+
+    if !load_warnings.is_empty() {
+        eprintln!("{} warning(s) during load:", load_warnings.len());
+        for w in &load_warnings {
+            eprintln!("  [load] {w}");
+        }
+    }
+    tui_result.map_err(CliError::TuiFailed)
 }
 
 /// Initializes `tracing-chrome` + rolling file logging for the `dev-profiling`

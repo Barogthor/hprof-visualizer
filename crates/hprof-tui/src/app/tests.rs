@@ -138,6 +138,7 @@ struct StubEngine {
     expand_results: HashMap<u64, Option<Vec<FieldInfo>>>,
     class_by_object: HashMap<u64, u64>,
     static_by_class: HashMap<u64, Vec<FieldInfo>>,
+    warnings: Vec<String>,
 }
 
 impl StubEngine {
@@ -158,7 +159,13 @@ impl StubEngine {
             expand_results: HashMap::new(),
             class_by_object: HashMap::new(),
             static_by_class: HashMap::new(),
+            warnings: vec![],
         }
+    }
+
+    fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
     }
 
     fn with_threads_and_frames(names: &[&str], frames: Vec<FrameInfo>) -> Self {
@@ -367,7 +374,7 @@ impl EngineMetrics for StubEngine {
         true
     }
     fn warnings(&self) -> &[String] {
-        &[]
+        &self.warnings
     }
 }
 
@@ -477,6 +484,14 @@ mod construction {
         assert_eq!(app.focus, Focus::ThreadList);
         assert_eq!(app.thread_list.selected_serial(), None);
         assert_eq!(app.thread_count, 0);
+    }
+
+    #[test]
+    fn app_seeds_warning_log_from_engine_load_warnings() {
+        let engine = StubEngine::with_threads(&["main"])
+            .with_warnings(vec!["orphan class id 7".into(), "truncated frame".into()]);
+        let app = App::new(engine, "dump.hprof".into(), Keymap::default());
+        assert_eq!(app.warnings.count(), 2);
     }
 
     #[test]

@@ -144,8 +144,6 @@ pub struct App<E: NavigationEngine> {
     filename: String,
     /// Total thread count, captured once at construction (threads never change).
     thread_count: usize,
-    /// Number of parse warnings, captured once at construction.
-    warning_count: usize,
     /// Preview state shown in the stack panel while focus is on thread list.
     preview_stack_state: StackState,
     /// Stack frame state — `Some` when a thread is entered, `None` otherwise.
@@ -198,7 +196,10 @@ impl<E: NavigationEngine> App<E> {
         let engine = Arc::new(engine);
         let threads = engine.list_threads();
         let thread_count = threads.len();
-        let warning_count = engine.warnings().len();
+        let mut warnings = WarningLog::default();
+        for w in engine.warnings() {
+            warnings.add(format!("[load] {w}"));
+        }
         let mut thread_list = ThreadListState::new(threads);
         thread_list.set_visible_height(0);
         let preview_frames = thread_list
@@ -213,14 +214,13 @@ impl<E: NavigationEngine> App<E> {
             focus: Focus::ThreadList,
             filename,
             thread_count,
-            warning_count,
             preview_stack_state,
             stack_state: None,
             stack_thread_serial: None,
             pending_expansions: HashMap::new(),
             pending_pages: HashMap::new(),
             pending_pinned_pages: HashMap::new(),
-            warnings: WarningLog::default(),
+            warnings,
             last_memory_log: Instant::now(),
             pinned: Vec::new(),
             favorites_list_state: FavoritesPanelState::default(),
@@ -2551,7 +2551,6 @@ impl<E: NavigationEngine> App<E> {
             .warnings
             .last()
             .map(str::to_string)
-            .or_else(|| self.engine.warnings().last().cloned())
             .or_else(|| self.ui_status.take());
         // Use is_fully_indexed() (integer comparison) rather than
         // indexing_ratio() == 100.0 to avoid floating-point imprecision.
@@ -2572,7 +2571,7 @@ impl<E: NavigationEngine> App<E> {
                 filename: &self.filename,
                 thread_count: self.thread_count,
                 selected: selected_thread.as_ref(),
-                warning_count: self.warning_count + self.warnings.count(),
+                warning_count: self.warnings.count(),
                 last_warning: last_warning.as_deref(),
                 file_indexed_pct,
                 pinned_hidden_count,
