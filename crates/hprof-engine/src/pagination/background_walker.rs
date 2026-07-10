@@ -11,11 +11,9 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use rustc_hash::FxHashSet;
 
-use hprof_parser::HprofFile;
-
-use crate::engine::FieldValue;
-use crate::engine_impl::Engine;
-use crate::resolver::decode_fields;
+use crate::hprof_accessor::HprofAccessor;
+use crate::resolvers::decode_fields;
+use crate::resolvers::extract_obj_ref_id;
 
 use super::skip_index::{SKIP_INTERVAL, SkipCheckpoint};
 
@@ -109,19 +107,19 @@ impl WalkerHandle {
 /// build checkpoints. Significantly faster than the
 /// page extractors.
 pub(crate) fn walk_collection_background(
-    hfile: Arc<HprofFile>,
+    accessor: Arc<dyn HprofAccessor + Send + Sync>,
     collection_id: u64,
     tx: Sender<WalkMessage>,
     progress: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
 ) {
-    let Some(raw) = Engine::read_instance_public(&hfile, collection_id) else {
+    let Some(raw) = accessor.read_instance(collection_id) else {
         let _ = tx.send(WalkMessage::Complete);
         return;
     };
 
-    let class_name = match hfile.index.class_names_by_id.get(&raw.class_object_id) {
-        Some(cn) => cn.clone(),
+    let class_name = match accessor.class_name(raw.class_object_id) {
+        Some(cn) => cn.to_string(),
         None => {
             let _ = tx.send(WalkMessage::Complete);
             return;
@@ -131,16 +129,16 @@ pub(crate) fn walk_collection_background(
 
     match short_name {
         "HashMap" | "LinkedHashMap" => {
-            walk_hash_map(&hfile, &raw, false, &tx, &progress, &cancel);
+            walk_hash_map(&*accessor, &raw, false, &tx, &progress, &cancel);
         }
         "ConcurrentHashMap" => {
-            walk_hash_map(&hfile, &raw, true, &tx, &progress, &cancel);
+            walk_hash_map(&*accessor, &raw, true, &tx, &progress, &cancel);
         }
         "LinkedList" => {
-            walk_linked_list(&hfile, &raw, &tx, &progress, &cancel);
+            walk_linked_list(&*accessor, &raw, &tx, &progress, &cancel);
         }
         "HashSet" | "LinkedHashSet" => {
-            walk_hash_set(&hfile, &raw, &tx, &progress, &cancel);
+            walk_hash_set(&*accessor, &raw, &tx, &progress, &cancel);
         }
         _ => {
             // Unsupported collection type
@@ -152,43 +150,22 @@ pub(crate) fn walk_collection_background(
     }
 }
 
-/// Extracts the `next` field ID from decoded fields.
-fn extract_next_id(fields: &[crate::engine::FieldInfo]) -> u64 {
-    fields
-        .iter()
-        .find(|f| f.name == "next")
-        .and_then(|f| match f.value {
-            FieldValue::ObjectRef { id, .. } => Some(id),
-            _ => None,
-        })
-        .unwrap_or(0)
-}
-
 /// Background walk for HashMap / LinkedHashMap /
 /// ConcurrentHashMap.
 fn walk_hash_map(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     raw: &hprof_parser::RawInstance,
     concurrent: bool,
     tx: &Sender<WalkMessage>,
     progress: &Arc<AtomicUsize>,
     cancel: &Arc<AtomicBool>,
 ) {
-    let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+    let fields = decode_fields(raw, accessor);
 
-    let table_id = fields.iter().find_map(|f| {
-        if f.name == "table"
-            && let FieldValue::ObjectRef { id, .. } = f.value
-        {
-            return Some(id);
-        }
-        None
-    });
-    let Some(table_arr_id) = table_id else { return };
-    if table_arr_id == 0 {
+    let Some(table_arr_id) = extract_obj_ref_id(&fields, "table").filter(|id| *id != 0) else {
         return;
-    }
-    let Some((_class_id, table_elements)) = hfile.find_object_array(table_arr_id) else {
+    };
+    let Some((_class_id, table_elements)) = accessor.find_object_array(table_arr_id) else {
         return;
     };
 
@@ -197,37 +174,43 @@ fn walk_hash_map(
     let uncached_heads: Vec<u64> = table_elements
         .iter()
         .copied()
-        .filter(|&id| id != 0 && !hfile.index.contains_offset(&id))
+        .filter(|&id| id != 0 && !accessor.contains_offset(&id))
         .collect();
 
     if !uncached_heads.is_empty() {
-        let batch = hfile.batch_find_instances(&uncached_heads);
-        hfile.index.insert_offset_batch(&batch.offsets);
+        let batch = accessor.batch_find_instances(&uncached_heads);
+        accessor.insert_offset_batch(&batch.offsets);
 
         // For non-ConcurrentHashMap: decode each head's
         // `next` field to collect depth-1 node IDs
         if !concurrent {
             let mut depth1_ids: Vec<u64> = Vec::new();
             for head_raw in batch.instances.values() {
-                let head_fields = decode_fields(
-                    head_raw,
-                    &hfile.index,
-                    hfile.id_size(),
-                    hfile.records_bytes(),
-                );
-                let next_id = extract_next_id(&head_fields);
-                if next_id != 0 && !hfile.index.contains_offset(&next_id) {
+                let head_fields = decode_fields(head_raw, accessor);
+                let next_id = extract_obj_ref_id(&head_fields, "next").unwrap_or(0);
+                if next_id != 0 && !accessor.contains_offset(&next_id) {
                     depth1_ids.push(next_id);
                 }
             }
             if !depth1_ids.is_empty() {
-                let batch2 = hfile.batch_find_instances(&depth1_ids);
-                hfile.index.insert_offset_batch(&batch2.offsets);
+                let batch2 = accessor.batch_find_instances(&depth1_ids);
+                accessor.insert_offset_batch(&batch2.offsets);
             }
         }
     }
 
-    // Walk the full collection
+    walk_hash_map_entries(accessor, &table_elements, tx, progress, cancel);
+}
+
+/// Iterates HashMap table slots and chains, emitting
+/// skip-index checkpoints and progress updates.
+fn walk_hash_map_entries(
+    accessor: &dyn HprofAccessor,
+    table_elements: &[u64],
+    tx: &Sender<WalkMessage>,
+    progress: &Arc<AtomicUsize>,
+    cancel: &Arc<AtomicBool>,
+) {
     let mut batch_buf: Vec<(usize, SkipCheckpoint)> = Vec::new();
     let mut entry_count: usize = 0;
     let mut visited = FxHashSet::default();
@@ -249,7 +232,7 @@ fn walk_hash_map(
             if !visited.insert(node_id) {
                 break;
             }
-            let Some(node_raw) = Engine::read_instance_public(hfile, node_id) else {
+            let Some(node_raw) = accessor.read_instance(node_id) else {
                 break;
             };
 
@@ -263,13 +246,8 @@ fn walk_hash_map(
                 ));
             }
 
-            let node_fields = decode_fields(
-                &node_raw,
-                &hfile.index,
-                hfile.id_size(),
-                hfile.records_bytes(),
-            );
-            node_id = extract_next_id(&node_fields);
+            let node_fields = decode_fields(&node_raw, accessor);
+            node_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
             entry_count += 1;
             progress.store(entry_count, Ordering::Relaxed);
 
@@ -295,25 +273,15 @@ fn walk_hash_map(
 
 /// Background walk for LinkedList.
 fn walk_linked_list(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     raw: &hprof_parser::RawInstance,
     tx: &Sender<WalkMessage>,
     progress: &Arc<AtomicUsize>,
     cancel: &Arc<AtomicBool>,
 ) {
-    let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+    let fields = decode_fields(raw, accessor);
 
-    let mut node_id = fields
-        .iter()
-        .find_map(|f| {
-            if f.name == "first"
-                && let FieldValue::ObjectRef { id, .. } = f.value
-            {
-                return Some(id);
-            }
-            None
-        })
-        .unwrap_or(0);
+    let mut node_id = extract_obj_ref_id(&fields, "first").unwrap_or(0);
 
     if node_id == 0 {
         return;
@@ -335,7 +303,7 @@ fn walk_linked_list(
         if !visited.insert(node_id) {
             break;
         }
-        let Some(node_raw) = Engine::read_instance_public(hfile, node_id) else {
+        let Some(node_raw) = accessor.read_instance(node_id) else {
             break;
         };
 
@@ -343,13 +311,8 @@ fn walk_linked_list(
             batch_buf.push((entry_count, SkipCheckpoint::LinkedListNode { node_id }));
         }
 
-        let node_fields = decode_fields(
-            &node_raw,
-            &hfile.index,
-            hfile.id_size(),
-            hfile.records_bytes(),
-        );
-        node_id = extract_next_id(&node_fields);
+        let node_fields = decode_fields(&node_raw, accessor);
+        node_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
         entry_count += 1;
         progress.store(entry_count, Ordering::Relaxed);
 
@@ -374,35 +337,28 @@ fn walk_linked_list(
 /// HashSet/LinkedHashSet: delegate to HashMap walk via
 /// the backing `map` field.
 fn walk_hash_set(
-    hfile: &HprofFile,
+    accessor: &dyn HprofAccessor,
     raw: &hprof_parser::RawInstance,
     tx: &Sender<WalkMessage>,
     progress: &Arc<AtomicUsize>,
     cancel: &Arc<AtomicBool>,
 ) {
-    let fields = decode_fields(raw, &hfile.index, hfile.id_size(), hfile.records_bytes());
+    let fields = decode_fields(raw, accessor);
 
-    let map_id = fields.iter().find_map(|f| {
-        if f.name == "map"
-            && let FieldValue::ObjectRef { id, .. } = f.value
-        {
-            return Some(id);
-        }
-        None
-    });
-    let Some(map_id) = map_id else { return };
-
-    let Some(map_raw) = Engine::read_instance_public(hfile, map_id) else {
+    let Some(map_id) = extract_obj_ref_id(&fields, "map").filter(|id| *id != 0) else {
         return;
     };
 
-    // Detect backing map's class to determine concurrent
-    let map_class = hfile.index.class_names_by_id.get(&map_raw.class_object_id);
-    let concurrent = map_class
-        .map(|cn| cn.rsplit('.').next().unwrap_or(cn.as_str()) == "ConcurrentHashMap")
+    let Some(map_raw) = accessor.read_instance(map_id) else {
+        return;
+    };
+
+    let concurrent = accessor
+        .class_name(map_raw.class_object_id)
+        .map(|cn| cn.rsplit('.').next().unwrap_or(cn) == "ConcurrentHashMap")
         .unwrap_or(false);
 
-    walk_hash_map(hfile, &map_raw, concurrent, tx, progress, cancel);
+    walk_hash_map(accessor, &map_raw, concurrent, tx, progress, cancel);
 }
 
 #[cfg(test)]
@@ -410,14 +366,14 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    use hprof_parser::HprofTestBuilder;
+    use hprof_parser::{HprofFile, HprofTestBuilder};
     use std::io::Write;
 
-    fn hfile_from_bytes(bytes: &[u8]) -> HprofFile {
+    fn hfile_from_bytes(bytes: &[u8]) -> Arc<HprofFile> {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         tmp.write_all(bytes).unwrap();
         tmp.flush().unwrap();
-        HprofFile::from_path(tmp.path()).unwrap()
+        Arc::new(HprofFile::from_path(tmp.path()).unwrap())
     }
 
     // -- Task 1 tests --
@@ -653,17 +609,12 @@ mod tests {
 
     /// Runs walk_collection_background and returns
     /// all messages + final progress.
-    fn run_walk(hfile: &HprofFile, collection_id: u64) -> (Vec<WalkMessage>, usize) {
+    fn run_walk(hfile: &Arc<HprofFile>, collection_id: u64) -> (Vec<WalkMessage>, usize) {
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
-        let hfile_arc = unsafe {
-            // SAFETY: HprofFile is behind an Arc in
-            // prod; in tests we create a fake Arc
-            // that shares the lifetime. The walk
-            // function only reads from hfile.
-            Arc::from_raw(hfile as *const HprofFile)
-        };
+        let hfile_arc: Arc<dyn HprofAccessor + Send + Sync> =
+            Arc::clone(hfile) as Arc<dyn HprofAccessor + Send + Sync>;
         walk_collection_background(
             Arc::clone(&hfile_arc),
             collection_id,
@@ -671,8 +622,6 @@ mod tests {
             Arc::clone(&progress),
             cancel,
         );
-        // Prevent double-free: forget the Arc
-        std::mem::forget(hfile_arc);
         let mut msgs = Vec::new();
         while let Ok(msg) = rx.recv() {
             msgs.push(msg);
@@ -729,7 +678,8 @@ mod tests {
         let progress = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(true)); // pre-cancel
 
-        let hfile_arc = unsafe { Arc::from_raw(&hfile as *const HprofFile) };
+        let hfile_arc: Arc<dyn HprofAccessor + Send + Sync> =
+            Arc::clone(&hfile) as Arc<dyn HprofAccessor + Send + Sync>;
         let hfile_for_thread = Arc::clone(&hfile_arc);
         let progress_clone = Arc::clone(&progress);
         let cancel_clone = Arc::clone(&cancel);
@@ -738,7 +688,6 @@ mod tests {
             walk_collection_background(hfile_for_thread, 0x100, tx, progress_clone, cancel_clone);
         });
         jh.join().unwrap();
-        std::mem::forget(hfile_arc);
 
         let mut msgs = Vec::new();
         while let Ok(msg) = rx.recv() {
@@ -796,7 +745,12 @@ mod tests {
         let hfile = hfile_from_bytes(&build_hashmap(200, 1));
 
         // Full sequential walk (ground truth)
-        let full = super::super::get_page(&hfile, 0x100, 0, 200, None).unwrap();
+        let full = super::super::get_page(
+            hfile.as_ref(),
+            0x100,
+            super::super::PaginationContext::new(0, 200, None),
+        )
+        .unwrap();
         assert_eq!(full.entries.len(), 200);
 
         // Walk with background walker
@@ -811,7 +765,12 @@ mod tests {
 
         // Paginate WITH skip-index from
         // checkpoint 100
-        let resumed = super::super::get_page(&hfile, 0x100, 100, 100, Some(&mut si)).unwrap();
+        let resumed = super::super::get_page(
+            hfile.as_ref(),
+            0x100,
+            super::super::PaginationContext::new(100, 100, Some(&mut si)),
+        )
+        .unwrap();
 
         // Verify entries match ground truth
         for (i, entry) in resumed.entries.iter().enumerate() {

@@ -1,6 +1,7 @@
 //! Tests for pagination dispatch and extractors.
 use super::*;
-use hprof_parser::HprofTestBuilder;
+use crate::engine::FieldValue;
+use hprof_parser::{HprofFile, HprofTestBuilder};
 use std::io::Write;
 
 fn hfile_from_bytes(bytes: &[u8]) -> HprofFile {
@@ -83,7 +84,7 @@ mod array_pagination {
             .add_object_array(0xA, 0, 100, &elements)
             .build();
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0xA, 0, 3, None).unwrap();
+        let page = get_page(&hfile, 0xA, PaginationContext::new(0, 3, None)).unwrap();
         assert_eq!(page.total_count, 5);
         assert_eq!(page.offset, 0);
         assert_eq!(page.entries.len(), 3);
@@ -99,7 +100,7 @@ mod array_pagination {
             .add_object_array(0xA, 0, 100, &elements)
             .build();
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0xA, 3, 3, None).unwrap();
+        let page = get_page(&hfile, 0xA, PaginationContext::new(3, 3, None)).unwrap();
         assert_eq!(page.total_count, 10);
         assert_eq!(page.offset, 3);
         assert_eq!(page.entries.len(), 3);
@@ -114,7 +115,7 @@ mod array_pagination {
             .add_object_array(0xA, 0, 100, &elements)
             .build();
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0xA, 3, 1000, None).unwrap();
+        let page = get_page(&hfile, 0xA, PaginationContext::new(3, 1000, None)).unwrap();
         assert_eq!(page.total_count, 5);
         assert_eq!(page.offset, 3);
         assert_eq!(page.entries.len(), 2);
@@ -128,7 +129,7 @@ mod array_pagination {
             .add_object_array(0xA, 0, 100, &elements)
             .build();
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0xA, 0, 1000, None).unwrap();
+        let page = get_page(&hfile, 0xA, PaginationContext::new(0, 1000, None)).unwrap();
         assert_eq!(page.total_count, 3);
         assert_eq!(page.entries.len(), 3);
         assert!(!page.has_more);
@@ -141,7 +142,7 @@ mod array_pagination {
             .add_object_array(0xA, 0, 100, &elements)
             .build();
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0xA, 100, 10, None).unwrap();
+        let page = get_page(&hfile, 0xA, PaginationContext::new(100, 10, None)).unwrap();
         assert_eq!(page.entries.len(), 0);
         assert!(!page.has_more);
     }
@@ -155,12 +156,12 @@ mod array_pagination {
         let hfile = hfile_from_bytes(&bytes);
 
         // Exact fit: has_more = false
-        let page = get_page(&hfile, 0xA, 0, 5, None).unwrap();
+        let page = get_page(&hfile, 0xA, PaginationContext::new(0, 5, None)).unwrap();
         assert_eq!(page.entries.len(), 5);
         assert!(!page.has_more);
 
         // One less: has_more = true
-        let page = get_page(&hfile, 0xA, 0, 4, None).unwrap();
+        let page = get_page(&hfile, 0xA, PaginationContext::new(0, 4, None)).unwrap();
         assert_eq!(page.entries.len(), 4);
         assert!(page.has_more);
     }
@@ -175,7 +176,7 @@ mod array_pagination {
             .add_prim_array(0xB, 0, 10, 10, &int_bytes)
             .build();
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0xB, 2, 3, None).unwrap();
+        let page = get_page(&hfile, 0xB, PaginationContext::new(2, 3, None)).unwrap();
         assert_eq!(page.total_count, 10);
         assert_eq!(page.offset, 2);
         assert_eq!(page.entries.len(), 3);
@@ -214,7 +215,7 @@ mod array_pagination {
             .add_object_array(outer_id, 0, 0, &[inner_id])
             .build();
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, outer_id, 0, 100, None).unwrap();
+        let page = get_page(&hfile, outer_id, PaginationContext::new(0, 100, None)).unwrap();
         assert_eq!(page.entries.len(), 1);
         match &page.entries[0].value {
             FieldValue::ObjectRef {
@@ -239,7 +240,7 @@ mod array_pagination {
             .add_object_array(outer_id, 0, 0, &[inner_id])
             .build();
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, outer_id, 0, 100, None).unwrap();
+        let page = get_page(&hfile, outer_id, PaginationContext::new(0, 100, None)).unwrap();
         assert_eq!(page.entries.len(), 1);
         match &page.entries[0].value {
             FieldValue::ObjectRef {
@@ -266,7 +267,7 @@ mod dispatch {
             .add_object_array(0xA, 0, 100, &[1])
             .build();
         let hfile = hfile_from_bytes(&bytes);
-        assert!(get_page(&hfile, 0xDEAD, 0, 10, None).is_none());
+        assert!(get_page(&hfile, 0xDEAD, PaginationContext::new(0, 10, None)).is_none());
     }
 
     #[test]
@@ -287,7 +288,7 @@ mod dispatch {
             .build();
 
         let hfile = hfile_from_bytes(&bytes);
-        assert!(get_page(&hfile, 0x100, 0, 10, None).is_none());
+        assert!(get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).is_none());
     }
 
     #[test]
@@ -303,7 +304,7 @@ mod dispatch {
             .build();
 
         let hfile = hfile_from_bytes(&bytes);
-        assert!(get_page(&hfile, 0x100, 0, 10, None).is_none());
+        assert!(get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).is_none());
     }
 }
 
@@ -336,7 +337,7 @@ mod list_extractors {
             .build();
 
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0x100, 0, 1000, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 1000, None)).unwrap();
         // Must use size=2, not capacity=4
         assert_eq!(page.total_count, 2);
         assert_eq!(page.entries.len(), 2);
@@ -365,7 +366,7 @@ mod list_extractors {
             .build();
 
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0x100, 0, 100, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 100, None)).unwrap();
         assert_eq!(page.total_count, 2);
         assert_eq!(page.entries.len(), 2);
     }
@@ -393,7 +394,7 @@ mod list_extractors {
             .build();
 
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0x100, 0, 1000, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 1000, None)).unwrap();
         // Must use elementCount=2, not capacity=4
         assert_eq!(page.total_count, 2);
         assert_eq!(page.entries.len(), 2);
@@ -403,7 +404,7 @@ mod list_extractors {
     #[test]
     fn linked_list_walks_chain() {
         let hfile = hfile_from_bytes(&build_linked_list_fixture());
-        let page = get_page(&hfile, 0x100, 0, 1000, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 1000, None)).unwrap();
         assert_eq!(page.total_count, 2);
         assert_eq!(page.entries.len(), 2);
         assert!(!page.has_more);
@@ -415,7 +416,7 @@ mod list_extractors {
     #[test]
     fn linked_list_offset_into_chain() {
         let hfile = hfile_from_bytes(&build_linked_list_fixture());
-        let page = get_page(&hfile, 0x100, 1, 1000, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(1, 1000, None)).unwrap();
         assert_eq!(page.total_count, 2);
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].index, 1);
@@ -504,7 +505,7 @@ mod map_extractors {
             .build();
 
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0x100, 0, 1000, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 1000, None)).unwrap();
         assert_eq!(page.total_count, 2);
         assert_eq!(page.entries.len(), 2);
         // Keys should be ObjectRef
@@ -555,7 +556,7 @@ mod map_extractors {
             .build();
 
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0x100, 0, 1000, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 1000, None)).unwrap();
         assert_eq!(page.total_count, 1);
         assert_eq!(page.entries.len(), 1);
         // Key and value must be resolved (non-null) via the "val" field
@@ -612,7 +613,7 @@ mod map_extractors {
             .build();
 
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0x100, 0, 1000, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 1000, None)).unwrap();
         assert_eq!(page.total_count, 1);
         assert_eq!(page.entries.len(), 1);
         assert!(page.entries[0].key.is_some());
@@ -674,7 +675,7 @@ mod map_extractors {
             .build();
 
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0x100, 0, 1000, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 1000, None)).unwrap();
         assert_eq!(page.total_count, 1);
         assert_eq!(page.entries.len(), 1);
         // Set entry: no key, value = the HashMap key (0x10)
@@ -707,7 +708,7 @@ mod map_extractors {
 
         let hfile = hfile_from_bytes(&bytes);
 
-        let page = get_page(&hfile, 0xAA, 0, 5, None).unwrap();
+        let page = get_page(&hfile, 0xAA, PaginationContext::new(0, 5, None)).unwrap();
         assert_eq!(page.total_count, 5);
         assert_eq!(page.entries.len(), 5);
 
@@ -733,7 +734,7 @@ mod object_array_pagination {
             .build();
         let hfile = hfile_from_bytes(&bytes);
 
-        let page = get_page(&hfile, 0xA, 5, 3, None).unwrap();
+        let page = get_page(&hfile, 0xA, PaginationContext::new(5, 3, None)).unwrap();
         assert_eq!(page.entries.len(), 3);
         assert_eq!(page.offset, 5);
         assert_eq!(page.total_count, 10);
@@ -748,7 +749,7 @@ mod object_array_pagination {
             .build();
         let hfile = hfile_from_bytes(&bytes);
 
-        let page = get_page(&hfile, 0xA, 8, 100, None).unwrap();
+        let page = get_page(&hfile, 0xA, PaginationContext::new(8, 100, None)).unwrap();
         assert_eq!(page.entries.len(), 2);
         assert!(!page.has_more);
     }
@@ -760,7 +761,7 @@ mod object_array_pagination {
             .build();
         let hfile = hfile_from_bytes(&bytes);
 
-        let page = get_page(&hfile, 0xA, 0, 100, None).unwrap();
+        let page = get_page(&hfile, 0xA, PaginationContext::new(0, 100, None)).unwrap();
         assert_eq!(page.entries.len(), 0);
         assert_eq!(page.total_count, 0);
         assert!(!page.has_more);
@@ -790,7 +791,7 @@ mod object_array_pagination {
             .build();
 
         let hfile = hfile_from_bytes(&bytes);
-        let page = get_page(&hfile, 0x100, 0, 100, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 100, None)).unwrap();
         assert_eq!(page.total_count, 3);
         assert_eq!(page.entries.len(), 3);
         assert!(!page.has_more);
@@ -896,7 +897,7 @@ mod skip_index_integration {
 
         let mut table: Vec<u64> = vec![0; total_slots];
         // Place entries evenly across the table
-        let step = if n > 0 { total_slots / n } else { 1 };
+        let step = total_slots.checked_div(n).unwrap_or(1);
         for i in 0..n {
             let slot = (i * step).min(total_slots - 1);
             table[slot] = 0x200u64 + i as u64;
@@ -948,13 +949,13 @@ mod skip_index_integration {
         let mut si = SkipIndex::new(10);
 
         // Page 0: no skip-index needed
-        let p0 = get_page(&hfile, 0x100, 0, 10, Some(&mut si)).unwrap();
+        let p0 = get_page(&hfile, 0x100, PaginationContext::new(0, 10, Some(&mut si))).unwrap();
         assert_eq!(p0.entries.len(), 10);
         assert_eq!(p0.offset, 0);
 
         // Page 2 (offset=20): walk from head, records
         // checkpoints at 0, 10, 20
-        let p2 = get_page(&hfile, 0x100, 20, 10, Some(&mut si)).unwrap();
+        let p2 = get_page(&hfile, 0x100, PaginationContext::new(20, 10, Some(&mut si))).unwrap();
         assert_eq!(p2.entries.len(), 10);
         assert_eq!(p2.offset, 20);
 
@@ -969,7 +970,7 @@ mod skip_index_integration {
         assert_eq!(idx10, 10);
 
         // Verify content matches full sequential traversal
-        let full = get_page(&hfile, 0x100, 0, 30, None).unwrap();
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 30, None)).unwrap();
         for (i, entry) in p2.entries.iter().enumerate() {
             assert_eq!(
                 entry.value,
@@ -987,15 +988,15 @@ mod skip_index_integration {
         let hfile = hfile_from_bytes(&build_hashmap_n(30, 0.0));
         let mut si = SkipIndex::new(10);
 
-        let p0 = get_page(&hfile, 0x100, 0, 10, Some(&mut si)).unwrap();
+        let p0 = get_page(&hfile, 0x100, PaginationContext::new(0, 10, Some(&mut si))).unwrap();
         assert_eq!(p0.entries.len(), 10);
 
-        let p2 = get_page(&hfile, 0x100, 20, 10, Some(&mut si)).unwrap();
+        let p2 = get_page(&hfile, 0x100, PaginationContext::new(20, 10, Some(&mut si))).unwrap();
         assert_eq!(p2.entries.len(), 10);
         assert_eq!(p2.offset, 20);
 
         // Verify content matches full traversal
-        let full = get_page(&hfile, 0x100, 0, 30, None).unwrap();
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 30, None)).unwrap();
         for (i, entry) in p2.entries.iter().enumerate() {
             assert_eq!(
                 entry.key,
@@ -1012,7 +1013,7 @@ mod skip_index_integration {
     fn empty_linked_list_with_skip_index() {
         let hfile = hfile_from_bytes(&build_linked_list_n(0));
         let mut si = SkipIndex::new(10);
-        let page = get_page(&hfile, 0x100, 0, 10, Some(&mut si)).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 10, Some(&mut si))).unwrap();
         assert_eq!(page.entries.len(), 0);
         assert_eq!(page.total_count, 0);
     }
@@ -1025,17 +1026,17 @@ mod skip_index_integration {
         let mut si = SkipIndex::new(10);
 
         // Build partial skip-index (up to entry 20)
-        let _ = get_page(&hfile, 0x100, 20, 10, Some(&mut si));
+        let _ = get_page(&hfile, 0x100, PaginationContext::new(20, 10, Some(&mut si)));
 
         // Now request offset=25, which is beyond
         // checkpoint 20 but below 30 — should resume
         // from checkpoint 20
-        let page = get_page(&hfile, 0x100, 25, 5, Some(&mut si)).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(25, 5, Some(&mut si))).unwrap();
         assert_eq!(page.entries.len(), 5);
         assert_eq!(page.offset, 25);
 
         // Verify content
-        let full = get_page(&hfile, 0x100, 0, 30, None).unwrap();
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 30, None)).unwrap();
         for (i, entry) in page.entries.iter().enumerate() {
             assert_eq!(
                 entry.value,
@@ -1054,13 +1055,13 @@ mod skip_index_integration {
         let mut si = SkipIndex::new(10);
 
         // First pass: build partial index
-        let p2 = get_page(&hfile, 0x100, 20, 10, Some(&mut si)).unwrap();
+        let p2 = get_page(&hfile, 0x100, PaginationContext::new(20, 10, Some(&mut si))).unwrap();
         assert_eq!(p2.entries.len(), 10);
         assert_eq!(p2.offset, 20);
 
         // Verify resuming from checkpoint returns correct
         // entries
-        let full = get_page(&hfile, 0x100, 0, 30, None).unwrap();
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 30, None)).unwrap();
         for (i, entry) in p2.entries.iter().enumerate() {
             assert_eq!(
                 entry.key,
@@ -1081,7 +1082,7 @@ mod skip_index_integration {
         // Call 1: page 0 → no skip-index changes
         // (no checkpoints recorded beyond what the
         // walk covers)
-        let p0 = get_page(&hfile, 0x100, 0, 10, Some(&mut si)).unwrap();
+        let p0 = get_page(&hfile, 0x100, PaginationContext::new(0, 10, Some(&mut si))).unwrap();
         assert_eq!(p0.entries.len(), 10);
         // Skip-index must have checkpoint at 0 from the walk
         assert!(
@@ -1091,7 +1092,7 @@ mod skip_index_integration {
 
         // Call 2: offset=20 → walk from head (or
         // checkpoint), records checkpoints at 0,10,20
-        let p2 = get_page(&hfile, 0x100, 20, 10, Some(&mut si)).unwrap();
+        let p2 = get_page(&hfile, 0x100, PaginationContext::new(20, 10, Some(&mut si))).unwrap();
         assert_eq!(p2.entries.len(), 10);
         assert!(!si.is_complete());
 
@@ -1102,7 +1103,7 @@ mod skip_index_integration {
 
         // Call 3: offset=40 → resume from checkpoint 20,
         // records 30, 40
-        let p4 = get_page(&hfile, 0x100, 40, 10, Some(&mut si)).unwrap();
+        let p4 = get_page(&hfile, 0x100, PaginationContext::new(40, 10, Some(&mut si))).unwrap();
         assert_eq!(p4.entries.len(), 10);
         assert_eq!(p4.offset, 40);
 
@@ -1114,12 +1115,12 @@ mod skip_index_integration {
 
         // Call 4: offset=40 again → reaches end,
         // mark_complete
-        let p4b = get_page(&hfile, 0x100, 40, 10, Some(&mut si)).unwrap();
+        let p4b = get_page(&hfile, 0x100, PaginationContext::new(40, 10, Some(&mut si))).unwrap();
         assert_eq!(p4b.entries.len(), 10);
         assert!(si.is_complete());
 
         // Verify content matches full traversal
-        let full = get_page(&hfile, 0x100, 0, 50, None).unwrap();
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 50, None)).unwrap();
         for (i, entry) in p4.entries.iter().enumerate() {
             assert_eq!(
                 entry.value,
@@ -1200,7 +1201,7 @@ mod skip_index_integration {
     fn linked_list_cycle_full_traversal() {
         // 15 nodes, cycle: node 12 → node 5
         let hfile = hfile_from_bytes(&build_linked_list_with_cycle(15, 12, 5));
-        let page = get_page(&hfile, 0x100, 0, 100, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 100, None)).unwrap();
         // visited detects cycle at node 5 revisit
         // → stops at 13 entries (0..12 inclusive)
         assert!(page.entries.len() <= 15);
@@ -1215,14 +1216,14 @@ mod skip_index_integration {
 
         // First walk: offset=0, limit=10 → records
         // checkpoints at 0, 10
-        let p0 = get_page(&hfile, 0x100, 0, 10, Some(&mut si)).unwrap();
+        let p0 = get_page(&hfile, 0x100, PaginationContext::new(0, 10, Some(&mut si))).unwrap();
         assert_eq!(p0.entries.len(), 10);
 
         // Resumed walk from checkpoint 10:
         // max_iter = 15 - 10 = 5
         // Walk: node 10 → 11 → 12 → 5(cycle) → 6 → …
         // max_iter guard breaks after 5 iterations
-        let p1 = get_page(&hfile, 0x100, 10, 10, Some(&mut si)).unwrap();
+        let p1 = get_page(&hfile, 0x100, PaginationContext::new(10, 10, Some(&mut si))).unwrap();
         // Should get at most 5 entries (max_iter guard)
         assert!(
             p1.entries.len() <= 5,
@@ -1240,7 +1241,7 @@ mod skip_index_integration {
         let mut si = SkipIndex::new(10);
 
         // Build skip-index via offset=20
-        let _ = get_page(&hfile, 0x100, 20, 10, Some(&mut si));
+        let _ = get_page(&hfile, 0x100, PaginationContext::new(20, 10, Some(&mut si)));
 
         // Verify the skip-index was actually populated
         let result = si.nearest_before(20);
@@ -1261,7 +1262,7 @@ mod batch_pre_resolution {
     fn hashmap_30_entries_caches_head_node_ids() {
         let hfile = hfile_from_bytes(&build_hashmap_n(30, 0.0));
 
-        let page = get_page(&hfile, 0x100, 0, 10, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).unwrap();
         assert_eq!(page.entries.len(), 10);
 
         // All 30 head node IDs should be cached
@@ -1289,7 +1290,7 @@ mod batch_pre_resolution {
         let hfile = hfile_from_bytes(&build_hashmap_n(15, 0.0));
 
         // Request all 15 entries (limit == n)
-        let page = get_page(&hfile, 0x100, 0, 15, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 15, None)).unwrap();
         assert_eq!(page.total_count, 15);
         assert_eq!(page.entries.len(), 15);
         assert!(!page.has_more);
@@ -1311,7 +1312,7 @@ mod batch_pre_resolution {
         let hfile = hfile_from_bytes(&build_hashmap_n(16, 0.0));
 
         // Request page of 10; 6 remaining (has_more=true)
-        let page = get_page(&hfile, 0x100, 0, 10, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).unwrap();
         assert_eq!(page.total_count, 16);
         assert_eq!(page.entries.len(), 10);
         assert!(page.has_more);
@@ -1399,7 +1400,7 @@ mod batch_pre_resolution {
     fn hashset_inherits_batch_from_hashmap() {
         let hfile = hfile_from_bytes(&build_hash_set_n(20));
 
-        let page = get_page(&hfile, 0x100, 0, 10, None).unwrap();
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).unwrap();
         assert_eq!(page.entries.len(), 10);
 
         // HashSet → HashMap → extract_hash_map_full
@@ -1421,7 +1422,7 @@ mod batch_pre_resolution {
         let hfile = hfile_from_bytes(&build_linked_list_n(20));
 
         // Walk all 20 nodes in one page
-        let _p1 = get_page(&hfile, 0x100, 0, 20, None).unwrap();
+        let _p1 = get_page(&hfile, 0x100, PaginationContext::new(0, 20, None)).unwrap();
 
         // After first visit, all walked nodes cached
         // (Task 1 find_instance offset caching)
@@ -1436,7 +1437,7 @@ mod batch_pre_resolution {
         let before_len = hfile.index.offset_count();
 
         // Second call — no new entries added
-        let _p2 = get_page(&hfile, 0x100, 0, 20, None).unwrap();
+        let _p2 = get_page(&hfile, 0x100, PaginationContext::new(0, 20, None)).unwrap();
 
         let after_len = hfile.index.offset_count();
         assert_eq!(
@@ -1448,4 +1449,14 @@ mod batch_pre_resolution {
     // -- Task 4.3c: find_instance return type test --
     // (covered by find_instance_returns_valid_offset
     //  in hprof_file.rs builder_tests)
+}
+
+#[test]
+fn collection_extractors_are_registered_collections() {
+    for &(name, _) in COLLECTION_EXTRACTORS {
+        assert!(
+            crate::collection_registry::is_collection(name),
+            "Extractor {name} missing from collection_registry"
+        );
+    }
 }

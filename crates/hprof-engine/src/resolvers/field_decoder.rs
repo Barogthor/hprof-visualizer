@@ -1,46 +1,44 @@
 //! Field decoding from raw `INSTANCE_DUMP` bytes using class hierarchy.
 //!
 //! [`decode_fields`] converts [`RawInstance`] bytes into [`FieldInfo`] values
-//! by walking the super-class chain in [`PreciseIndex`] and interpreting each
-//! field's bytes according to its declared type.
+//! by walking the super-class chain via [`HprofAccessor`] and interpreting
+//! each field's bytes according to its declared type.
 
 use std::io::Cursor;
 
 use byteorder::{BigEndian, ReadBytesExt};
-use hprof_parser::{IdSize, PreciseIndex, RawInstance, read_id};
+use hprof_parser::{
+    IdSize, PRIM_TYPE_BOOLEAN, PRIM_TYPE_BYTE, PRIM_TYPE_CHAR, PRIM_TYPE_DOUBLE, PRIM_TYPE_FLOAT,
+    PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_OBJECT_REF, PRIM_TYPE_SHORT, RawInstance, read_id,
+};
 
 use crate::engine::{FieldInfo, FieldValue};
+use crate::hprof_accessor::HprofAccessor;
 
 /// Decodes instance field bytes into a list of [`FieldInfo`] values.
 ///
-/// Field order follows the hprof convention: superclass fields first,
-/// subclass fields last. Unknown field types produce a break in decoding
-/// (safe fallback — cannot determine byte width).
+/// Field order matches the HotSpot `INSTANCE_DUMP` byte layout:
+/// subclass (leaf) fields first, superclass fields last.
+/// Unknown field types produce a break in decoding
+/// (safe fallback -- cannot determine byte width).
 ///
-/// `_records_bytes` is kept for call-site compatibility.
-///
-/// Field names are resolved from `index.field_names`, preloaded during
-/// first-pass indexing.
+/// Field names are resolved via [`HprofAccessor::field_name`],
+/// backed by data preloaded during first-pass indexing.
 ///
 /// Returns an empty `Vec` if the data is truncated or class info
 /// is missing.
-pub fn decode_fields(
-    raw: &RawInstance,
-    index: &PreciseIndex,
-    id_size: IdSize,
-    _records_bytes: &[u8],
-) -> Vec<FieldInfo> {
+pub fn decode_fields(raw: &RawInstance, accessor: &dyn HprofAccessor) -> Vec<FieldInfo> {
     let mut ordered_defs: Vec<(u64, u8)> = Vec::new();
-    collect_fields(raw.class_object_id, index, &mut ordered_defs);
+    collect_fields(raw.class_object_id, accessor, &mut ordered_defs);
 
+    let id_size = accessor.id_size();
     let mut cursor = Cursor::new(raw.data.as_slice());
     let mut fields = Vec::with_capacity(ordered_defs.len());
 
     for (name_string_id, field_type) in ordered_defs {
-        let name = index
-            .field_names
-            .get(&name_string_id)
-            .cloned()
+        let name = accessor
+            .field_name(name_string_id)
+            .map(|s| s.to_string())
             .unwrap_or_else(|| format!("<field:{name_string_id}>"));
 
         let value = match read_field_value(&mut cursor, field_type, id_size) {
@@ -54,22 +52,21 @@ pub fn decode_fields(
 }
 
 /// Collects `(name_string_id, field_type)` pairs from the full class
-/// hierarchy, superclass first.
+/// hierarchy, leaf class first.
 ///
 /// Uses an iterative walk with a visited set to guard against multi-node
 /// cycles in corrupted heap metadata (e.g. A → B → A).
-fn collect_fields(class_id: u64, index: &PreciseIndex, out: &mut Vec<(u64, u8)>) {
+fn collect_fields(class_id: u64, accessor: &dyn HprofAccessor, out: &mut Vec<(u64, u8)>) {
     use std::collections::HashSet;
 
-    // Phase 1: walk up the super-class chain, recording the order.
     let mut chain: Vec<u64> = Vec::new();
     let mut visited: HashSet<u64> = HashSet::new();
     let mut current = class_id;
     loop {
         if !visited.insert(current) {
-            break; // cycle detected — stop
+            break;
         }
-        let Some(info) = index.class_dumps.get(&current) else {
+        let Some(info) = accessor.class_dump(current) else {
             break;
         };
         chain.push(current);
@@ -80,12 +77,8 @@ fn collect_fields(class_id: u64, index: &PreciseIndex, out: &mut Vec<(u64, u8)>)
         current = super_id;
     }
 
-    // Phase 2: emit fields in leaf-first order (same as walk order).
-    // HotSpot writes INSTANCE_DUMP data from the leaf class up
-    // to the root, so the byte layout is subclass fields first,
-    // then superclass fields.
     for &cid in chain.iter() {
-        if let Some(info) = index.class_dumps.get(&cid) {
+        if let Some(info) = accessor.class_dump(cid) {
             for field in &info.instance_fields {
                 out.push((field.name_string_id, field.field_type));
             }
@@ -99,7 +92,7 @@ fn read_field_value(
     id_size: IdSize,
 ) -> Option<FieldValue> {
     match type_code {
-        2 => {
+        PRIM_TYPE_OBJECT_REF => {
             let id = read_id(cursor, id_size).ok()?;
             Some(if id == 0 {
                 FieldValue::Null
@@ -112,18 +105,18 @@ fn read_field_value(
                 }
             })
         }
-        4 => Some(FieldValue::Bool(cursor.read_u8().ok()? != 0)),
-        5 => {
+        PRIM_TYPE_BOOLEAN => Some(FieldValue::Bool(cursor.read_u8().ok()? != 0)),
+        PRIM_TYPE_CHAR => {
             let code = cursor.read_u16::<BigEndian>().ok()?;
             let ch = char::from_u32(code as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
             Some(FieldValue::Char(ch))
         }
-        6 => Some(FieldValue::Float(cursor.read_f32::<BigEndian>().ok()?)),
-        7 => Some(FieldValue::Double(cursor.read_f64::<BigEndian>().ok()?)),
-        8 => Some(FieldValue::Byte(cursor.read_i8().ok()?)),
-        9 => Some(FieldValue::Short(cursor.read_i16::<BigEndian>().ok()?)),
-        10 => Some(FieldValue::Int(cursor.read_i32::<BigEndian>().ok()?)),
-        11 => Some(FieldValue::Long(cursor.read_i64::<BigEndian>().ok()?)),
+        PRIM_TYPE_FLOAT => Some(FieldValue::Float(cursor.read_f32::<BigEndian>().ok()?)),
+        PRIM_TYPE_DOUBLE => Some(FieldValue::Double(cursor.read_f64::<BigEndian>().ok()?)),
+        PRIM_TYPE_BYTE => Some(FieldValue::Byte(cursor.read_i8().ok()?)),
+        PRIM_TYPE_SHORT => Some(FieldValue::Short(cursor.read_i16::<BigEndian>().ok()?)),
+        PRIM_TYPE_INT => Some(FieldValue::Int(cursor.read_i32::<BigEndian>().ok()?)),
+        PRIM_TYPE_LONG => Some(FieldValue::Long(cursor.read_i64::<BigEndian>().ok()?)),
         _ => None,
     }
 }
@@ -134,14 +127,101 @@ mod tests {
 
     use super::*;
 
-    /// Builds a `PreciseIndex` and a records-bytes buffer where
-    /// each string is laid out at a known offset.
-    fn make_index_with_class(
+    struct TestAccessor {
+        index: PreciseIndex,
+    }
+
+    impl HprofAccessor for TestAccessor {
+        fn class_name(&self, class_object_id: u64) -> Option<&str> {
+            self.index
+                .class_names_by_id
+                .get(&class_object_id)
+                .map(|s| s.as_str())
+        }
+        fn field_name(&self, name_string_id: u64) -> Option<&str> {
+            self.index
+                .field_names
+                .get(&name_string_id)
+                .map(|s| s.as_str())
+        }
+        fn class_dump(&self, class_object_id: u64) -> Option<&hprof_parser::ClassDumpInfo> {
+            self.index.class_dumps.get(&class_object_id)
+        }
+        fn class_by_serial(&self, class_serial: u32) -> Option<&hprof_parser::ClassDef> {
+            self.index.classes.get(&class_serial)
+        }
+        fn id_size(&self) -> IdSize {
+            IdSize::Eight
+        }
+        fn read_instance(&self, _: u64) -> Option<RawInstance> {
+            None
+        }
+        fn find_object_array(&self, _: u64) -> Option<(u64, Vec<u64>)> {
+            None
+        }
+        fn find_object_array_meta(&self, _: u64) -> Option<hprof_parser::ObjectArrayMeta> {
+            None
+        }
+        fn read_object_array_element(
+            &self,
+            _meta: &hprof_parser::ObjectArrayMeta,
+            _index: u32,
+        ) -> Option<u64> {
+            None
+        }
+        fn find_prim_array(&self, _: u64) -> Option<(u8, Vec<u8>)> {
+            None
+        }
+        fn batch_find_instances(&self, _: &[u64]) -> hprof_parser::BatchResult {
+            hprof_parser::BatchResult {
+                instances: rustc_hash::FxHashMap::default(),
+                offsets: rustc_hash::FxHashMap::default(),
+            }
+        }
+        fn contains_offset(&self, _: &u64) -> bool {
+            false
+        }
+        fn insert_offset_batch(&self, _: &rustc_hash::FxHashMap<u64, u64>) {}
+        fn thread_count(&self) -> usize {
+            0
+        }
+        fn threads_iter(
+            &self,
+        ) -> Box<dyn Iterator<Item = (&u32, &hprof_parser::HprofThread)> + '_> {
+            Box::new(std::iter::empty())
+        }
+        fn thread_by_serial(&self, _: u32) -> Option<&hprof_parser::HprofThread> {
+            None
+        }
+        fn thread_object_id(&self, _: u32) -> Option<u64> {
+            None
+        }
+        fn stack_trace_frame_ids(&self, _: u32) -> Option<&[u64]> {
+            None
+        }
+        fn stack_frame(&self, _: u64) -> Option<&hprof_parser::StackFrame> {
+            None
+        }
+        fn has_java_frame_roots(&self, _: u64) -> bool {
+            false
+        }
+        fn java_frame_roots(&self, _: u64) -> Option<&[u64]> {
+            None
+        }
+        fn resolve_hprof_string(&self, _: u64) -> Option<String> {
+            None
+        }
+        fn index_memory_size(&self) -> usize {
+            0
+        }
+    }
+
+    fn make_accessor(
         class_id: u64,
         super_id: u64,
         fields: &[(u64, u8)],
         strings: &[(u64, &str)],
-    ) -> (PreciseIndex, Vec<u8>) {
+    ) -> TestAccessor {
         let mut index = PreciseIndex::new();
         index.class_dumps.insert(
             class_id,
@@ -178,13 +258,13 @@ mod tests {
                 index.field_names.insert(name_id, sref.resolve(&buf));
             }
         }
-        (index, buf)
+        TestAccessor { index }
     }
 
     #[test]
     fn decode_fields_prefers_preloaded_field_name_cache() {
-        let (mut index, buf) = make_index_with_class(100, 0, &[(1, 10)], &[(1, "from_strings")]);
-        index
+        let mut acc = make_accessor(100, 0, &[(1, 10)], &[(1, "from_strings")]);
+        acc.index
             .field_names
             .insert(1, "from_field_names_cache".to_string());
         let raw = RawInstance {
@@ -192,7 +272,7 @@ mod tests {
             data: 5i32.to_be_bytes().to_vec(),
         };
 
-        let fields = decode_fields(&raw, &index, IdSize::Eight, &buf);
+        let fields = decode_fields(&raw, &acc);
 
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].name, "from_field_names_cache");
@@ -201,14 +281,14 @@ mod tests {
 
     #[test]
     fn decode_fields_missing_cache_entry_uses_placeholder_without_string_fallback() {
-        let (mut index, buf) = make_index_with_class(100, 0, &[(1, 10)], &[(1, "from_strings")]);
-        index.field_names.clear();
+        let mut acc = make_accessor(100, 0, &[(1, 10)], &[(1, "from_strings")]);
+        acc.index.field_names.clear();
         let raw = RawInstance {
             class_object_id: 100,
             data: 9i32.to_be_bytes().to_vec(),
         };
 
-        let fields = decode_fields(&raw, &index, IdSize::Eight, &buf);
+        let fields = decode_fields(&raw, &acc);
 
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].name, "<field:1>");
@@ -217,12 +297,12 @@ mod tests {
 
     #[test]
     fn decode_fields_int_field_returns_field_info() {
-        let (index, buf) = make_index_with_class(100, 0, &[(1, 10)], &[(1, "count")]);
+        let acc = make_accessor(100, 0, &[(1, 10)], &[(1, "count")]);
         let raw = RawInstance {
             class_object_id: 100,
             data: 42i32.to_be_bytes().to_vec(),
         };
-        let fields = decode_fields(&raw, &index, IdSize::Eight, &buf);
+        let fields = decode_fields(&raw, &acc);
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].name, "count");
         assert_eq!(fields[0].value, FieldValue::Int(42));
@@ -259,35 +339,18 @@ mod tests {
                 partial: false,
             },
         );
-        // Build records buffer with "x" at offset 0, "y" at offset 1
-        let buf = b"xy".to_vec();
-        index.strings.insert(
-            1,
-            HprofStringRef {
-                id: 1,
-                offset: 0,
-                len: 1,
-            },
-        );
-        index.strings.insert(
-            2,
-            HprofStringRef {
-                id: 2,
-                offset: 1,
-                len: 1,
-            },
-        );
         index.field_names.insert(1, "x".to_string());
         index.field_names.insert(2, "y".to_string());
+        let acc = TestAccessor { index };
 
         let mut data = Vec::new();
-        data.extend_from_slice(&3i32.to_be_bytes()); // y (sub)
-        data.extend_from_slice(&7i32.to_be_bytes()); // x (super)
+        data.extend_from_slice(&3i32.to_be_bytes());
+        data.extend_from_slice(&7i32.to_be_bytes());
         let raw = RawInstance {
             class_object_id: 100,
             data,
         };
-        let fields = decode_fields(&raw, &index, IdSize::Eight, &buf);
+        let fields = decode_fields(&raw, &acc);
         assert_eq!(fields.len(), 2);
         assert_eq!(fields[0].name, "y");
         assert_eq!(fields[0].value, FieldValue::Int(3));
@@ -297,13 +360,13 @@ mod tests {
 
     #[test]
     fn decode_fields_object_ref_non_null_returns_object_ref() {
-        let (index, buf) = make_index_with_class(100, 0, &[(1, 2)], &[(1, "ref")]);
+        let acc = make_accessor(100, 0, &[(1, 2)], &[(1, "ref")]);
         let id: u64 = 0xDEAD;
         let raw = RawInstance {
             class_object_id: 100,
             data: id.to_be_bytes().to_vec(),
         };
-        let fields = decode_fields(&raw, &index, IdSize::Eight, &buf);
+        let fields = decode_fields(&raw, &acc);
         assert_eq!(
             fields[0].value,
             FieldValue::ObjectRef {
@@ -317,46 +380,46 @@ mod tests {
 
     #[test]
     fn decode_fields_object_ref_zero_returns_null() {
-        let (index, buf) = make_index_with_class(100, 0, &[(1, 2)], &[(1, "ref")]);
+        let acc = make_accessor(100, 0, &[(1, 2)], &[(1, "ref")]);
         let raw = RawInstance {
             class_object_id: 100,
             data: 0u64.to_be_bytes().to_vec(),
         };
-        let fields = decode_fields(&raw, &index, IdSize::Eight, &buf);
+        let fields = decode_fields(&raw, &acc);
         assert_eq!(fields[0].value, FieldValue::Null);
     }
 
     #[test]
     fn decode_fields_bool_true_returns_bool_true() {
-        let (index, buf) = make_index_with_class(100, 0, &[(1, 4)], &[(1, "flag")]);
+        let acc = make_accessor(100, 0, &[(1, 4)], &[(1, "flag")]);
         let raw = RawInstance {
             class_object_id: 100,
             data: vec![1u8],
         };
-        let fields = decode_fields(&raw, &index, IdSize::Eight, &buf);
+        let fields = decode_fields(&raw, &acc);
         assert_eq!(fields[0].value, FieldValue::Bool(true));
     }
 
     #[test]
     fn decode_fields_long_field_returns_long_value() {
-        let (index, buf) = make_index_with_class(100, 0, &[(1, 11)], &[(1, "timestamp")]);
+        let acc = make_accessor(100, 0, &[(1, 11)], &[(1, "timestamp")]);
         let val: i64 = i64::MAX;
         let raw = RawInstance {
             class_object_id: 100,
             data: val.to_be_bytes().to_vec(),
         };
-        let fields = decode_fields(&raw, &index, IdSize::Eight, &buf);
+        let fields = decode_fields(&raw, &acc);
         assert_eq!(fields[0].value, FieldValue::Long(i64::MAX));
     }
 
     #[test]
     fn decode_fields_truncated_data_returns_empty() {
-        let (index, buf) = make_index_with_class(100, 0, &[(1, 10)], &[(1, "x")]);
+        let acc = make_accessor(100, 0, &[(1, 10)], &[(1, "x")]);
         let raw = RawInstance {
             class_object_id: 100,
             data: vec![0u8, 1],
         };
-        let fields = decode_fields(&raw, &index, IdSize::Eight, &buf);
+        let fields = decode_fields(&raw, &acc);
         assert!(fields.is_empty());
     }
 }

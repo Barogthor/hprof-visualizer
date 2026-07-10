@@ -1425,11 +1425,7 @@ mod builder_tests {
         id_size: IdSize,
     ) -> Vec<u8> {
         let elem_size = primitive_element_size(elem_type);
-        let num_elements = if elem_size > 0 {
-            elements.len() / elem_size
-        } else {
-            0
-        };
+        let num_elements = elements.len().checked_div(elem_size).unwrap_or(0);
         let mut p = Vec::new();
         p.write_u8(0x23).unwrap();
         write_id(&mut p, arr_id, id_size);
@@ -1995,11 +1991,7 @@ mod chunked_extraction_tests {
         id_size: IdSize,
     ) -> Vec<u8> {
         let elem_size = primitive_element_size(elem_type);
-        let num_elements = if elem_size > 0 {
-            elements.len() / elem_size
-        } else {
-            0
-        };
+        let num_elements = elements.len().checked_div(elem_size).unwrap_or(0);
         let mut p = Vec::new();
         p.write_u8(0x23).unwrap(); // PrimArrayDump
         write_id(&mut p, arr_id, id_size);

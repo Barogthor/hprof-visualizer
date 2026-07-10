@@ -250,103 +250,136 @@ impl MemorySize for CollectionPage {
     }
 }
 
-/// High-level navigation API consumed by the TUI frontend.
-///
-/// Implemented by [`crate::Engine`]. All methods are pure reads; the engine
-/// holds no mutable state at this abstraction level.
-pub trait NavigationEngine {
-    /// Returns non-fatal parse warnings collected during indexing.
-    fn warnings(&self) -> &[String];
-
-    /// Returns all threads indexed in the heap dump, with names resolved
-    /// from structural strings. Sorted by `thread_serial` for determinism.
+/// Thread listing and stack inspection.
+pub trait ThreadNavigation {
+    /// Returns all threads indexed in the heap dump,
+    /// with names resolved from structural strings.
+    /// Sorted by `thread_serial` for determinism.
     fn list_threads(&self) -> Vec<ThreadInfo>;
 
-    /// Returns `Some(ThreadInfo)` for the given `thread_serial`, `None` if
-    /// not found.
+    /// Returns `Some(ThreadInfo)` for the given
+    /// `thread_serial`, `None` if not found.
     fn select_thread(&self, thread_serial: u32) -> Option<ThreadInfo>;
 
-    /// Returns the stack frames for the given thread serial.
+    /// Returns the stack frames for the given thread
+    /// serial.
     fn get_stack_frames(&self, thread_serial: u32) -> Vec<FrameInfo>;
 
-    /// Returns the local variables for the given frame ID.
+    /// Returns the local variables for the given frame
+    /// ID.
     fn get_local_variables(&self, frame_id: u64) -> Vec<VariableInfo>;
+}
 
+/// Object field expansion and class inspection.
+pub trait ObjectInspector {
     /// Expands an object and returns its decoded fields.
     ///
-    /// Returns `None` if the object cannot be resolved (not in file or
-    /// BinaryFuse8 false positive).
+    /// Returns `None` if the object cannot be resolved
+    /// (not in file or BinaryFuse8 false positive).
     fn expand_object(&self, object_id: u64) -> Option<Vec<FieldInfo>>;
 
-    /// Returns the class object ID of an instance object.
+    /// Returns the class object ID of an instance
+    /// object.
     ///
-    /// Returns `None` when `object_id` cannot be resolved to an instance.
+    /// Returns `None` when `object_id` cannot be
+    /// resolved to an instance.
     fn class_of_object(&self, object_id: u64) -> Option<u64>;
 
-    /// Returns static fields for a class object as resolved [`FieldInfo`] rows.
+    /// Returns static fields for a class object as
+    /// resolved [`FieldInfo`] rows.
     ///
-    /// Returns an empty vector when the class has no static fields or the class
-    /// dump is unavailable.
+    /// Returns an empty vector when the class has no
+    /// static fields or the class dump is unavailable.
     fn get_static_fields(&self, class_object_id: u64) -> Vec<FieldInfo>;
 
-    /// Returns a page of entries from a paginated collection.
+    /// Resolves the content of a `java.lang.String`
+    /// object from the hprof file.
+    ///
+    /// Returns `Some(value)` if the String's backing
+    /// primitive array is found and decoded, `None` if
+    /// the object or its backing array cannot be
+    /// located.
+    fn resolve_string(&self, object_id: u64) -> Option<String>;
+}
+
+/// Collection pagination and background walkers.
+pub trait CollectionBrowser {
+    /// Returns a page of entries from a paginated
+    /// collection.
     ///
     /// Returns `None` if the object is not found, not a
     /// supported collection type, or cannot be paginated.
     fn get_page(&self, collection_id: u64, offset: usize, limit: usize) -> Option<CollectionPage>;
 
-    /// Resolves the content of a `java.lang.String` object from the hprof file.
-    ///
-    /// Returns `Some(value)` if the String's backing primitive array is found and
-    /// decoded, `None` if the object or its backing array cannot be located.
-    fn resolve_string(&self, object_id: u64) -> Option<String>;
+    /// Spawns a background walker for the given
+    /// collection. Default no-op for engines that don't
+    /// support it.
+    fn spawn_walker(&self, _collection_id: u64) {}
 
-    /// Returns total bytes currently tracked by the memory
-    /// budget counter (PreciseIndex + thread cache + any
-    /// expanded objects/pages).
-    fn memory_used(&self) -> usize;
-
-    /// Returns the memory budget in bytes.
-    ///
-    /// Auto-calculated (50% of RAM) or explicitly set via
-    /// `--memory-limit` / config.
-    fn memory_budget(&self) -> u64;
-
-    /// Returns the percentage of attempted records successfully indexed
-    /// (100.0 when the file is complete, < 100.0 for truncated/corrupt files).
-    fn indexing_ratio(&self) -> f64;
-
-    /// Returns `true` when every attempted record was successfully indexed.
-    ///
-    /// Uses integer comparison to avoid floating-point imprecision.
-    /// Prefer this over `indexing_ratio() == 100.0`.
-    fn is_fully_indexed(&self) -> bool;
-
-    /// Returns the byte size of the non-evictable skeleton — the
-    /// `PreciseIndex` held permanently in `HprofFile`.
-    fn skeleton_bytes(&self) -> usize;
-
-    /// Returns the byte size of the evictable LRU object cache.
-    fn cache_bytes(&self) -> usize;
+    /// Cancels an active walker for the given
+    /// collection. Default no-op.
+    fn cancel_walker(&self, _collection_id: u64) {}
 
     /// Drains completed background walkers, applying
     /// pending skip-index checkpoints. Call once per
     /// tick to keep walker state up-to-date.
     fn drain_walkers(&self) {}
 
-    /// Spawns a background walker for the given collection.
-    /// Default no-op for engines that don't support it.
-    fn spawn_walker(&self, _collection_id: u64) {}
-
-    /// Cancels an active walker for the given collection.
-    /// Default no-op.
-    fn cancel_walker(&self, _collection_id: u64) {}
-
-    /// Returns the walker progress (entry count) for the
-    /// given collection, or `None` if no walker is active.
+    /// Returns the walker progress (entry count) for
+    /// the given collection, or `None` if no walker is
+    /// active.
     fn walker_progress(&self, _collection_id: u64) -> Option<usize> {
         None
     }
+}
+
+/// Memory budget and indexing status.
+pub trait EngineMetrics {
+    /// Returns total bytes currently tracked by the
+    /// memory budget counter (PreciseIndex + thread
+    /// cache + any expanded objects/pages).
+    fn memory_used(&self) -> usize;
+
+    /// Returns the memory budget in bytes.
+    ///
+    /// Auto-calculated (50% of RAM) or explicitly set
+    /// via `--memory-limit` / config.
+    fn memory_budget(&self) -> u64;
+
+    /// Returns the byte size of the non-evictable
+    /// skeleton — the `PreciseIndex` held permanently
+    /// in `HprofFile`.
+    fn skeleton_bytes(&self) -> usize;
+
+    /// Returns the byte size of the evictable LRU
+    /// object cache.
+    fn cache_bytes(&self) -> usize;
+
+    /// Returns the percentage of attempted records
+    /// successfully indexed (100.0 when the file is
+    /// complete, < 100.0 for truncated/corrupt files).
+    fn indexing_ratio(&self) -> f64;
+
+    /// Returns `true` when every attempted record was
+    /// successfully indexed.
+    ///
+    /// Uses integer comparison to avoid floating-point
+    /// imprecision. Prefer this over
+    /// `indexing_ratio() == 100.0`.
+    fn is_fully_indexed(&self) -> bool;
+
+    /// Returns non-fatal parse warnings collected
+    /// during indexing.
+    fn warnings(&self) -> &[String];
+}
+
+/// Composite trait providing full navigation access.
+///
+/// The TUI takes `Box<dyn NavigationEngine>`. Future
+/// consumers (CLI) can depend on individual sub-traits.
+pub trait NavigationEngine:
+    ThreadNavigation + ObjectInspector + CollectionBrowser + EngineMetrics
+{
 }
 
 #[cfg(test)]
@@ -355,10 +388,7 @@ mod tests {
 
     struct DummyEngine;
 
-    impl NavigationEngine for DummyEngine {
-        fn warnings(&self) -> &[String] {
-            &[]
-        }
+    impl ThreadNavigation for DummyEngine {
         fn list_threads(&self) -> Vec<ThreadInfo> {
             vec![]
         }
@@ -381,6 +411,9 @@ mod tests {
                 value: VariableValue::Null,
             }]
         }
+    }
+
+    impl ObjectInspector for DummyEngine {
         fn expand_object(&self, _object_id: u64) -> Option<Vec<FieldInfo>> {
             Some(vec![])
         }
@@ -390,6 +423,12 @@ mod tests {
         fn get_static_fields(&self, _class_object_id: u64) -> Vec<FieldInfo> {
             vec![]
         }
+        fn resolve_string(&self, _object_id: u64) -> Option<String> {
+            None
+        }
+    }
+
+    impl CollectionBrowser for DummyEngine {
         fn get_page(
             &self,
             _collection_id: u64,
@@ -398,20 +437,14 @@ mod tests {
         ) -> Option<CollectionPage> {
             None
         }
-        fn resolve_string(&self, _object_id: u64) -> Option<String> {
-            None
-        }
+    }
+
+    impl EngineMetrics for DummyEngine {
         fn memory_used(&self) -> usize {
             0
         }
         fn memory_budget(&self) -> u64 {
             u64::MAX
-        }
-        fn indexing_ratio(&self) -> f64 {
-            100.0
-        }
-        fn is_fully_indexed(&self) -> bool {
-            true
         }
         fn skeleton_bytes(&self) -> usize {
             0
@@ -419,7 +452,18 @@ mod tests {
         fn cache_bytes(&self) -> usize {
             0
         }
+        fn indexing_ratio(&self) -> f64 {
+            100.0
+        }
+        fn is_fully_indexed(&self) -> bool {
+            true
+        }
+        fn warnings(&self) -> &[String] {
+            &[]
+        }
     }
+
+    impl NavigationEngine for DummyEngine {}
 
     mod enum_variants {
         //! Smoke-tests verifying that enum variants can be constructed and are distinct.

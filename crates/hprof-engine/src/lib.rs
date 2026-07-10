@@ -33,14 +33,18 @@ macro_rules! dbg_log {
 }
 
 pub mod cache;
+mod collection_registry;
 mod engine;
 mod engine_impl;
+pub(crate) mod hprof_accessor;
+mod mutex_ext;
 mod pagination;
-pub(crate) mod resolver;
+mod resolvers;
 
 pub use engine::{
-    CollectionPage, EntryInfo, FieldInfo, FieldValue, FrameInfo, LineNumber, NavigationEngine,
-    ThreadInfo, ThreadState, VariableInfo, VariableValue,
+    CollectionBrowser, CollectionPage, EngineMetrics, EntryInfo, FieldInfo, FieldValue, FrameInfo,
+    LineNumber, NavigationEngine, ObjectInspector, ThreadInfo, ThreadNavigation, ThreadState,
+    VariableInfo, VariableValue,
 };
 pub use engine_impl::Engine;
 
