@@ -4,7 +4,6 @@
 //! After argument parsing the binary opens the hprof
 //! file with a live progress bar, then launches the TUI.
 
-use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,7 +20,7 @@ mod splash;
 
 /// Visualize Java hprof heap dumps in the terminal.
 #[derive(Parser, Debug)]
-#[command(name = "hprof-visualizer")]
+#[command(name = "hprof-visualizer", version)]
 struct Cli {
     /// Path to the .hprof heap dump file.
     file: PathBuf,
@@ -169,7 +168,10 @@ fn resolve_budget(cli: &Cli, config: &config::AppConfig) -> Result<Option<u64>, 
 /// `budget_bytes` of `None` lets the engine auto-calculate its memory budget.
 fn load_engine(path: &Path, budget_bytes: Option<u64>) -> Result<hprof_engine::Engine, CliError> {
     let file_len = std::fs::metadata(path)
-        .map_err(CliError::MetadataFailed)?
+        .map_err(|source| CliError::MetadataFailed {
+            path: path.to_path_buf(),
+            source,
+        })?
         .len();
     let mp = MultiProgress::new();
     let mut observer = progress::CliProgressObserver::new(&mp, file_len);
@@ -179,7 +181,10 @@ fn load_engine(path: &Path, budget_bytes: Option<u64>) -> Result<hprof_engine::E
         &config,
         &mut observer as &mut dyn ParseProgressObserver,
     )
-    .map_err(CliError::OpenFailed)?;
+    .map_err(|source| CliError::OpenFailed {
+        path: path.to_path_buf(),
+        source,
+    })?;
     observer.finish();
     Ok(engine)
 }
@@ -210,35 +215,25 @@ fn parse_memory_size(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("overflow: {s}"))
 }
 
-#[derive(Debug)]
+/// Fatal errors surfaced by [`run`] and rendered to stderr by [`main`].
+#[derive(Debug, thiserror::Error)]
 enum CliError {
+    #[error("invalid memory limit: {0}")]
     InvalidMemoryLimit(String),
+    #[error("invalid keymap: {0}")]
     InvalidKeymap(String),
-    MetadataFailed(std::io::Error),
-    OpenFailed(hprof_engine::HprofError),
-    TuiFailed(std::io::Error),
-}
-
-impl fmt::Display for CliError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidMemoryLimit(msg) => {
-                write!(f, "invalid memory limit: {msg}")
-            }
-            Self::InvalidKeymap(msg) => {
-                write!(f, "invalid keymap: {msg}")
-            }
-            Self::MetadataFailed(err) => {
-                write!(f, "failed to read file metadata: {err}")
-            }
-            Self::OpenFailed(err) => {
-                write!(f, "failed to open heap dump: {err}")
-            }
-            Self::TuiFailed(err) => {
-                write!(f, "TUI error: {err}")
-            }
-        }
-    }
+    #[error("failed to read file metadata for '{path}': {source}")]
+    MetadataFailed {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("failed to open heap dump '{path}': {source}")]
+    OpenFailed {
+        path: PathBuf,
+        source: hprof_engine::HprofError,
+    },
+    #[error("TUI error: {0}")]
+    TuiFailed(#[from] std::io::Error),
 }
 
 #[cfg(test)]
@@ -318,6 +313,12 @@ mod tests {
     #[test]
     fn cli_parse_missing_file_is_error() {
         assert!(Cli::try_parse_from(["hprof-visualizer"]).is_err());
+    }
+
+    #[test]
+    fn cli_version_flag_recognized() {
+        let err = Cli::try_parse_from(["hprof-visualizer", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
     }
 
     #[test]

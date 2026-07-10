@@ -28,3 +28,13 @@ fn help_does_not_print_splash() {
         .success()
         .stderr(predicates::str::contains("+---").not());
 }
+
+/// CLI-13: a failure to stat the dump must name the offending path.
+#[test]
+fn missing_file_error_names_the_path() {
+    bin()
+        .args(["/does/not/exist.hprof"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("/does/not/exist.hprof"));
+}
