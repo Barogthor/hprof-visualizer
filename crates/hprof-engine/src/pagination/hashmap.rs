@@ -3,7 +3,7 @@
 
 use hprof_parser::RawInstance;
 
-use super::chain_walker::{KvEntry, seek_to_checkpoint_node, walk_hashmap_chain};
+use super::chain_walker::{ChainStop, KvEntry, seek_to_checkpoint_node, walk_hashmap_chain};
 use super::helpers::{
     paginate_kv_entries, preresolve_head_ids, preresolve_kv_page, resolve_total_count,
 };
@@ -164,8 +164,9 @@ fn resolve_slot_start(
 struct SlotWalk {
     /// Key-value entries gathered across the walked buckets.
     entries: Vec<KvEntry>,
-    /// A cycle or unreadable node cut a bucket short.
-    aborted: bool,
+    /// A cyclic bucket (corrupt metadata) was hit; blocks exhaustion. An
+    /// unreadable node does NOT set this — it only truncates its own bucket.
+    cycle_detected: bool,
     /// Every remaining slot was consumed before the page filled.
     slots_completed: bool,
 }
@@ -191,7 +192,7 @@ fn walk_slots(
     mut skip_index: Option<&mut SkipIndex>,
 ) -> Option<SlotWalk> {
     let mut entries: Vec<KvEntry> = Vec::new();
-    let mut aborted = false;
+    let mut cycle_detected = false;
     let mut slots_completed = true;
     let mut resume = resume_node_id;
 
@@ -207,7 +208,7 @@ fn walk_slots(
                 return None;
             }
         }
-        let (chain, chain_aborted) = walk_hashmap_chain(
+        let (chain, stop) = walk_hashmap_chain(
             accessor,
             node_id,
             current_slot,
@@ -218,7 +219,7 @@ fn walk_slots(
             entries.len(),
             target_count,
         );
-        aborted |= chain_aborted;
+        cycle_detected |= matches!(stop, ChainStop::CycleDetected);
         entries.extend(chain);
         if entries.len() >= target_count {
             slots_completed = false;
@@ -227,7 +228,7 @@ fn walk_slots(
     }
     Some(SlotWalk {
         entries,
-        aborted,
+        cycle_detected,
         slots_completed,
     })
 }
@@ -245,7 +246,7 @@ fn finish_hash_map_page(
     page_offset: usize,
     skip_index: Option<&mut SkipIndex>,
 ) -> Option<CollectionPage> {
-    let exhausted = slots.slots_completed && !slots.aborted;
+    let exhausted = slots.slots_completed && !slots.cycle_detected;
     if exhausted && let Some(si) = skip_index {
         si.mark_complete();
     }

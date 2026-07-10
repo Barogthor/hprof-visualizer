@@ -126,7 +126,12 @@ impl RuntimeWarningLog {
         self.inner.lock_or_recover().warnings.len() as u64
     }
 
-    /// Returns how many warnings were dropped after the cap was hit.
+    /// Returns the number of suppressed emission *attempts* after the cap was
+    /// hit — not the number of distinct dropped warnings. A carrier ranked past
+    /// the cap never enters `seen`, so every re-emission of it (e.g. one per
+    /// page browsed) bumps this again. Tracking distinct dropped carriers would
+    /// need a second unbounded set, reintroducing the unbounded-memory problem
+    /// the capped `seen` set exists to avoid.
     pub(crate) fn suppressed(&self) -> u64 {
         self.inner.lock_or_recover().suppressed
     }

@@ -16,15 +16,33 @@ use super::skip_index::{SkipCheckpoint, SkipIndex};
 /// A single key-value entry collected during chain walk.
 pub(super) type KvEntry = (FieldValue, FieldValue);
 
+/// Why a bucket-chain walk stopped.
+///
+/// Distinguishes the two stop reasons that must NOT be conflated: a
+/// `ReadFailed` truncates only its own bucket (the slot loop still visits the
+/// rest, so the reachable map is fully seen), whereas a `CycleDetected` is
+/// corrupt metadata that leaves the map non-exhausted.
+pub(super) enum ChainStop {
+    /// `next == 0`: the bucket ended on its own.
+    Ended,
+    /// The page filled (`max_entries`); the bucket may hold more.
+    PageFull,
+    /// A node could not be read; the bucket is truncated here.
+    ReadFailed,
+    /// The chain revisits a node: corrupt metadata.
+    CycleDetected,
+}
+
 /// Walks a single HashMap bucket chain starting from
 /// `start_node_id`, collecting key-value entries.
 ///
 /// Records skip-index checkpoints at each node. Stops
 /// after `max_entries` are collected or the chain ends.
 ///
-/// Returns the entries collected from this chain, and whether the walk
-/// **aborted** — a cycle or an unreadable node cut it short, so the bucket was
-/// not fully seen and the map must not be reported as exhausted.
+/// Returns the entries collected from this chain and the [`ChainStop`] reason
+/// the walk halted; the caller uses it to tell a truncated bucket
+/// ([`ChainStop::ReadFailed`], which still permits map exhaustion) from a
+/// corrupt cycle ([`ChainStop::CycleDetected`], which does not).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn walk_hashmap_chain(
     accessor: &dyn HprofAccessor,
@@ -36,19 +54,19 @@ pub(super) fn walk_hashmap_chain(
     checkpoint_base: usize,
     entries_so_far: usize,
     max_entries: usize,
-) -> (Vec<KvEntry>, bool) {
+) -> (Vec<KvEntry>, ChainStop) {
     let mut result = Vec::new();
     let mut node_id = start_node_id;
-    let mut aborted = false;
 
-    while node_id != 0 {
+    let stop = loop {
+        if node_id == 0 {
+            break ChainStop::Ended;
+        }
         if !visited.insert(node_id) {
-            aborted = true;
-            break;
+            break ChainStop::CycleDetected;
         }
         let Some(node_raw) = accessor.read_instance(node_id) else {
-            aborted = true;
-            break;
+            break ChainStop::ReadFailed;
         };
 
         if let Some(si) = skip_index.as_deref_mut() {
@@ -89,15 +107,14 @@ pub(super) fn walk_hashmap_chain(
                 node_id
             );
         }
-        let next_id = next_opt.unwrap_or(0);
         result.push((key, value));
-        node_id = next_id;
+        node_id = next_opt.unwrap_or(0);
 
         if entries_so_far + result.len() >= max_entries {
-            break;
+            break ChainStop::PageFull;
         }
-    }
-    (result, aborted)
+    };
+    (result, stop)
 }
 
 /// Walks a HashMap chain to find a specific target node

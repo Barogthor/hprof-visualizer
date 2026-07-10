@@ -184,6 +184,60 @@ fn build_hash_map_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> {
     builder.build()
 }
 
+/// Builds a HashMap whose single bucket chains two real nodes A → B, with B's
+/// `next` set to `tail_next`. `declared` is the map's `size` field.
+///
+/// Point `tail_next` at a dangling id (no such instance) to model a bucket
+/// truncated by an unreadable node, or at node A's id (`0x400`) to model a
+/// cyclic bucket. Classes: HashMap(id=3000), Node(id=4000); the `table` is the
+/// Object[] `0x900` with the single bucket head `0x400`.
+fn build_hash_map_two_node_bucket(declared: i32, tail_next: u64) -> Vec<u8> {
+    let id_size: u32 = 8;
+    let (str_size, str_table) = (20u64, 21u64);
+    let (str_key, str_value, str_next) = (22u64, 23u64, 24u64);
+    let (str_cn, str_node_cn) = (25u64, 26u64);
+    let (node_a, node_b) = (0x400u64, 0x500u64);
+
+    let mut map_data = Vec::new();
+    map_data.extend_from_slice(&declared.to_be_bytes());
+    map_data.extend_from_slice(&0x900u64.to_be_bytes());
+
+    let table: Vec<u64> = vec![node_a];
+
+    let mut a_data = Vec::new();
+    a_data.extend_from_slice(&0x10u64.to_be_bytes());
+    a_data.extend_from_slice(&0x50u64.to_be_bytes());
+    a_data.extend_from_slice(&node_b.to_be_bytes());
+
+    let mut b_data = Vec::new();
+    b_data.extend_from_slice(&0x11u64.to_be_bytes());
+    b_data.extend_from_slice(&0x51u64.to_be_bytes());
+    b_data.extend_from_slice(&tail_next.to_be_bytes());
+
+    HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+        .add_string(str_size, "size")
+        .add_string(str_table, "table")
+        .add_string(str_key, "key")
+        .add_string(str_value, "value")
+        .add_string(str_next, "next")
+        .add_string(str_cn, "java/util/HashMap")
+        .add_string(str_node_cn, "java/util/HashMap$Node")
+        .add_class(1, 3000, 0, str_cn)
+        .add_class(2, 4000, 0, str_node_cn)
+        .add_class_dump(3000, 0, 4 + id_size, &[(str_size, 10), (str_table, 2)])
+        .add_class_dump(
+            4000,
+            0,
+            id_size * 3,
+            &[(str_key, 2), (str_value, 2), (str_next, 2)],
+        )
+        .add_instance(0x100, 0, 3000, &map_data)
+        .add_object_array(0x900, 0, 100, &table)
+        .add_instance(node_a, 0, 4000, &a_data)
+        .add_instance(node_b, 0, 4000, &b_data)
+        .build()
+}
+
 /// Builds a HashSet hprof fixture backed by a HashMap whose `size` declares
 /// `declared` entries while its table holds only `node_count` single-node
 /// buckets.
@@ -1997,6 +2051,65 @@ mod truthful_pagination {
         assert!(
             log.snapshot().is_empty(),
             "a max_iterations stop must not be mistaken for exhaustion"
+        );
+    }
+
+    /// A HashMap bucket truncated by an unreadable (dangling) `next` node must
+    /// still terminate: unlike a single LinkedList chain, the slot loop visits
+    /// every other bucket, so completing it means everything reachable was
+    /// seen. The declared count caps to the reachable entries, one
+    /// `ChainShorterThanSize` fires, and a far-offset page also stops — the
+    /// non-termination regression guard for this branch's core bug.
+    #[test]
+    fn hash_map_dangling_node_terminates_and_caps_total() {
+        let bytes = build_hash_map_two_node_bucket(10, 0xDEAD);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 100, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert!(
+            !page.has_more,
+            "the bucket truncated: a `while has_more` loop must terminate"
+        );
+        assert_eq!(
+            page.entries.len(),
+            2,
+            "two nodes are reachable before 0xDEAD"
+        );
+        assert_eq!(page.total_count, 2, "declared 10 capped to the 2 reachable");
+        assert_eq!(
+            log.snapshot(),
+            vec![RuntimeWarning::ChainShorterThanSize {
+                collection_id: 0x100,
+                declared: 10,
+                observed: 2,
+            }]
+        );
+
+        let far = get_page(&hfile, 0x100, PaginationContext::new(100, 100, None)).unwrap();
+        assert!(!far.has_more, "a far-offset page must not re-open the loop");
+    }
+
+    /// A cyclic bucket (`next` looping back to an earlier node) is corrupt
+    /// metadata, not exhaustion: `has_more` deliberately stays `true` and
+    /// nothing warns. L2/D3 will route this to
+    /// `RuntimeWarning::DegradedCollection`; until then this pins the residual
+    /// so the truncated-bucket fix does not silently change cyclic behaviour.
+    #[test]
+    fn hash_map_cyclic_bucket_keeps_has_more_without_warning() {
+        let bytes = build_hash_map_two_node_bucket(10, 0x400);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 100, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert!(page.has_more, "a cycle is corrupt metadata, not exhaustion");
+        assert!(
+            log.snapshot().is_empty(),
+            "L2/D3 will warn on cycles; today the residual must stay silent"
         );
     }
 }
