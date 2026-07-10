@@ -804,6 +804,34 @@ mod tests {
                 KeyModifiers::CONTROL,
                 InputEvent::CameraCenterSelection,
             ),
+            (KeyCode::Left, KeyModifiers::NONE, InputEvent::Left),
+            (KeyCode::Right, KeyModifiers::NONE, InputEvent::Right),
+            (
+                KeyCode::Up,
+                KeyModifiers::CONTROL,
+                InputEvent::CameraScrollUp,
+            ),
+            (
+                KeyCode::Down,
+                KeyModifiers::CONTROL,
+                InputEvent::CameraScrollDown,
+            ),
+            (KeyCode::Up, KeyModifiers::SHIFT, InputEvent::CameraScrollUp),
+            (
+                KeyCode::Down,
+                KeyModifiers::SHIFT,
+                InputEvent::CameraScrollDown,
+            ),
+            (
+                KeyCode::PageUp,
+                KeyModifiers::CONTROL,
+                InputEvent::CameraPageUp,
+            ),
+            (
+                KeyCode::PageDown,
+                KeyModifiers::CONTROL,
+                InputEvent::CameraPageDown,
+            ),
         ];
         for (code, mods, expected) in cases {
             assert_eq!(
@@ -812,6 +840,28 @@ mod tests {
                 "control key {code:?} must survive TextEntry mode"
             );
         }
+    }
+
+    #[test]
+    fn text_entry_mode_captures_shift_slash_and_shift_question_mark() {
+        assert_eq!(
+            from_key(
+                key(KeyCode::Char('/'), KeyModifiers::SHIFT),
+                &km(),
+                InputMode::TextEntry
+            ),
+            Some(InputEvent::SearchChar('/')),
+            "Shift+/ must reach the search buffer in TextEntry mode"
+        );
+        assert_eq!(
+            from_key(
+                key(KeyCode::Char('?'), KeyModifiers::SHIFT),
+                &km(),
+                InputMode::TextEntry
+            ),
+            Some(InputEvent::SearchChar('?')),
+            "Shift+? must reach the search buffer in TextEntry mode"
+        );
     }
 
     #[test]
