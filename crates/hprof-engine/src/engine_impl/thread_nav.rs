@@ -105,7 +105,7 @@ impl ThreadNavigation for Engine {
                         {
                             let type_name = prim_array_type_name(etype).to_string();
                             let esz = field_byte_size(etype, self.id_size());
-                            let cnt = if esz > 0 { bytes.len() / esz } else { 0 };
+                            let cnt = bytes.len().checked_div(esz).unwrap_or(0);
                             (format!("{type_name}[]"), Some(cnt as u64))
                         } else {
                             ("Object".to_string(), None)

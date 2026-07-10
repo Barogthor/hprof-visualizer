@@ -897,7 +897,7 @@ mod skip_index_integration {
 
         let mut table: Vec<u64> = vec![0; total_slots];
         // Place entries evenly across the table
-        let step = if n > 0 { total_slots / n } else { 1 };
+        let step = total_slots.checked_div(n).unwrap_or(1);
         for i in 0..n {
             let slot = (i * step).min(total_slots - 1);
             table[slot] = 0x200u64 + i as u64;

@@ -191,7 +191,7 @@ pub(crate) fn resolve_object_metadata(
     if let Some((etype, bytes)) = accessor.find_prim_array(object_id) {
         let type_name = prim_array_type_name(etype);
         let esz = field_byte_size(etype, accessor.id_size());
-        let cnt = if esz > 0 { bytes.len() / esz } else { 0 };
+        let cnt = bytes.len().checked_div(esz).unwrap_or(0);
         return ObjectMetadata {
             class_name: format!("{type_name}[]"),
             entry_count: Some(cnt as u64),
