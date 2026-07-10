@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -52,68 +52,94 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), CliError> {
     #[cfg(feature = "dev-profiling")]
-    let _guard = {
-        use tracing_subscriber::prelude::*;
-        use tracing_subscriber::{EnvFilter, fmt};
+    let _guard = init_profiling();
 
-        let chrome_layer = {
-            let (layer, guard) = tracing_chrome::ChromeLayerBuilder::new()
-                .file("trace.json")
-                .build();
-            (layer, guard)
-        };
-
-        let file_appender = tracing_appender::rolling::never(".", "logs/hprof-debug.log");
-        let file_layer = fmt::layer()
-            .with_writer(file_appender)
-            .with_ansi(false)
-            .with_target(true);
-
-        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("debug"));
-
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(chrome_layer.0)
-            .with(file_layer)
-            .init();
-        tracing::debug!("=== hprof-debug logging active ===");
-        chrome_layer.1
-    };
-
+    let cli = Cli::parse();
     splash::print_splash();
 
     let binary_path = std::env::current_exe().unwrap_or_default();
     let app_config = config::load(&binary_path);
 
-    let cli = Cli::parse();
+    // Validate cheap inputs (keymap, budget) before the expensive dump load.
+    let keymap = resolve_keymap_preset(&cli, &app_config)?;
+    let budget_bytes = resolve_budget(&cli, &app_config)?;
 
-    let effective_memory_limit: Option<&str> = cli
-        .memory_limit
+    let engine = load_engine(&cli.file, budget_bytes)?;
+
+    for w in engine.warnings() {
+        eprintln!("[warn] {w}");
+    }
+
+    hprof_tui::run_tui(engine, cli.file.display().to_string(), keymap.build())
+        .map_err(CliError::TuiFailed)
+}
+
+/// Initializes `tracing-chrome` + rolling file logging for the `dev-profiling`
+/// feature.
+///
+/// Returns the [`tracing_chrome::FlushGuard`] that must be held for the
+/// process lifetime, otherwise the trace file is truncated on drop.
+#[cfg(feature = "dev-profiling")]
+fn init_profiling() -> tracing_chrome::FlushGuard {
+    use tracing_subscriber::prelude::*;
+    use tracing_subscriber::{EnvFilter, fmt};
+
+    let (chrome_layer, guard) = tracing_chrome::ChromeLayerBuilder::new()
+        .file("trace.json")
+        .build();
+    let file_appender = tracing_appender::rolling::never(".", "logs/hprof-debug.log");
+    let file_layer = fmt::layer()
+        .with_writer(file_appender)
+        .with_ansi(false)
+        .with_target(true);
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("debug"));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(chrome_layer)
+        .with(file_layer)
+        .init();
+    tracing::debug!("=== hprof-debug logging active ===");
+    guard
+}
+
+/// Resolves the effective keymap preset using CLI > config > default (`azerty`).
+///
+/// Returns `Err(CliError::InvalidKeymap)` if the chosen name is not a valid preset.
+fn resolve_keymap_preset(cli: &Cli, config: &config::AppConfig) -> Result<KeymapPreset, CliError> {
+    let name = cli
+        .keymap
         .as_deref()
-        .or(app_config.memory_limit.as_deref());
+        .or(config.keymap.as_deref())
+        .unwrap_or("azerty");
+    name.parse::<KeymapPreset>()
+        .map_err(CliError::InvalidKeymap)
+}
 
-    let budget_bytes = match effective_memory_limit {
-        None => None,
-        Some(val) => {
-            let source = if cli.memory_limit.is_some() {
-                "--memory-limit"
-            } else {
-                "config file memory_limit"
-            };
-            Some(
-                parse_memory_size(val)
-                    .map_err(|e| CliError::InvalidMemoryLimit(format!("{source}: {e}")))?,
-            )
-        }
+/// Resolves the effective memory budget in bytes from CLI > config > none.
+///
+/// Returns `Ok(None)` when neither source sets a limit (engine auto-calculates).
+/// On a parse error the message names the source (`--memory-limit` vs
+/// `config file memory_limit`).
+fn resolve_budget(cli: &Cli, config: &config::AppConfig) -> Result<Option<u64>, CliError> {
+    let (val, source) = match (cli.memory_limit.as_deref(), config.memory_limit.as_deref()) {
+        (Some(v), _) => (v, "--memory-limit"),
+        (None, Some(v)) => (v, "config file memory_limit"),
+        (None, None) => return Ok(None),
     };
+    let bytes = parse_memory_size(val)
+        .map_err(|e| CliError::InvalidMemoryLimit(format!("{source}: {e}")))?;
+    Ok(Some(bytes))
+}
 
-    let path = &cli.file;
+/// Opens the heap dump with a live progress bar and returns the ready engine.
+///
+/// `budget_bytes` of `None` lets the engine auto-calculate its memory budget.
+fn load_engine(path: &Path, budget_bytes: Option<u64>) -> Result<hprof_engine::Engine, CliError> {
     let file_len = std::fs::metadata(path)
         .map_err(CliError::MetadataFailed)?
         .len();
     let mp = MultiProgress::new();
     let mut observer = progress::CliProgressObserver::new(&mp, file_len);
-
     let config = hprof_engine::EngineConfig { budget_bytes };
     let engine = hprof_engine::Engine::from_file_with_progress(
         path,
@@ -122,27 +148,7 @@ fn run() -> Result<(), CliError> {
     )
     .map_err(CliError::OpenFailed)?;
     observer.finish();
-
-    for w in engine.warnings() {
-        eprintln!("[warn] {w}");
-    }
-
-    let keymap_str = resolve_keymap(cli.keymap.as_deref(), app_config.keymap.as_deref());
-    let keymap_preset = keymap_str
-        .parse::<KeymapPreset>()
-        .map_err(CliError::InvalidKeymap)?;
-    let keymap = keymap_preset.build();
-
-    hprof_tui::run_tui(engine, path.display().to_string(), keymap).map_err(CliError::TuiFailed)?;
-
-    Ok(())
-}
-
-/// Resolves the effective keymap preset name using CLI > config > default precedence.
-///
-/// Returns the first non-`None` value among `cli`, `config`, or `"azerty"`.
-fn resolve_keymap<'a>(cli: Option<&'a str>, config: Option<&'a str>) -> &'a str {
-    cli.or(config).unwrap_or("azerty")
+    Ok(engine)
 }
 
 /// Parses a human-readable memory size string into bytes.
@@ -288,46 +294,50 @@ mod tests {
 
     // --- CLI / config precedence tests (AC5) ---
 
-    fn resolve_effective<'a>(
-        cli_val: Option<&'a str>,
-        config_val: Option<&'a str>,
-    ) -> Option<&'a str> {
-        cli_val.or(config_val)
+    fn cli_from(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).unwrap()
+    }
+
+    fn cfg_with(memory_limit: Option<&str>, keymap: Option<&str>) -> config::AppConfig {
+        config::AppConfig {
+            memory_limit: memory_limit.map(str::to_string),
+            keymap: keymap.map(str::to_string),
+        }
     }
 
     #[test]
-    fn cli_overrides_config_memory_limit() {
-        assert_eq!(resolve_effective(Some("8G"), Some("4G")), Some("8G"));
-    }
-
-    #[test]
-    fn config_used_when_cli_absent() {
-        assert_eq!(resolve_effective(None, Some("4G")), Some("4G"));
-    }
-
-    #[test]
-    fn both_absent_is_none() {
-        assert_eq!(resolve_effective(None, None), None);
-    }
-
-    #[test]
-    fn config_bad_value_error_message_names_source() {
-        // Simulate: cli=None, config=Some("not-a-size")
-        let cli_val: Option<&str> = None;
-        let config_val: Option<&str> = Some("not-a-size");
-        let effective = resolve_effective(cli_val, config_val);
-        let source = if cli_val.is_some() {
-            "--memory-limit"
-        } else {
-            "config file memory_limit"
-        };
-        let err_msg = parse_memory_size(effective.unwrap())
-            .map_err(|e| format!("{source}: {e}"))
-            .unwrap_err();
-        assert!(
-            err_msg.contains("config file"),
-            "expected 'config file' in error, got: {err_msg}"
+    fn resolve_budget_cli_overrides_config() {
+        let cli = cli_from(["hprof-visualizer", "--memory-limit", "8G", "h.hprof"].as_ref());
+        let cfg = cfg_with(Some("4G"), None);
+        assert_eq!(
+            resolve_budget(&cli, &cfg).unwrap(),
+            Some(8 * 1024 * 1024 * 1024)
         );
+    }
+
+    #[test]
+    fn resolve_budget_uses_config_when_cli_absent() {
+        let cli = cli_from(["hprof-visualizer", "h.hprof"].as_ref());
+        let cfg = cfg_with(Some("4G"), None);
+        assert_eq!(
+            resolve_budget(&cli, &cfg).unwrap(),
+            Some(4 * 1024 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn resolve_budget_none_when_both_absent() {
+        let cli = cli_from(["hprof-visualizer", "h.hprof"].as_ref());
+        let cfg = cfg_with(None, None);
+        assert_eq!(resolve_budget(&cli, &cfg).unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_budget_bad_config_value_names_source() {
+        let cli = cli_from(["hprof-visualizer", "h.hprof"].as_ref());
+        let cfg = cfg_with(Some("not-a-size"), None);
+        let err = resolve_budget(&cli, &cfg).unwrap_err().to_string();
+        assert!(err.contains("config file memory_limit"), "got: {err}");
     }
 
     #[test]
@@ -350,21 +360,33 @@ mod tests {
     }
 
     #[test]
-    fn cli_keymap_overrides_config_keymap() {
+    fn resolve_keymap_cli_overrides_config() {
+        let cli = cli_from(["hprof-visualizer", "--keymap", "qwerty", "h.hprof"].as_ref());
+        let cfg = cfg_with(None, Some("azerty"));
         assert_eq!(
-            super::resolve_keymap(Some("qwerty"), Some("azerty")),
-            "qwerty"
+            resolve_keymap_preset(&cli, &cfg).unwrap(),
+            KeymapPreset::Qwerty
         );
     }
 
     #[test]
-    fn config_keymap_used_when_cli_absent() {
-        assert_eq!(super::resolve_keymap(None, Some("azerty")), "azerty");
+    fn resolve_keymap_config_used_when_cli_absent() {
+        let cli = cli_from(["hprof-visualizer", "h.hprof"].as_ref());
+        let cfg = cfg_with(None, Some("qwerty"));
+        assert_eq!(
+            resolve_keymap_preset(&cli, &cfg).unwrap(),
+            KeymapPreset::Qwerty
+        );
     }
 
     #[test]
-    fn both_absent_defaults_to_azerty() {
-        assert_eq!(super::resolve_keymap(None, None), "azerty");
+    fn resolve_keymap_defaults_to_azerty() {
+        let cli = cli_from(["hprof-visualizer", "h.hprof"].as_ref());
+        let cfg = cfg_with(None, None);
+        assert_eq!(
+            resolve_keymap_preset(&cli, &cfg).unwrap(),
+            KeymapPreset::Azerty
+        );
     }
 
     #[test]
