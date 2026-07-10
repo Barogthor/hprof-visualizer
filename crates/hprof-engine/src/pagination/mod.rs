@@ -17,6 +17,7 @@ use hprof_parser::RawInstance;
 
 use crate::engine::CollectionPage;
 use crate::hprof_accessor::HprofAccessor;
+use crate::runtime_warning::RuntimeWarningLog;
 use hashmap::MapKind;
 
 pub(crate) use background_walker::{
@@ -30,6 +31,11 @@ pub(crate) struct PaginationContext<'a> {
     pub(crate) offset: usize,
     pub(crate) limit: usize,
     pub(crate) skip_index: Option<&'a mut SkipIndex>,
+    /// Object id of the collection being paginated. Carrier of the runtime
+    /// warnings emitted by the extractors, and dedup key for them.
+    pub(crate) collection_id: u64,
+    /// Sink for navigation-time warnings. `None` in unit tests that ignore them.
+    pub(crate) warnings: Option<&'a RuntimeWarningLog>,
 }
 
 impl<'a> PaginationContext<'a> {
@@ -38,7 +44,15 @@ impl<'a> PaginationContext<'a> {
             offset,
             limit,
             skip_index,
+            collection_id: 0,
+            warnings: None,
         }
+    }
+
+    /// Attaches the sink the extractors report chain truncation to.
+    pub(crate) fn with_warnings(mut self, warnings: &'a RuntimeWarningLog) -> Self {
+        self.warnings = Some(warnings);
+        self
     }
 }
 
@@ -93,8 +107,9 @@ const COLLECTION_EXTRACTORS: &[(&str, ExtractorFn)] = &[
 pub(crate) fn get_page(
     accessor: &dyn HprofAccessor,
     collection_id: u64,
-    ctx: PaginationContext<'_>,
+    mut ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
+    ctx.collection_id = collection_id;
     let offset = ctx.offset;
     let limit = ctx.limit;
 

@@ -188,7 +188,8 @@ impl CollectionBrowser for Engine {
         crate::pagination::get_page(
             self,
             collection_id,
-            crate::pagination::PaginationContext::new(offset, limit, si),
+            crate::pagination::PaginationContext::new(offset, limit, si)
+                .with_warnings(&self.runtime_warnings),
         )
     }
 

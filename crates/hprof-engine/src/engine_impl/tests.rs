@@ -61,7 +61,7 @@ fn runtime_warnings_empty_after_construction() {
 }
 
 #[test]
-fn record_runtime_warning_is_visible_via_metrics() {
+fn runtime_warnings_surface_through_metrics() {
     use crate::runtime_warning::RuntimeWarning;
 
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -69,8 +69,12 @@ fn record_runtime_warning_is_visible_via_metrics() {
     tmp.flush().unwrap();
 
     let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
-    engine.record_runtime_warning(RuntimeWarning::DegradedCollection { collection_id: 7 });
-    engine.record_runtime_warning(RuntimeWarning::DegradedCollection { collection_id: 7 });
+    engine
+        .runtime_warnings
+        .push(RuntimeWarning::DegradedCollection { collection_id: 7 });
+    engine
+        .runtime_warnings
+        .push(RuntimeWarning::DegradedCollection { collection_id: 7 });
 
     assert_eq!(engine.runtime_warnings().len(), 1);
     assert_eq!(engine.runtime_warning_seq(), 1);

@@ -72,6 +72,70 @@ fn build_linked_list_fixture() -> Vec<u8> {
         .build()
 }
 
+/// Builds a LinkedList hprof fixture whose `size` field declares `declared`
+/// entries while the real `first` → `next` chain holds `node_count` nodes.
+///
+/// Classes: LinkedList(id=1000), Node(id=2000). Instance 0x100 is the list;
+/// node `i` lives at `0x200 + i * 0x100` and carries `item = 0x10 + i`.
+fn build_linked_list_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> {
+    let id_size: u32 = 8;
+    let (str_size, str_first, str_last) = (10u64, 11u64, 12u64);
+    let (str_item, str_next, str_prev) = (13u64, 14u64, 15u64);
+    let (str_cn, str_node_cn) = (16u64, 17u64);
+    let node_id = |i: usize| 0x200u64 + (i as u64) * 0x100;
+
+    let head = if node_count == 0 { 0 } else { node_id(0) };
+    let tail = if node_count == 0 {
+        0
+    } else {
+        node_id(node_count - 1)
+    };
+    let mut ll_data = Vec::new();
+    ll_data.extend_from_slice(&declared.to_be_bytes());
+    ll_data.extend_from_slice(&head.to_be_bytes());
+    ll_data.extend_from_slice(&tail.to_be_bytes());
+
+    let mut builder = HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+        .add_string(str_size, "size")
+        .add_string(str_first, "first")
+        .add_string(str_last, "last")
+        .add_string(str_item, "item")
+        .add_string(str_next, "next")
+        .add_string(str_prev, "prev")
+        .add_string(str_cn, "java/util/LinkedList")
+        .add_string(str_node_cn, "java/util/LinkedList$Node")
+        .add_class(1, 1000, 0, str_cn)
+        .add_class(2, 2000, 0, str_node_cn)
+        .add_class_dump(
+            1000,
+            0,
+            4 + id_size * 2,
+            &[(str_size, 10), (str_first, 2), (str_last, 2)],
+        )
+        .add_class_dump(
+            2000,
+            0,
+            id_size * 3,
+            &[(str_item, 2), (str_next, 2), (str_prev, 2)],
+        )
+        .add_instance(0x100, 0, 1000, &ll_data);
+
+    for i in 0..node_count {
+        let next = if i + 1 < node_count {
+            node_id(i + 1)
+        } else {
+            0
+        };
+        let prev = if i == 0 { 0 } else { node_id(i - 1) };
+        let mut n_data = Vec::new();
+        n_data.extend_from_slice(&(0x10u64 + i as u64).to_be_bytes());
+        n_data.extend_from_slice(&next.to_be_bytes());
+        n_data.extend_from_slice(&prev.to_be_bytes());
+        builder = builder.add_instance(node_id(i), 0, 2000, &n_data);
+    }
+    builder.build()
+}
+
 /// Pagination over `ObjectArrayDump` and `PrimArrayDump`, including edge cases
 /// and `FieldValue::ObjectRef` enrichment for nested arrays.
 mod array_pagination {
@@ -1562,6 +1626,95 @@ fn collection_extractors_are_registered_collections() {
         assert!(
             crate::collection_registry::is_collection(name),
             "Extractor {name} missing from collection_registry"
+        );
+    }
+}
+
+/// `has_more` must follow the chain actually walked, not the declared `size`.
+mod truthful_pagination {
+    use super::*;
+    use crate::runtime_warning::{RuntimeWarning, RuntimeWarningLog};
+
+    #[test]
+    fn linked_list_shorter_than_size_terminates_and_caps_total() {
+        let bytes = build_linked_list_fixture_sized(10, 6);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let page = get_page(&hfile, 0x100, PaginationContext::new(5, 5, None)).unwrap();
+
+        assert_eq!(page.entries.len(), 1, "only node 6 remains past offset 5");
+        assert_eq!(
+            page.total_count, 6,
+            "declared 10 must be capped to the 6 observed"
+        );
+        assert!(
+            !page.has_more,
+            "the chain ended: a `while has_more` loop must terminate"
+        );
+    }
+
+    #[test]
+    fn linked_list_shorter_than_size_emits_one_warning() {
+        let bytes = build_linked_list_fixture_sized(10, 6);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        for offset in [0usize, 5] {
+            let ctx = PaginationContext::new(offset, 5, None).with_warnings(&log);
+            get_page(&hfile, 0x100, ctx).unwrap();
+        }
+
+        assert_eq!(
+            log.snapshot(),
+            vec![RuntimeWarning::ChainShorterThanSize {
+                collection_id: 0x100,
+                declared: 10,
+                observed: 6,
+            }],
+            "one warning per collection, not per page"
+        );
+    }
+
+    #[test]
+    fn linked_list_page_filled_early_keeps_has_more() {
+        let bytes = build_linked_list_fixture_sized(10, 10);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 4, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 4);
+        assert_eq!(page.total_count, 10);
+        assert!(page.has_more, "stopping on a full page is not exhaustion");
+        assert!(
+            log.snapshot().is_empty(),
+            "an intact chain warns about nothing"
+        );
+    }
+
+    #[test]
+    fn engine_get_page_routes_warnings_to_metrics() {
+        use crate::engine::{CollectionBrowser, EngineMetrics};
+        use crate::{Engine, EngineConfig};
+
+        let bytes = build_linked_list_fixture_sized(10, 6);
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+
+        let page = engine.get_page(0x100, 0, 100).unwrap();
+
+        assert!(!page.has_more);
+        assert_eq!(engine.runtime_warning_seq(), 1);
+        assert_eq!(
+            engine.runtime_warnings(),
+            vec![RuntimeWarning::ChainShorterThanSize {
+                collection_id: 0x100,
+                declared: 10,
+                observed: 6,
+            }]
         );
     }
 }

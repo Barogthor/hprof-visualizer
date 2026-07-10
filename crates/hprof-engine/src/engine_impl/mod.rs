@@ -139,17 +139,6 @@ impl Engine {
         self.hfile.id_size()
     }
 
-    /// Records a runtime warning through the deduped, capped channel.
-    ///
-    /// Used by pagination and cache paths to surface non-fatal navigation
-    /// conditions (truncated chains, degraded collections, budget pressure).
-    // L0 ships the channel only; the first production caller lands in L1
-    // (`ChainShorterThanSize`). Remove this attribute there.
-    #[allow(dead_code)]
-    pub(super) fn record_runtime_warning(&self, warning: crate::runtime_warning::RuntimeWarning) {
-        self.runtime_warnings.push(warning);
-    }
-
     /// Computes initial memory usage from PreciseIndex +
     /// thread_cache at construction time.
     fn initial_memory(hfile: &HprofFile, thread_cache: &FxHashMap<u32, ThreadMetadata>) -> usize {

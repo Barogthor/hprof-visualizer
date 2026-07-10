@@ -8,6 +8,7 @@ use hprof_parser::{
 
 use crate::engine::{CollectionPage, EntryInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
+use crate::runtime_warning::{RuntimeWarning, RuntimeWarningLog};
 
 /// Minimum number of uncached head IDs required to use
 /// `batch_find_instances`. Below this threshold the fixed
@@ -89,6 +90,40 @@ pub(super) fn paginate_kv_entries(
         offset: base_index + clamped_offset,
         has_more: (actual_end as u64) < total,
     })
+}
+
+/// Pushes `warning` when a sink is attached.
+pub(super) fn emit(warnings: Option<&RuntimeWarningLog>, warning: RuntimeWarning) {
+    if let Some(log) = warnings {
+        log.push(warning);
+    }
+}
+
+/// Returns the entry count a page should report.
+///
+/// When the walk `exhausted` the chain and saw fewer entries than the dump
+/// declared, the declared count is a lie: cap it to `observed` and warn once per
+/// collection. Any other stop reason (page full, iteration cap, cycle, unreadable
+/// node) leaves `declared` untouched — the chain may well continue.
+pub(super) fn resolve_total_count(
+    exhausted: bool,
+    observed: u64,
+    declared: u64,
+    collection_id: u64,
+    warnings: Option<&RuntimeWarningLog>,
+) -> u64 {
+    if exhausted && observed < declared {
+        emit(
+            warnings,
+            RuntimeWarning::ChainShorterThanSize {
+                collection_id,
+                declared,
+                observed,
+            },
+        );
+        return observed;
+    }
+    declared
 }
 
 /// Converts an object ID to a `FieldValue`.

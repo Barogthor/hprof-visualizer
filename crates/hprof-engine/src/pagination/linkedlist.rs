@@ -4,6 +4,7 @@ use hprof_parser::RawInstance;
 
 use super::PaginationContext;
 use super::chain_walker::walk_linked_list_chain;
+use super::helpers::resolve_total_count;
 use super::skip_index::SkipCheckpoint;
 use crate::engine::{CollectionPage, EntryInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
@@ -22,6 +23,8 @@ pub(super) fn extract_linked_list(
 ) -> Option<CollectionPage> {
     let offset = ctx.offset;
     let limit = ctx.limit;
+    let collection_id = ctx.collection_id;
+    let warnings = ctx.warnings;
     let mut skip_index = ctx.skip_index;
     let fields = decode_fields(raw, accessor);
 
@@ -64,12 +67,13 @@ pub(super) fn extract_linked_list(
         max_iter,
     );
 
-    // Mark complete if chain ended
-    if final_node_id == 0
-        && let Some(si) = skip_index
-    {
+    let exhausted = final_node_id == 0;
+    if exhausted && let Some(si) = skip_index {
         si.mark_complete();
     }
+
+    let observed = (checkpoint_index + items.len()) as u64;
+    let total_reported = resolve_total_count(exhausted, observed, total, collection_id, warnings);
 
     // Batch pre-resolve uncached item object IDs
     let clamped_offset = (adjusted_offset as u64).min(total) as usize;
@@ -104,8 +108,8 @@ pub(super) fn extract_linked_list(
 
     Some(CollectionPage {
         entries: page_items,
-        total_count: total,
+        total_count: total_reported,
         offset: checkpoint_index + clamped_offset,
-        has_more: (actual_end as u64) < total,
+        has_more: !exhausted && (actual_end as u64) < total_reported,
     })
 }
