@@ -108,8 +108,7 @@ pub enum InputEvent {
 /// * `keymap: &Keymap` — configurable single-character bindings.
 /// * `mode: InputMode` — whether a text field currently has keyboard capture.
 pub fn from_key(key: KeyEvent, keymap: &Keymap, mode: InputMode) -> Option<InputEvent> {
-    let _ = mode;
-    // --- Layout-independent hardcoded keys ---
+    // --- Stage 1: control keys. Unconditional, every mode. ---
     match (key.code, key.modifiers) {
         (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Some(InputEvent::Quit),
         (KeyCode::Up, mods)
@@ -145,61 +144,82 @@ pub fn from_key(key: KeyEvent, keymap: &Keymap, mode: InputMode) -> Option<Input
         (KeyCode::PageDown, _) => return Some(InputEvent::PageDown),
         (KeyCode::Enter, _) => return Some(InputEvent::Enter),
         (KeyCode::Esc, _) => return Some(InputEvent::Escape),
-        (KeyCode::Char('/'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-            return Some(InputEvent::SearchActivate);
-        }
         (KeyCode::Backspace, _) => return Some(InputEvent::SearchBackspace),
         (KeyCode::Tab, _) => return Some(InputEvent::Tab),
-        (KeyCode::Char('?'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-            return Some(InputEvent::ToggleHelp);
-        }
         _ => {}
     }
 
-    // --- Configurable single-char keys via keymap ---
-    if key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT {
-        let code = key.code;
-        if code == keymap.quit {
-            return Some(InputEvent::Quit);
+    // --- Stage 2: printable bindings. Normal mode only. ---
+    if mode == InputMode::Normal {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('/'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                return Some(InputEvent::SearchActivate);
+            }
+            (KeyCode::Char('?'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                return Some(InputEvent::ToggleHelp);
+            }
+            _ => {}
         }
-        if code == keymap.toggle_favorite {
-            return Some(InputEvent::ToggleFavorite);
-        }
-        if code == keymap.focus_favorites {
-            return Some(InputEvent::FocusFavorites);
-        }
-        if code == keymap.navigate_to_source {
-            return Some(InputEvent::NavigateToSource);
-        }
-        if code == keymap.toggle_object_ids {
-            return Some(InputEvent::ToggleObjectIds);
-        }
-        if code == keymap.hide_field {
-            return Some(InputEvent::HideField);
-        }
-        if code == keymap.reveal_hidden {
-            return Some(InputEvent::RevealHidden);
-        }
-        if code == keymap.prev_pin {
-            return Some(InputEvent::PrevPin);
-        }
-        if code == keymap.next_pin {
-            return Some(InputEvent::NextPin);
-        }
-        if code == keymap.batch_expand {
-            return Some(InputEvent::BatchExpand);
-        }
-        if code == keymap.search_activate {
-            return Some(InputEvent::SearchActivate);
+        if let Some(ev) = keymap_lookup(key, keymap) {
+            return Some(ev);
         }
     }
 
-    // --- SearchChar catch-all for unbound printable keys ---
+    // --- Stage 3: SearchChar catch-all for every remaining printable key. ---
     if let (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) = (key.code, key.modifiers)
     {
         return Some(InputEvent::SearchChar(c));
     }
 
+    None
+}
+
+/// Resolves a printable key against the configurable [`Keymap`].
+///
+/// Returns `None` when the key carries a modifier other than Shift, or when
+/// no action is bound to it.
+///
+/// # Parameters
+/// * `key: KeyEvent` — the raw crossterm event.
+/// * `keymap: &Keymap` — configurable single-character bindings.
+fn keymap_lookup(key: KeyEvent, keymap: &Keymap) -> Option<InputEvent> {
+    if key.modifiers != KeyModifiers::NONE && key.modifiers != KeyModifiers::SHIFT {
+        return None;
+    }
+    let code = key.code;
+    if code == keymap.quit {
+        return Some(InputEvent::Quit);
+    }
+    if code == keymap.toggle_favorite {
+        return Some(InputEvent::ToggleFavorite);
+    }
+    if code == keymap.focus_favorites {
+        return Some(InputEvent::FocusFavorites);
+    }
+    if code == keymap.navigate_to_source {
+        return Some(InputEvent::NavigateToSource);
+    }
+    if code == keymap.toggle_object_ids {
+        return Some(InputEvent::ToggleObjectIds);
+    }
+    if code == keymap.hide_field {
+        return Some(InputEvent::HideField);
+    }
+    if code == keymap.reveal_hidden {
+        return Some(InputEvent::RevealHidden);
+    }
+    if code == keymap.prev_pin {
+        return Some(InputEvent::PrevPin);
+    }
+    if code == keymap.next_pin {
+        return Some(InputEvent::NextPin);
+    }
+    if code == keymap.batch_expand {
+        return Some(InputEvent::BatchExpand);
+    }
+    if code == keymap.search_activate {
+        return Some(InputEvent::SearchActivate);
+    }
     None
 }
 
@@ -705,6 +725,112 @@ mod tests {
                 InputMode::Normal
             ),
             Some(InputEvent::Up)
+        );
+    }
+
+    /// The 13 printable keys that carry a binding in `Normal` mode:
+    /// the 11 keymap letters plus the two hardcoded printables.
+    /// `(char, modifiers, event_in_normal_mode)`
+    fn bound_printables() -> Vec<(char, KeyModifiers, InputEvent)> {
+        vec![
+            ('q', KeyModifiers::NONE, InputEvent::Quit),
+            ('f', KeyModifiers::NONE, InputEvent::ToggleFavorite),
+            ('F', KeyModifiers::SHIFT, InputEvent::FocusFavorites),
+            ('g', KeyModifiers::NONE, InputEvent::NavigateToSource),
+            ('h', KeyModifiers::NONE, InputEvent::HideField),
+            ('H', KeyModifiers::SHIFT, InputEvent::RevealHidden),
+            ('b', KeyModifiers::NONE, InputEvent::PrevPin),
+            ('n', KeyModifiers::NONE, InputEvent::NextPin),
+            ('c', KeyModifiers::NONE, InputEvent::BatchExpand),
+            ('i', KeyModifiers::NONE, InputEvent::ToggleObjectIds),
+            ('s', KeyModifiers::NONE, InputEvent::SearchActivate),
+            ('/', KeyModifiers::NONE, InputEvent::SearchActivate),
+            ('?', KeyModifiers::NONE, InputEvent::ToggleHelp),
+        ]
+    }
+
+    #[test]
+    fn normal_mode_resolves_every_bound_printable_to_its_action() {
+        for (c, mods, expected) in bound_printables() {
+            assert_eq!(
+                from_key(key(KeyCode::Char(c), mods), &km(), InputMode::Normal),
+                Some(expected),
+                "key '{c}' in Normal mode"
+            );
+        }
+    }
+
+    #[test]
+    fn text_entry_mode_captures_every_bound_printable_as_search_char() {
+        for (c, mods, _) in bound_printables() {
+            assert_eq!(
+                from_key(key(KeyCode::Char(c), mods), &km(), InputMode::TextEntry),
+                Some(InputEvent::SearchChar(c)),
+                "key '{c}' in TextEntry mode must reach the search buffer"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_c_quits_in_both_modes() {
+        for mode in [InputMode::Normal, InputMode::TextEntry] {
+            assert_eq!(
+                from_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &km(), mode),
+                Some(InputEvent::Quit),
+                "Ctrl+C must remain the unconditional escape hatch in {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_keys_keep_their_meaning_in_text_entry() {
+        let cases = [
+            (KeyCode::Esc, KeyModifiers::NONE, InputEvent::Escape),
+            (KeyCode::Enter, KeyModifiers::NONE, InputEvent::Enter),
+            (KeyCode::Up, KeyModifiers::NONE, InputEvent::Up),
+            (KeyCode::Down, KeyModifiers::NONE, InputEvent::Down),
+            (KeyCode::Home, KeyModifiers::NONE, InputEvent::Home),
+            (KeyCode::End, KeyModifiers::NONE, InputEvent::End),
+            (KeyCode::PageUp, KeyModifiers::NONE, InputEvent::PageUp),
+            (KeyCode::PageDown, KeyModifiers::NONE, InputEvent::PageDown),
+            (
+                KeyCode::Backspace,
+                KeyModifiers::NONE,
+                InputEvent::SearchBackspace,
+            ),
+            (KeyCode::Tab, KeyModifiers::NONE, InputEvent::Tab),
+            (
+                KeyCode::Char('l'),
+                KeyModifiers::CONTROL,
+                InputEvent::CameraCenterSelection,
+            ),
+        ];
+        for (code, mods, expected) in cases {
+            assert_eq!(
+                from_key(key(code, mods), &km(), InputMode::TextEntry),
+                Some(expected),
+                "control key {code:?} must survive TextEntry mode"
+            );
+        }
+    }
+
+    #[test]
+    fn text_entry_mode_captures_unbound_printables_too() {
+        assert_eq!(
+            from_key(
+                key(KeyCode::Char('a'), KeyModifiers::NONE),
+                &km(),
+                InputMode::TextEntry
+            ),
+            Some(InputEvent::SearchChar('a'))
+        );
+        assert_eq!(
+            from_key(
+                key(KeyCode::Char('é'), KeyModifiers::NONE),
+                &km(),
+                InputMode::TextEntry
+            ),
+            Some(InputEvent::SearchChar('é'))
         );
     }
 }
