@@ -3363,6 +3363,42 @@ mod focus {
         assert!(app.thread_list.is_search_active());
     }
 
+    /// TUI-01 acceptance: `m`, `a`, `i`, `n` — where `i` is bound to
+    /// `ToggleObjectIds` and `n` to `NextPin`. Before this lot the filter
+    /// received only "ma".
+    #[test]
+    fn typing_main_during_search_selects_the_main_thread() {
+        let engine = StubEngine::with_threads(&["http-nio-8080", "main", "request-queue"]);
+        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        app.handle_input(InputEvent::SearchActivate);
+
+        for c in "main".chars() {
+            type_char(&mut app, c, KeyModifiers::NONE);
+        }
+
+        assert_eq!(app.thread_list.filter(), "main");
+        assert_eq!(app.thread_list.filtered_count(), 1);
+        assert!(
+            app.thread_list.selected_serial().is_some(),
+            "the only surviving thread must be selected"
+        );
+    }
+
+    /// The slash in a thread name must be typable (R1b).
+    #[test]
+    fn typing_a_slash_during_search_filters_instead_of_reactivating_search() {
+        let engine = StubEngine::with_threads(&["OkHttp https://api", "main"]);
+        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        app.handle_input(InputEvent::SearchActivate);
+
+        for c in "https://".chars() {
+            type_char(&mut app, c, KeyModifiers::NONE);
+        }
+
+        assert_eq!(app.thread_list.filter(), "https://");
+        assert_eq!(app.thread_list.filtered_count(), 1);
+    }
+
     #[test]
     fn handle_input_quit_returns_app_action_quit() {
         let engine = StubEngine::with_threads(&["main"]);
