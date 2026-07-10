@@ -1802,4 +1802,85 @@ mod truthful_pagination {
         assert!(page.has_more);
         assert!(log.snapshot().is_empty());
     }
+
+    /// D6: `limit == 0` is a valid request. It yields no entries, and `has_more`
+    /// answers the only question left: is anything at or past `offset`?
+    #[test]
+    fn limit_zero_yields_empty_page_with_offset_based_has_more() {
+        let total = 5usize;
+        let elements: Vec<u64> = (1..=total as u64).collect();
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_object_array(0xA, 0, 100, &elements)
+            .build();
+        let hfile = hfile_from_bytes(&bytes);
+
+        for offset in [0, 1, total - 1, total, total + 1] {
+            let page = get_page(&hfile, 0xA, PaginationContext::new(offset, 0, None)).unwrap();
+            assert!(page.entries.is_empty(), "offset {offset}");
+            assert_eq!(page.has_more, offset < total, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn offset_limit_matrix_never_reports_more_than_exists() {
+        let total = 5usize;
+        let elements: Vec<u64> = (1..=total as u64).collect();
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_object_array(0xA, 0, 100, &elements)
+            .build();
+        let hfile = hfile_from_bytes(&bytes);
+
+        for offset in [0, 1, total - 1, total, total + 1] {
+            for limit in [0, 1, total] {
+                let ctx = PaginationContext::new(offset, limit, None);
+                let page = get_page(&hfile, 0xA, ctx).unwrap();
+                let shown = offset.min(total) + page.entries.len();
+                assert_eq!(page.entries.len(), limit.min(total.saturating_sub(offset)));
+                assert_eq!(page.has_more, shown < total, "({offset}, {limit})");
+            }
+        }
+    }
+
+    #[test]
+    fn linked_list_limit_zero_matches_offset_predicate() {
+        let bytes = build_linked_list_fixture_sized(4, 4);
+        let hfile = hfile_from_bytes(&bytes);
+
+        for offset in [0usize, 1, 3, 4, 5] {
+            let page = get_page(&hfile, 0x100, PaginationContext::new(offset, 0, None)).unwrap();
+            assert!(page.entries.is_empty(), "offset {offset}");
+            assert_eq!(page.has_more, offset < 4, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn hash_map_limit_zero_matches_offset_predicate() {
+        let bytes = build_hash_map_fixture_sized(4, 4);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 0, None)).unwrap();
+        assert!(page.entries.is_empty());
+        assert!(page.has_more);
+    }
+
+    /// R6: a walk stopped by `max_iterations` has *not* exhausted the chain.
+    /// Declared 10, 20 real nodes: the walk is capped at 10 and must keep
+    /// `has_more` true while entries remain within the declared count.
+    #[test]
+    fn max_iterations_stop_is_not_exhaustion() {
+        let bytes = build_linked_list_fixture_sized(10, 20);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 5, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 5);
+        assert_eq!(page.total_count, 10);
+        assert!(page.has_more, "5 of 10 declared entries shown");
+        assert!(
+            log.snapshot().is_empty(),
+            "the chain is longer, not shorter"
+        );
+    }
 }
