@@ -2668,9 +2668,9 @@ impl<E: NavigationEngine> App<E> {
 /// Resolves which message the status bar shows this frame.
 ///
 /// A transient status (e.g. "Terminal too narrow") wins while its age is
-/// below `transient_ttl`; after it expires the latest session warning shows;
-/// a transient with no competing warning shows regardless of age. Returns
-/// `None` when neither source has a message.
+/// below `transient_ttl`; after it expires the latest session warning shows.
+/// A transient with no competing warning also self-expires after
+/// `transient_ttl`. Returns `None` when neither source has a message.
 ///
 /// # Parameters
 /// * `transient: Option<(&str, Duration)>` — the transient message and its age.
@@ -2689,7 +2689,13 @@ fn resolve_status_line(
                 Some(warn.to_string())
             }
         }
-        (Some((msg, _)), None) => Some(msg.to_string()),
+        (Some((msg, age)), None) => {
+            if age < transient_ttl {
+                Some(msg.to_string())
+            } else {
+                None
+            }
+        }
         (None, Some(warn)) => Some(warn.to_string()),
         (None, None) => None,
     }

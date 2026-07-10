@@ -2796,9 +2796,19 @@ mod status_line_priority {
     }
 
     #[test]
-    fn transient_shows_when_no_session_warning_even_if_old() {
+    fn transient_expires_after_ttl_when_no_session_warning() {
         let out = resolve_status_line(
             Some(("Pin context changed", Duration::from_secs(5))),
+            None,
+            Duration::from_secs(3),
+        );
+        assert_eq!(out.as_deref(), None);
+    }
+
+    #[test]
+    fn fresh_transient_shows_when_no_session_warning() {
+        let out = resolve_status_line(
+            Some(("Pin context changed", Duration::from_millis(500))),
             None,
             Duration::from_secs(3),
         );
