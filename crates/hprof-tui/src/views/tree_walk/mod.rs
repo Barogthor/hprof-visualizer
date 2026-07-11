@@ -3,12 +3,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hprof_engine::{EntryInfo, FieldInfo, VariableInfo};
+use hprof_engine::{EntryInfo, FieldInfo, FieldValue, VariableInfo, VariableValue};
 
 use crate::app::cursor_command::ChunkKind;
 use crate::favorites::HideKey;
 
-use super::stack_view::{CollectionChunks, ExpansionPhase, NavigationPath};
+use super::stack_view::{
+    ChunkState, CollectionChunks, CollectionId, EntryIdx, ExpansionPhase, FieldIdx, FrameId,
+    NavigationPath, NavigationPathBuilder, STATIC_FIELDS_RENDER_LIMIT, StaticFieldIdx, VarIdx,
+    compute_chunk_ranges,
+};
 use super::tree_render::TreeRoot;
 
 /// Maximum `NavigationPath` segment depth a walk will descend before
@@ -108,16 +112,662 @@ pub(crate) enum WalkMode<'a> {
 }
 
 /// THE traversal. Sole owner of ordering, cycles, depth, inert-node emission.
+///
+/// A faithful re-expression of `flat_items` + the nine `emit_*` cursor
+/// functions in `stack_view::state`. Emits one [`TreeNode`] per rendered row
+/// (including inert `NoFields` / `Loading` / `Overflow` / `ChunkHeader` /
+/// `NoLocals` rows) in exactly `flat_items` order.
 // Not called until Task 2.3 wires the cursor/render/metadata consumers onto
-// it. The body itself lands in Task 2.2. Remove this allow once 2.3 lands.
+// it. Remove this allow once 2.3 lands.
 #[allow(dead_code)]
 pub(crate) fn walk_tree(
-    _root: TreeRoot<'_>,
-    _data: &TreeData<'_>,
-    _mode: WalkMode<'_>,
-    _v: &mut impl TreeVisitor,
+    root: TreeRoot<'_>,
+    data: &TreeData<'_>,
+    mode: WalkMode<'_>,
+    v: &mut impl TreeVisitor,
 ) {
-    todo!("implemented in Task 2.2")
+    let ctx = WalkCtx { data, mode: &mode };
+    match root {
+        TreeRoot::Frame { vars, frame_id } => walk_frame(&ctx, vars, frame_id, v),
+        TreeRoot::Subtree { .. } => {
+            todo!("Subtree walk lands with the Snapshot/favorites consumer (Phase 3/4)")
+        }
+    }
+}
+
+/// Immutable walk context bundling the data caches and the mode policy so the
+/// per-kind helpers stay under the argument-count and line budgets.
+#[allow(dead_code)]
+struct WalkCtx<'a, 'b> {
+    data: &'b TreeData<'a>,
+    mode: &'b WalkMode<'a>,
+}
+
+/// Selects the cyclic-marker and recursion target for a field list. The
+/// divergence is load-bearing (contract rule 3): only `CollEntryObj` treats a
+/// cyclic ref as a navigable `Field`; the other contexts emit `Cyclic`.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum FieldCtx {
+    Plain,
+    Static,
+    CollEntryObj,
+    CollEntryStatic,
+}
+
+/// Selects the static-object-children walker used for `[static fields]` refs.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum StaticCtx {
+    Plain,
+    CollEntry,
+}
+
+/// The single phase resolver (contract rule 5), replacing the three legacy
+/// lookups. Live reads `expansion_phases[path]`; Snapshot maps
+/// `local_collapsed` + data presence, with `Loading` unreachable.
+#[allow(dead_code)]
+fn resolve_phase(ctx: &WalkCtx, path: &NavigationPath, object_id: u64) -> ExpansionPhase {
+    match ctx.mode {
+        WalkMode::Live {
+            expansion_phases, ..
+        } => expansion_phases
+            .get(path)
+            .cloned()
+            .unwrap_or(ExpansionPhase::Collapsed),
+        WalkMode::Snapshot {
+            local_collapsed, ..
+        } => {
+            if local_collapsed.contains(path) {
+                return ExpansionPhase::Collapsed;
+            }
+            let has_data = ctx.data.object_fields.contains_key(&object_id)
+                || ctx.data.collection_chunks.contains_key(&object_id);
+            if has_data {
+                ExpansionPhase::Expanded
+            } else {
+                ExpansionPhase::Collapsed
+            }
+        }
+    }
+}
+
+/// Whether the `[static fields]` section at `path` is expanded. Snapshot mode
+/// has no live section state, so it is always collapsed there.
+#[allow(dead_code)]
+fn static_expanded(ctx: &WalkCtx, path: &NavigationPath) -> bool {
+    match ctx.mode {
+        WalkMode::Live {
+            static_section_expanded,
+            ..
+        } => static_section_expanded.contains(path),
+        WalkMode::Snapshot { .. } => false,
+    }
+}
+
+#[allow(dead_code)]
+fn field_object_id(value: &FieldValue) -> Option<u64> {
+    match value {
+        FieldValue::ObjectRef { id, .. } => Some(*id),
+        _ => None,
+    }
+}
+
+/// Emits one node, deriving `depth` from the node's own path.
+#[allow(dead_code)]
+fn emit(
+    v: &mut impl TreeVisitor,
+    path: NavigationPath,
+    kind: NodeKind<'_>,
+    phase: ExpansionPhase,
+    object_id: Option<u64>,
+) {
+    let depth = path.segments().len();
+    let node = TreeNode {
+        path,
+        depth,
+        kind,
+        phase,
+        object_id,
+        hidden: false,
+    };
+    v.visit(&node);
+}
+
+/// Walks one expanded frame: the `Frame` row, then per-variable rows and
+/// subtrees (or the inert `NoLocals` row when the frame has no variables).
+#[allow(dead_code)]
+fn walk_frame<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    vars: &'a [VariableInfo],
+    frame_id: u64,
+    v: &mut impl TreeVisitor,
+) {
+    let frame_path = NavigationPathBuilder::frame_only(FrameId(frame_id));
+    let frame_node = NodeKind::Frame {
+        frame_id,
+        expanded: true,
+    };
+    emit(v, frame_path, frame_node, ExpansionPhase::Expanded, None);
+    if vars.is_empty() {
+        let var_path = NavigationPathBuilder::new(FrameId(frame_id), VarIdx(0)).build();
+        emit(
+            v,
+            var_path,
+            NodeKind::NoLocals,
+            ExpansionPhase::Collapsed,
+            None,
+        );
+        return;
+    }
+    for (vi, var) in vars.iter().enumerate() {
+        let var_path = NavigationPathBuilder::new(FrameId(frame_id), VarIdx(vi)).build();
+        let obj_id = match &var.value {
+            VariableValue::ObjectRef { id, .. } => Some(*id),
+            VariableValue::Null => None,
+        };
+        let phase = resolve_phase(ctx, &var_path, obj_id.unwrap_or(0));
+        emit(v, var_path.clone(), NodeKind::Var(var, vi), phase, obj_id);
+        match &var.value {
+            VariableValue::ObjectRef {
+                id,
+                entry_count: Some(_),
+                ..
+            } => walk_collection(ctx, &var_path, CollectionId(*id), v),
+            VariableValue::ObjectRef { id, .. } => {
+                let mut visited = HashSet::new();
+                walk_object_children(ctx, *id, var_path, &mut visited, v);
+            }
+            VariableValue::Null => {}
+        }
+    }
+}
+
+/// Ports `emit_object_children`: an expanded plain object's fields (index
+/// order), then its `[static fields]` section.
+#[allow(dead_code)]
+fn walk_object_children<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    object_id: u64,
+    parent_path: NavigationPath,
+    visited: &mut HashSet<u64>,
+    v: &mut impl TreeVisitor,
+) {
+    if parent_path.segments().len() >= MAX_TREE_PATH_SEGMENTS {
+        return;
+    }
+    match resolve_phase(ctx, &parent_path, object_id) {
+        ExpansionPhase::Collapsed | ExpansionPhase::Failed => {}
+        ExpansionPhase::Loading => {
+            emit(
+                v,
+                parent_path,
+                NodeKind::Loading,
+                ExpansionPhase::Loading,
+                Some(object_id),
+            );
+        }
+        ExpansionPhase::Expanded => {
+            visited.insert(object_id);
+            let fields = ctx.data.object_fields.get(&object_id);
+            if fields.map(|f| f.len()).unwrap_or(0) == 0 {
+                let no_fields = NavigationPathBuilder::extend(parent_path.clone())
+                    .field(FieldIdx(0))
+                    .build();
+                emit(
+                    v,
+                    no_fields,
+                    NodeKind::NoFields,
+                    ExpansionPhase::Expanded,
+                    None,
+                );
+            } else {
+                walk_fields(
+                    ctx,
+                    &parent_path,
+                    fields.unwrap(),
+                    visited,
+                    v,
+                    FieldCtx::Plain,
+                );
+            }
+            walk_static_rows(ctx, &parent_path, object_id, v, StaticCtx::Plain);
+            visited.remove(&object_id);
+        }
+    }
+}
+
+/// Shared field-list iteration. Handles the cyclic-marker divergence and the
+/// per-context recursion target (contract rule 3).
+#[allow(dead_code)]
+fn walk_fields<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    parent_path: &NavigationPath,
+    fields: &'a [FieldInfo],
+    visited: &mut HashSet<u64>,
+    v: &mut impl TreeVisitor,
+    fctx: FieldCtx,
+) {
+    for (idx, field) in fields.iter().enumerate() {
+        let child_path = NavigationPathBuilder::extend(parent_path.clone())
+            .field(FieldIdx(idx))
+            .build();
+        let child_id = field_object_id(&field.value);
+        let phase = resolve_phase(ctx, &child_path, child_id.unwrap_or(0));
+        let is_cyclic = child_id.is_some_and(|id| visited.contains(&id));
+        if is_cyclic && !matches!(fctx, FieldCtx::CollEntryObj) {
+            let object_id = child_id.unwrap();
+            emit(
+                v,
+                child_path,
+                NodeKind::Cyclic { object_id },
+                phase,
+                child_id,
+            );
+            continue;
+        }
+        emit(
+            v,
+            child_path.clone(),
+            NodeKind::Field(field, idx),
+            phase,
+            child_id,
+        );
+        if is_cyclic {
+            continue;
+        }
+        match &field.value {
+            FieldValue::ObjectRef {
+                id,
+                entry_count: Some(_),
+                ..
+            } => walk_collection(ctx, &child_path, CollectionId(*id), v),
+            FieldValue::ObjectRef { id, .. } => {
+                descend_field(ctx, *id, child_path, visited, v, fctx)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Recurses into a non-collection object-ref field per its `FieldCtx`.
+#[allow(dead_code)]
+fn descend_field<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    id: u64,
+    child_path: NavigationPath,
+    visited: &mut HashSet<u64>,
+    v: &mut impl TreeVisitor,
+    fctx: FieldCtx,
+) {
+    match fctx {
+        FieldCtx::Plain => walk_object_children(ctx, id, child_path, visited, v),
+        FieldCtx::Static => walk_static_object_children(ctx, child_path, id, visited, v),
+        FieldCtx::CollEntryObj => {
+            walk_collection_entry_obj_children(ctx, &child_path, id, visited, v)
+        }
+        FieldCtx::CollEntryStatic => {
+            walk_coll_entry_static_object_children(ctx, child_path, id, visited, v)
+        }
+    }
+}
+
+/// Ports `emit_static_object_children`: a static ref's expanded object
+/// (empty → inert `NoFields`, missing data → `Loading`). No static section.
+#[allow(dead_code)]
+fn walk_static_object_children<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    static_path: NavigationPath,
+    obj_id: u64,
+    visited: &mut HashSet<u64>,
+    v: &mut impl TreeVisitor,
+) {
+    if static_path.segments().len() >= MAX_TREE_PATH_SEGMENTS {
+        return;
+    }
+    match resolve_phase(ctx, &static_path, obj_id) {
+        ExpansionPhase::Collapsed | ExpansionPhase::Failed => {}
+        ExpansionPhase::Loading => {
+            emit(
+                v,
+                static_path,
+                NodeKind::Loading,
+                ExpansionPhase::Loading,
+                Some(obj_id),
+            );
+        }
+        ExpansionPhase::Expanded => match ctx.data.object_fields.get(&obj_id) {
+            None => emit(
+                v,
+                static_path,
+                NodeKind::Loading,
+                ExpansionPhase::Loading,
+                Some(obj_id),
+            ),
+            Some(fields) if fields.is_empty() => {
+                let no_fields = NavigationPathBuilder::extend(static_path)
+                    .field(FieldIdx(0))
+                    .build();
+                emit(
+                    v,
+                    no_fields,
+                    NodeKind::NoFields,
+                    ExpansionPhase::Expanded,
+                    None,
+                );
+            }
+            Some(fields) => {
+                visited.insert(obj_id);
+                walk_fields(ctx, &static_path, fields, visited, v, FieldCtx::Static);
+                visited.remove(&obj_id);
+            }
+        },
+    }
+}
+
+/// Ports `emit_collection_entry_obj_children`: an entry object's fields (with
+/// the navigable-cycle nuance), then its `[static fields]` section.
+#[allow(dead_code)]
+fn walk_collection_entry_obj_children<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    entry_path: &NavigationPath,
+    obj_id: u64,
+    visited: &mut HashSet<u64>,
+    v: &mut impl TreeVisitor,
+) {
+    if entry_path.segments().len() >= MAX_TREE_PATH_SEGMENTS {
+        return;
+    }
+    match resolve_phase(ctx, entry_path, obj_id) {
+        ExpansionPhase::Collapsed | ExpansionPhase::Failed => {}
+        ExpansionPhase::Loading => {
+            emit(
+                v,
+                entry_path.clone(),
+                NodeKind::Loading,
+                ExpansionPhase::Loading,
+                Some(obj_id),
+            );
+        }
+        ExpansionPhase::Expanded => {
+            match ctx.data.object_fields.get(&obj_id) {
+                None => emit(
+                    v,
+                    entry_path.clone(),
+                    NodeKind::Loading,
+                    ExpansionPhase::Loading,
+                    Some(obj_id),
+                ),
+                Some(fields) if fields.is_empty() => {
+                    let no_fields = NavigationPathBuilder::extend(entry_path.clone())
+                        .field(FieldIdx(0))
+                        .build();
+                    emit(
+                        v,
+                        no_fields,
+                        NodeKind::NoFields,
+                        ExpansionPhase::Expanded,
+                        None,
+                    );
+                }
+                Some(fields) => {
+                    visited.insert(obj_id);
+                    walk_fields(ctx, entry_path, fields, visited, v, FieldCtx::CollEntryObj);
+                    visited.remove(&obj_id);
+                }
+            }
+            walk_static_rows(ctx, entry_path, obj_id, v, StaticCtx::CollEntry);
+        }
+    }
+}
+
+/// Ports `emit_coll_entry_static_object_children`: like the static walker but
+/// an empty expanded object emits nothing (no inert `NoFields`).
+#[allow(dead_code)]
+fn walk_coll_entry_static_object_children<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    static_path: NavigationPath,
+    obj_id: u64,
+    visited: &mut HashSet<u64>,
+    v: &mut impl TreeVisitor,
+) {
+    if static_path.segments().len() >= MAX_TREE_PATH_SEGMENTS {
+        return;
+    }
+    match resolve_phase(ctx, &static_path, obj_id) {
+        ExpansionPhase::Collapsed | ExpansionPhase::Failed => {}
+        ExpansionPhase::Loading => {
+            emit(
+                v,
+                static_path,
+                NodeKind::Loading,
+                ExpansionPhase::Loading,
+                Some(obj_id),
+            );
+        }
+        ExpansionPhase::Expanded => match ctx.data.object_fields.get(&obj_id) {
+            None => emit(
+                v,
+                static_path,
+                NodeKind::Loading,
+                ExpansionPhase::Loading,
+                Some(obj_id),
+            ),
+            Some(fields) if fields.is_empty() => {}
+            Some(fields) => {
+                visited.insert(obj_id);
+                walk_fields(
+                    ctx,
+                    &static_path,
+                    fields,
+                    visited,
+                    v,
+                    FieldCtx::CollEntryStatic,
+                );
+                visited.remove(&obj_id);
+            }
+        },
+    }
+}
+
+/// Ports `emit_static_rows` / `emit_collection_entry_static_rows`: the
+/// `[static fields]` header, its (bounded) fields, and the overflow marker.
+#[allow(dead_code)]
+fn walk_static_rows<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    parent_path: &NavigationPath,
+    object_id: u64,
+    v: &mut impl TreeVisitor,
+    sctx: StaticCtx,
+) {
+    let Some(static_fields) = ctx.data.object_static_fields.get(&object_id) else {
+        return;
+    };
+    if static_fields.is_empty() {
+        return;
+    }
+    let expanded = static_expanded(ctx, parent_path);
+    let header_phase = if expanded {
+        ExpansionPhase::Expanded
+    } else {
+        ExpansionPhase::Collapsed
+    };
+    emit(
+        v,
+        parent_path.clone(),
+        NodeKind::StaticHeader,
+        header_phase.clone(),
+        Some(object_id),
+    );
+    if !expanded {
+        return;
+    }
+    let shown = static_fields.len().min(STATIC_FIELDS_RENDER_LIMIT);
+    for (si, field) in static_fields.iter().take(shown).enumerate() {
+        let static_path = NavigationPathBuilder::extend(parent_path.clone())
+            .static_field(StaticFieldIdx(si))
+            .build();
+        let sid = field_object_id(&field.value);
+        let phase = resolve_phase(ctx, &static_path, sid.unwrap_or(0));
+        emit(
+            v,
+            static_path.clone(),
+            NodeKind::Static(field, si),
+            phase,
+            sid,
+        );
+        walk_static_field_ref(ctx, &field.value, static_path, v, sctx);
+    }
+    if static_fields.len() > STATIC_FIELDS_RENDER_LIMIT {
+        let hidden = static_fields.len() - STATIC_FIELDS_RENDER_LIMIT;
+        emit(
+            v,
+            parent_path.clone(),
+            NodeKind::Overflow { hidden },
+            header_phase,
+            Some(object_id),
+        );
+    }
+}
+
+/// Descends a `[static fields]` object-ref, dispatching on the static context.
+#[allow(dead_code)]
+fn walk_static_field_ref<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    value: &FieldValue,
+    static_path: NavigationPath,
+    v: &mut impl TreeVisitor,
+    sctx: StaticCtx,
+) {
+    match value {
+        FieldValue::ObjectRef {
+            id,
+            entry_count: Some(_),
+            ..
+        } => walk_collection(ctx, &static_path, CollectionId(*id), v),
+        FieldValue::ObjectRef { id, .. } => {
+            let mut visited = HashSet::new();
+            match sctx {
+                StaticCtx::Plain => {
+                    walk_static_object_children(ctx, static_path, *id, &mut visited, v)
+                }
+                StaticCtx::CollEntry => {
+                    walk_coll_entry_static_object_children(ctx, static_path, *id, &mut visited, v)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Ports `emit_collection_children`: gates on the parent phase and loaded
+/// chunks before descending, with a fresh collection-cycle set.
+#[allow(dead_code)]
+fn walk_collection<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    parent_path: &NavigationPath,
+    collection_id: CollectionId,
+    v: &mut impl TreeVisitor,
+) {
+    if resolve_phase(ctx, parent_path, collection_id.0) != ExpansionPhase::Expanded {
+        return;
+    }
+    let Some(cc) = ctx.data.collection_chunks.get(&collection_id.0) else {
+        return;
+    };
+    let mut visited_collections = HashSet::new();
+    walk_collection_inner(
+        ctx,
+        parent_path,
+        collection_id,
+        cc,
+        &mut visited_collections,
+        v,
+    );
+}
+
+/// Ports `emit_collection_children_inner`: eager-page entries, then each chunk
+/// section header and its loaded entries. Path-length and collection-cycle
+/// guarded.
+#[allow(dead_code)]
+fn walk_collection_inner<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    parent_path: &NavigationPath,
+    collection_id: CollectionId,
+    cc: &'a CollectionChunks,
+    visited_collections: &mut HashSet<u64>,
+    v: &mut impl TreeVisitor,
+) {
+    if parent_path.segments().len() >= MAX_TREE_PATH_SEGMENTS {
+        return;
+    }
+    if !visited_collections.insert(collection_id.0) {
+        return;
+    }
+    if let Some(page) = &cc.eager_page {
+        for entry in &page.entries {
+            walk_collection_entry(ctx, parent_path, collection_id, entry, v);
+        }
+    }
+    for (offset, limit) in compute_chunk_ranges(cc.total_count) {
+        let chunk_path = NavigationPathBuilder::extend(parent_path.clone())
+            .collection_entry(collection_id, EntryIdx(offset))
+            .build();
+        let state = chunk_kind(cc, offset);
+        let header = NodeKind::ChunkHeader {
+            offset,
+            limit,
+            state,
+        };
+        emit(v, chunk_path, header, ExpansionPhase::Collapsed, None);
+        if let Some(ChunkState::Loaded(page)) = cc.chunk_pages.get(&offset) {
+            for entry in &page.entries {
+                walk_collection_entry(ctx, parent_path, collection_id, entry, v);
+            }
+        }
+    }
+    visited_collections.remove(&collection_id.0);
+}
+
+#[allow(dead_code)]
+fn chunk_kind(cc: &CollectionChunks, offset: usize) -> ChunkKind {
+    match cc.chunk_pages.get(&offset) {
+        Some(ChunkState::Loaded(_)) => ChunkKind::Loaded,
+        Some(ChunkState::Loading) => ChunkKind::Loading,
+        _ => ChunkKind::Collapsed,
+    }
+}
+
+/// Ports `emit_collection_entry_cursor`: the entry row, then either a nested
+/// collection (distinct id) or the entry object's subtree.
+#[allow(dead_code)]
+fn walk_collection_entry<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    parent_path: &NavigationPath,
+    collection_id: CollectionId,
+    entry: &'a EntryInfo,
+    v: &mut impl TreeVisitor,
+) {
+    let entry_path = NavigationPathBuilder::extend(parent_path.clone())
+        .collection_entry(collection_id, EntryIdx(entry.index))
+        .build();
+    let eid = field_object_id(&entry.value);
+    let phase = resolve_phase(ctx, &entry_path, eid.unwrap_or(0));
+    emit(v, entry_path.clone(), NodeKind::Entry(entry), phase, eid);
+    if let FieldValue::ObjectRef {
+        id,
+        entry_count: Some(_),
+        ..
+    } = &entry.value
+        && *id != collection_id.0
+    {
+        walk_collection(ctx, &entry_path, CollectionId(*id), v);
+        return;
+    }
+    if let FieldValue::ObjectRef { id, .. } = &entry.value {
+        let mut visited = HashSet::new();
+        walk_collection_entry_obj_children(ctx, &entry_path, *id, &mut visited, v);
+    }
 }
 
 #[cfg(test)]
