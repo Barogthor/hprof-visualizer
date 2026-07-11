@@ -84,37 +84,13 @@ pub(super) fn extract_linked_list(
     raw: &RawInstance,
     ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
-    let offset = ctx.offset;
-    let limit = ctx.limit;
-    let collection_id = ctx.collection_id;
-    let warnings = ctx.warnings;
-    let degraded = ctx.degraded;
+    let (offset, limit, collection_id) = (ctx.offset, ctx.limit, ctx.collection_id);
+    let (warnings, degraded) = (ctx.warnings, ctx.degraded);
     let mut skip_index = ctx.skip_index;
     let fields = decode_fields(raw, accessor);
-
     let total = extract_int(&fields, "size").map(|v| v.max(0) as u64)?;
-    let mut node_id = extract_obj_ref_id(&fields, "first").unwrap_or(0);
-
-    // Determine start position via skip-index checkpoint
-    let mut checkpoint_index: usize = 0;
-    if let Some(si) = skip_index.as_deref()
-        && offset > 0
-        && let Some((ci, cp)) = si.nearest_before(offset)
-    {
-        match cp {
-            SkipCheckpoint::LinkedListNode { node_id: cp_node } => {
-                node_id = *cp_node;
-                checkpoint_index = ci;
-            }
-            _ => {
-                dbg_log!(
-                    "mismatched checkpoint variant \
-                     in extract_linked_list"
-                );
-                return None;
-            }
-        }
-    }
+    let first = extract_obj_ref_id(&fields, "first").unwrap_or(0);
+    let (node_id, checkpoint_index) = resolve_list_start(skip_index.as_deref(), offset, first)?;
 
     let adjusted_offset = offset - checkpoint_index;
     let max_entries = (total as usize).saturating_sub(checkpoint_index);
@@ -161,18 +137,7 @@ pub(super) fn extract_linked_list(
     let total_reported = resolve_total_count(exhausted, observed, total, collection_id, warnings);
 
     let window_start = adjusted_offset.min(seen);
-    let obj_ids: Vec<u64> = items
-        .iter()
-        .filter_map(|fv| match fv {
-            FieldValue::ObjectRef { id, .. } if *id != 0 => Some(*id),
-            _ => None,
-        })
-        .filter(|id| !accessor.contains_offset(id))
-        .collect();
-    if !obj_ids.is_empty() {
-        let batch = accessor.batch_find_instances(&obj_ids);
-        accessor.insert_offset_batch(&batch.offsets);
-    }
+    preresolve_list_items(accessor, &items);
 
     let page_offset = checkpoint_index + window_start;
     let entries: Vec<EntryInfo> = items
@@ -192,6 +157,56 @@ pub(super) fn extract_linked_list(
         offset: page_offset,
         has_more: !exhausted && (actual_end as u64) < total_reported,
     })
+}
+
+/// Resolves the walk's starting node from the skip-index checkpoint.
+///
+/// Returns `(start_node_id, checkpoint_index)`, defaulting to `(first, 0)` when
+/// no usable checkpoint applies, or `None` when the nearest checkpoint is the
+/// wrong variant (the caller must abort the page).
+fn resolve_list_start(
+    skip_index: Option<&SkipIndex>,
+    offset: usize,
+    first: u64,
+) -> Option<(u64, usize)> {
+    let mut node_id = first;
+    let mut checkpoint_index = 0;
+    if let Some(si) = skip_index
+        && offset > 0
+        && let Some((ci, cp)) = si.nearest_before(offset)
+    {
+        match cp {
+            SkipCheckpoint::LinkedListNode { node_id: cp_node } => {
+                node_id = *cp_node;
+                checkpoint_index = ci;
+            }
+            _ => {
+                dbg_log!(
+                    "mismatched checkpoint variant \
+                     in extract_linked_list"
+                );
+                return None;
+            }
+        }
+    }
+    Some((node_id, checkpoint_index))
+}
+
+/// Batch pre-resolves uncached object-ref item IDs so downstream per-entry
+/// lookups hit the offset cache.
+fn preresolve_list_items(accessor: &dyn HprofAccessor, items: &[FieldValue]) {
+    let obj_ids: Vec<u64> = items
+        .iter()
+        .filter_map(|fv| match fv {
+            FieldValue::ObjectRef { id, .. } if *id != 0 => Some(*id),
+            _ => None,
+        })
+        .filter(|id| !accessor.contains_offset(id))
+        .collect();
+    if !obj_ids.is_empty() {
+        let batch = accessor.batch_find_instances(&obj_ids);
+        accessor.insert_offset_batch(&batch.offsets);
+    }
 }
 
 /// D3: a resumed walk hit a cycle. Clear the stale checkpoints, record the
@@ -222,6 +237,10 @@ fn degrade_and_rewalk_list(
     ctx.collection_id = collection_id;
     let ctx = match warnings {
         Some(w) => ctx.with_warnings(w),
+        None => ctx,
+    };
+    let ctx = match degraded {
+        Some(reg) => ctx.with_degraded(reg),
         None => ctx,
     };
     extract_linked_list(accessor, raw, ctx)

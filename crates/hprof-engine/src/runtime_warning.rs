@@ -152,7 +152,12 @@ pub(crate) struct DegradedRegistry {
 
 impl DegradedRegistry {
     /// Marks `id` degraded. Returns `true` the first time `id` is added (so the
-    /// caller emits the warning once); `false` if already present or at capacity.
+    /// caller emits the warning once); `false` if already present.
+    ///
+    /// At capacity (`len() >= MAX_DEGRADED`), returns `false` WITHOUT recording
+    /// `id`: it is not remembered, so `contains` reports `false` for it, and a
+    /// distinct degraded collection past the 1024th in one session is
+    /// re-detected and re-degraded on every visit, never warned about.
     pub(crate) fn mark(&self, id: u64) -> bool {
         let mut set = self.inner.lock_or_recover();
         if set.contains(&id) {

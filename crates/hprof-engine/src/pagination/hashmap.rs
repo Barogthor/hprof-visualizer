@@ -419,5 +419,9 @@ fn degrade_and_rewalk_map(
         Some(w) => ctx.with_warnings(w),
         None => ctx,
     };
+    let ctx = match walk.degraded {
+        Some(reg) => ctx.with_degraded(reg),
+        None => ctx,
+    };
     extract_hash_map(accessor, raw, map_kind, ctx)
 }
