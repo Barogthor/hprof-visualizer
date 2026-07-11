@@ -90,12 +90,13 @@ impl Engine {
         let (budget, detect_warn) = config.effective_budget();
         let counter = Arc::new(crate::cache::MemoryCounter::new(budget));
         let skeleton = Self::seed_counter(&counter, &hfile, &thread_cache);
+        let skip_indexes = skip_index_cache::SkipIndexCache::new(Arc::clone(&counter));
         let engine = Self {
             hfile,
             thread_cache,
             memory_counter: counter,
             object_cache: crate::cache::ObjectCache::new(),
-            skip_indexes: skip_index_cache::SkipIndexCache::new(),
+            skip_indexes,
             walkers: Mutex::new(StdHashMap::new()),
             string_cache: Mutex::new(FxHashMap::default()),
             runtime_warnings: crate::runtime_warning::RuntimeWarningLog::default(),
@@ -132,12 +133,13 @@ impl Engine {
         let (budget, detect_warn) = config.effective_budget();
         let counter = Arc::new(crate::cache::MemoryCounter::new(budget));
         let skeleton = Self::seed_counter(&counter, &hfile, &thread_cache);
+        let skip_indexes = skip_index_cache::SkipIndexCache::new(Arc::clone(&counter));
         let engine = Self {
             hfile,
             thread_cache,
             memory_counter: counter,
             object_cache: crate::cache::ObjectCache::new(),
-            skip_indexes: skip_index_cache::SkipIndexCache::new(),
+            skip_indexes,
             walkers: Mutex::new(StdHashMap::new()),
             string_cache: Mutex::new(FxHashMap::default()),
             runtime_warnings: crate::runtime_warning::RuntimeWarningLog::default(),

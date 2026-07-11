@@ -33,9 +33,6 @@ impl ObjectInspector for Engine {
             if let Some(freed) = self.object_cache.evict_lru() {
                 let current = self.memory_counter.current();
                 self.memory_counter.subtract(freed.min(current));
-                // Evict oldest skip-index entry to
-                // reclaim memory.
-                self.skip_indexes.pop_lru();
                 if self.memory_usage_ratio() < EVICTION_TARGET {
                     break;
                 }

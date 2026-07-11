@@ -113,6 +113,14 @@ impl SkipIndex {
     }
 }
 
+impl hprof_api::MemorySize for SkipIndex {
+    /// Heap footprint: the struct plus the checkpoint vector's capacity.
+    fn memory_size(&self) -> usize {
+        std::mem::size_of::<SkipIndex>()
+            + self.checkpoints.capacity() * std::mem::size_of::<SkipCheckpoint>()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +247,15 @@ mod tests {
         c.record(0, SkipCheckpoint::LinkedListNode { node_id: 9 });
         a.merge_from(c);
         assert_eq!(a.nearest_before(4).map(|(i, _)| i), Some(3));
+    }
+
+    #[test]
+    fn memory_size_grows_with_checkpoints() {
+        use hprof_api::MemorySize;
+        let mut si = SkipIndex::new(3);
+        let base = si.memory_size();
+        si.record(0, SkipCheckpoint::LinkedListNode { node_id: 1 });
+        si.record(3, SkipCheckpoint::LinkedListNode { node_id: 2 });
+        assert!(si.memory_size() > base);
     }
 }

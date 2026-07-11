@@ -2374,37 +2374,86 @@ mod lru_eviction_tests {
         );
     }
 
+    /// Builds an engine over a `n`-node LinkedList (collection id `0x100`,
+    /// node ids `0x200..0x200+n`) with the given memory budget.
+    fn linked_list_engine(n: usize, budget: u64) -> Engine {
+        use crate::pagination::tests::skip_index_integration::build_linked_list_n;
+        let bytes = build_linked_list_n(n);
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        let config = EngineConfig {
+            budget_bytes: Some(budget),
+        };
+        Engine::from_file(tmp.path(), &config).unwrap()
+    }
+
+    /// Builds an engine over a `n`-entry HashMap (collection id `0x100`, node
+    /// ids `0x200..0x200+n`) with the given memory budget.
+    fn hashmap_engine(n: usize, budget: u64) -> Engine {
+        use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+        let bytes = build_hashmap_n(n, 0.0);
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        let config = EngineConfig {
+            budget_bytes: Some(budget),
+        };
+        Engine::from_file(tmp.path(), &config).unwrap()
+    }
+
+    /// ENG-10: object-cache eviction (triggered by expanding many node
+    /// objects under a tight budget) must not touch the skip-index cache —
+    /// the two caches are decoupled. The collection's skip-index must stay
+    /// present and usable (a subsequent page still resolves correctly)
+    /// across the eviction pressure. Covers both collection kinds, since
+    /// LinkedList/HashMap symmetry is a recurring trap in this crate.
+    fn assert_object_eviction_does_not_drop_skip_index(engine: &Engine, n: usize) {
+        // A deep page read creates and populates the collection's skip-index.
+        let page_before = engine
+            .get_page(0x100, n / 2, 5)
+            .expect("deep page must resolve");
+        assert_eq!(
+            engine.skip_index_count(),
+            1,
+            "a deep page read must create exactly one skip-index"
+        );
+
+        // Force object-cache eviction pressure: expand every node object under
+        // a tight budget, crossing EVICTION_TRIGGER on each insert.
+        for i in 0..n as u64 {
+            let node_id = 0x200 + i;
+            engine
+                .expand_object(node_id)
+                .expect("node object must expand");
+        }
+
+        assert_eq!(
+            engine.skip_index_count(),
+            1,
+            "object-cache eviction must not drop the collection's skip-index (ENG-10)"
+        );
+
+        // The index is still usable: the same page still resolves identically.
+        let page_after = engine
+            .get_page(0x100, n / 2, 5)
+            .expect("page must still resolve after object-cache eviction");
+        assert_eq!(page_before.entries.len(), page_after.entries.len());
+        for (before, after) in page_before.entries.iter().zip(page_after.entries.iter()) {
+            assert_eq!(before.value, after.value);
+        }
+    }
+
     #[test]
-    fn expand_object_evicts_skip_indexes_under_memory_pressure() {
-        let engine = engine_two_objects(1);
+    fn expand_object_does_not_evict_skip_index_linked_list() {
+        let engine = linked_list_engine(60, 1);
+        assert_object_eviction_does_not_drop_skip_index(&engine, 60);
+    }
 
-        // Seed the cache with two entries, marked complete so their presence
-        // can be checked later via `is_complete` (a lookup that never creates
-        // an entry as a side effect, unlike `checkout`).
-        engine.skip_indexes.checkout(0xAAA);
-        engine.skip_indexes.mark_complete(0xAAA);
-        engine.skip_indexes.checkout(0xBBB);
-        engine.skip_indexes.mark_complete(0xBBB);
-        // Touch AAA so BBB becomes LRU (checkout's internal lookup promotes).
-        engine.skip_indexes.checkout(0xAAA);
-
-        let before = engine.skip_index_count();
-        assert_eq!(before, 2);
-
-        // Triggers memory pressure and eviction path.
-        engine.expand_object(0xAAA).expect("expand must succeed");
-
-        let after = engine.skip_index_count();
-        assert_eq!(after, 1, "exactly one skip-index should be evicted");
-
-        assert!(
-            engine.skip_indexes.is_complete(0xAAA),
-            "most recently used skip-index must be retained"
-        );
-        assert!(
-            !engine.skip_indexes.is_complete(0xBBB),
-            "least recently used skip-index must be evicted first"
-        );
+    #[test]
+    fn expand_object_does_not_evict_skip_index_hashmap() {
+        let engine = hashmap_engine(60, 1);
+        assert_object_eviction_does_not_drop_skip_index(&engine, 60);
     }
 }
 
