@@ -178,6 +178,9 @@ impl MemorySize for FrameInfo {
 
 impl MemorySize for VariableInfo {
     fn memory_size(&self) -> usize {
+        // Invariant: `FieldValue::memory_size() >= size_of::<FieldValue>()` (its impl opens
+        // with `size_of::<Self>()`), so subtracting the inline `FieldValue` already counted in
+        // `size_of::<Self>()` avoids double-counting and never underflows this `usize`.
         std::mem::size_of::<Self>() + self.value.memory_size() - std::mem::size_of::<FieldValue>()
     }
 }
@@ -198,6 +201,7 @@ impl MemorySize for FieldValue {
 
 impl MemorySize for FieldInfo {
     fn memory_size(&self) -> usize {
+        // See FieldValue invariant above: subtraction removes the inline value, never underflows.
         std::mem::size_of::<Self>() + self.name.capacity() + self.value.memory_size()
             - std::mem::size_of::<FieldValue>()
     }
@@ -205,6 +209,8 @@ impl MemorySize for FieldInfo {
 
 impl MemorySize for EntryInfo {
     fn memory_size(&self) -> usize {
+        // `key`/`value` uphold the FieldValue invariant above (each >= size_of::<FieldValue>());
+        // subtracting the inline FieldValue twice avoids double-counting, never underflows.
         std::mem::size_of::<Self>()
             + self
                 .key
@@ -217,6 +223,8 @@ impl MemorySize for EntryInfo {
 
 impl MemorySize for CollectionPage {
     fn memory_size(&self) -> usize {
+        // `EntryInfo::memory_size() >= size_of::<EntryInfo>()` (opens with size_of::<Self>()),
+        // so removing the inline EntryInfo per entry never underflows.
         std::mem::size_of::<Self>()
             + self.entries.capacity() * std::mem::size_of::<EntryInfo>()
             + self
