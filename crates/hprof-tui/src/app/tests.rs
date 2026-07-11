@@ -1917,7 +1917,7 @@ mod collection_paging {
         app.handle_input(InputEvent::Enter); // open coll, spawns walker(888)
         drain(&mut app, &spawner);
 
-        app.handle_input(InputEvent::Left); // collapse → LeftCmd::CollapseCollection(888)
+        app.handle_input(InputEvent::Left); // collapse → NodeCommand::CollapseCollection(888)
 
         assert_eq!(
             app.engine.cancel_walker_calls(),
