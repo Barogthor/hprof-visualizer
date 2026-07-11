@@ -3,6 +3,7 @@
 //! `App` owns the navigation engine and all UI state. `run_tui` sets up
 //! the terminal and drives the 16ms event loop (60 fps target, NFR4).
 
+mod cursor_command;
 mod spawner;
 
 use std::{
