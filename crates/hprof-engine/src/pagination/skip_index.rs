@@ -27,6 +27,7 @@ pub(crate) enum SkipCheckpoint {
 /// traversal. On subsequent page requests, the walk resumes
 /// from the nearest checkpoint instead of scanning from the
 /// beginning.
+#[derive(Clone)]
 pub(crate) struct SkipIndex {
     /// Interval between checkpoints (default 100).
     interval: usize,
@@ -99,6 +100,16 @@ impl SkipIndex {
     pub(crate) fn clear(&mut self) {
         self.checkpoints.clear();
         self.complete = false;
+    }
+
+    /// Merges `other` into `self`, keeping whichever checkpoint list is longer
+    /// (both are prefixes of the same deterministic sequence) and ORing the
+    /// complete flag. Used to reconcile a walked clone with the cached entry.
+    pub(crate) fn merge_from(&mut self, other: SkipIndex) {
+        if other.checkpoints.len() > self.checkpoints.len() {
+            self.checkpoints = other.checkpoints;
+        }
+        self.complete |= other.complete;
     }
 }
 
@@ -210,5 +221,23 @@ mod tests {
         si.clear();
         assert!(si.nearest_before(0).is_none());
         assert!(!si.is_complete());
+    }
+
+    #[test]
+    fn merge_from_keeps_longer_and_ors_complete() {
+        let mut a = SkipIndex::new(3);
+        a.record(0, SkipCheckpoint::LinkedListNode { node_id: 1 });
+        let mut b = SkipIndex::new(3);
+        b.record(0, SkipCheckpoint::LinkedListNode { node_id: 1 });
+        b.record(3, SkipCheckpoint::LinkedListNode { node_id: 2 });
+        b.mark_complete();
+        a.merge_from(b);
+        assert_eq!(a.nearest_before(4).map(|(i, _)| i), Some(3));
+        assert!(a.is_complete());
+        // A shorter merge does not shrink.
+        let mut c = SkipIndex::new(3);
+        c.record(0, SkipCheckpoint::LinkedListNode { node_id: 9 });
+        a.merge_from(c);
+        assert_eq!(a.nearest_before(4).map(|(i, _)| i), Some(3));
     }
 }

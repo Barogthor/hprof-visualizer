@@ -66,27 +66,15 @@ impl Engine {
         // Walker checkpoints may be dropped by record()
         // if an on-demand walk already extended the
         // skip-index further. This is expected.
-        let mut guard = self.skip_indexes.lock_or_recover();
         for msg in &messages {
             match msg {
                 crate::pagination::WalkMessage::Batch { checkpoints } => {
-                    if guard.get_mut(&collection_id).is_none() {
-                        guard.put(
-                            collection_id,
-                            crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
-                        );
-                    }
-                    if let Some(si) = guard.get_mut(&collection_id) {
-                        for (idx, cp) in checkpoints {
-                            si.record(*idx, cp.clone());
-                        }
-                    }
+                    self.skip_indexes
+                        .apply_checkpoints(collection_id, checkpoints);
                 }
                 crate::pagination::WalkMessage::Complete => {
-                    if let Some(si) = guard.get_mut(&collection_id) {
-                        si.mark_complete();
-                    }
-                    dbg_log!("walker completed for 0x{:X}", collection_id,);
+                    self.skip_indexes.mark_complete(collection_id);
+                    dbg_log!("walker completed for 0x{:X}", collection_id);
                 }
             }
         }
@@ -112,13 +100,8 @@ impl Engine {
         }
 
         // Already complete: skip re-walk
-        {
-            let mut si_guard = self.skip_indexes.lock_or_recover();
-            if let Some(si) = si_guard.get(&collection_id)
-                && si.is_complete()
-            {
-                return;
-            }
+        if self.skip_indexes.is_complete(collection_id) {
+            return;
         }
 
         // Cap reached
@@ -181,23 +164,26 @@ impl CollectionBrowser for Engine {
         // additive and record() is idempotent.
         self.drain_walker(collection_id);
 
-        // Phase 2: existing pagination (acquires
-        // skip_indexes lock independently)
-        let mut guard = self.skip_indexes.lock_or_recover();
-        if offset > 0 && guard.get_mut(&collection_id).is_none() {
-            guard.put(
-                collection_id,
-                crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
-            );
-        }
-        let si = guard.get_mut(&collection_id);
-        crate::pagination::get_page(
+        // Check out a private clone so the global lock is not held during the
+        // walk (ENG-16). offset == 0 never needs a skip-index.
+        let mut work = if offset > 0 {
+            Some(self.skip_indexes.checkout(collection_id))
+        } else {
+            None
+        };
+
+        let page = crate::pagination::get_page(
             self,
             collection_id,
-            crate::pagination::PaginationContext::new(offset, limit, si)
+            crate::pagination::PaginationContext::new(offset, limit, work.as_mut())
                 .with_warnings(&self.runtime_warnings)
                 .with_degraded(&self.degraded),
-        )
+        );
+
+        if let Some(updated) = work {
+            self.skip_indexes.merge_back(collection_id, updated);
+        }
+        page
     }
 
     fn drain_walkers(&self) {

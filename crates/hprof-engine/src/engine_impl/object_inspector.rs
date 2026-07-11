@@ -3,7 +3,6 @@
 use crate::cache::lru::{EVICTION_TARGET, EVICTION_TRIGGER};
 use crate::engine::{EngineMetrics, FieldInfo, ObjectInspector};
 use crate::hprof_accessor::HprofAccessor;
-use crate::mutex_ext::MutexExt;
 use crate::resolvers::extract_obj_ref_id;
 
 use super::Engine;
@@ -36,9 +35,7 @@ impl ObjectInspector for Engine {
                 self.memory_counter.subtract(freed.min(current));
                 // Evict oldest skip-index entry to
                 // reclaim memory.
-                let mut si_guard = self.skip_indexes.lock_or_recover();
-                si_guard.pop_lru();
-                drop(si_guard);
+                self.skip_indexes.pop_lru();
                 if self.memory_usage_ratio() < EVICTION_TARGET {
                     break;
                 }

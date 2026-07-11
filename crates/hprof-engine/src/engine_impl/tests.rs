@@ -2378,37 +2378,31 @@ mod lru_eviction_tests {
     fn expand_object_evicts_skip_indexes_under_memory_pressure() {
         let engine = engine_two_objects(1);
 
-        // Seed skip-index map with multiple entries.
-        {
-            let mut guard = engine.skip_indexes.lock_or_recover();
-            guard.put(
-                0xAAA,
-                crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
-            );
-            guard.put(
-                0xBBB,
-                crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
-            );
-            // Touch AAA so BBB becomes LRU.
-            let _ = guard.get(&0xAAA);
-        }
+        // Seed the cache with two entries, marked complete so their presence
+        // can be checked later via `is_complete` (a lookup that never creates
+        // an entry as a side effect, unlike `checkout`).
+        engine.skip_indexes.checkout(0xAAA);
+        engine.skip_indexes.mark_complete(0xAAA);
+        engine.skip_indexes.checkout(0xBBB);
+        engine.skip_indexes.mark_complete(0xBBB);
+        // Touch AAA so BBB becomes LRU (checkout's internal lookup promotes).
+        engine.skip_indexes.checkout(0xAAA);
 
-        let before = engine.skip_indexes.lock_or_recover().len();
+        let before = engine.skip_index_count();
         assert_eq!(before, 2);
 
         // Triggers memory pressure and eviction path.
         engine.expand_object(0xAAA).expect("expand must succeed");
 
-        let after = engine.skip_indexes.lock_or_recover().len();
+        let after = engine.skip_index_count();
         assert_eq!(after, 1, "exactly one skip-index should be evicted");
 
-        let mut guard = engine.skip_indexes.lock_or_recover();
         assert!(
-            guard.get(&0xAAA).is_some(),
+            engine.skip_indexes.is_complete(0xAAA),
             "most recently used skip-index must be retained"
         );
         assert!(
-            guard.get(&0xBBB).is_none(),
+            !engine.skip_indexes.is_complete(0xBBB),
             "least recently used skip-index must be evicted first"
         );
     }
@@ -2992,4 +2986,67 @@ fn no_bare_file_accessor_bypass_in_engine_impl() {
         offenders.is_empty(),
         "bare-file accessor bypass(es) remain: {offenders:?}"
     );
+}
+
+// -- ENG-16 (Task 3): checkout/merge-back symmetry regression --
+
+/// A deep page forces a `checkout`/`merge_back` cycle on the skip-index cache
+/// (D4.3's clone-out-walk-merge-back topology). Both LinkedList and HashMap
+/// extractors must still paginate identically to a single from-head walk, and
+/// the cache must never accumulate more than one entry per collection id.
+mod skip_index_checkout_merge_symmetry {
+    use super::*;
+    use crate::engine::CollectionBrowser;
+    use crate::pagination::tests::skip_index_integration::{build_hashmap_n, build_linked_list_n};
+
+    fn engine_from_bytes(bytes: Vec<u8>) -> Engine {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap()
+    }
+
+    /// Builds the ground truth (offset 0, full length — never touches the
+    /// skip-index cache since `offset == 0`), then requests a deep page, an
+    /// earlier page, and a tail page, each forcing a checkout/merge-back
+    /// cycle. Every page must match the ground-truth slice, and the cache
+    /// must hold exactly one entry for the collection throughout.
+    fn assert_checkout_merge_symmetry(bytes: Vec<u8>, n: usize) {
+        let engine = engine_from_bytes(bytes);
+
+        let full = engine.get_page(0x100, 0, n).expect("full page");
+        assert_eq!(
+            full.entries.len(),
+            n,
+            "ground truth must cover the whole chain"
+        );
+        assert_eq!(
+            engine.skip_index_count(),
+            0,
+            "offset 0 must not touch the cache"
+        );
+
+        let deep = engine.get_page(0x100, 220, 10).expect("deep page");
+        assert_eq!(engine.skip_index_count(), 1);
+        assert_eq!(deep.entries.as_slice(), &full.entries[220..230]);
+
+        let earlier = engine.get_page(0x100, 50, 10).expect("earlier page");
+        assert_eq!(engine.skip_index_count(), 1, "no duplicate cache entry");
+        assert_eq!(earlier.entries.as_slice(), &full.entries[50..60]);
+
+        let tail = engine.get_page(0x100, 240, 10).expect("tail page");
+        assert_eq!(engine.skip_index_count(), 1);
+        assert_eq!(tail.entries.as_slice(), &full.entries[240..250]);
+        assert!(!tail.has_more);
+    }
+
+    #[test]
+    fn linked_list_deep_page_stable_across_checkout_merge_cycles() {
+        assert_checkout_merge_symmetry(build_linked_list_n(250), 250);
+    }
+
+    #[test]
+    fn hashmap_deep_page_stable_across_checkout_merge_cycles() {
+        assert_checkout_merge_symmetry(build_hashmap_n(250, 0.0), 250);
+    }
 }

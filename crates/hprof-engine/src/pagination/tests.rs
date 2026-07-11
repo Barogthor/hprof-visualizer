@@ -1140,7 +1140,7 @@ pub(crate) mod skip_index_integration {
     ///
     /// Node IDs: 0x200, 0x201, …, 0x200 + (n-1).
     /// Item IDs: 0x10, 0x11, …
-    pub(super) fn build_linked_list_n(n: usize) -> Vec<u8> {
+    pub(crate) fn build_linked_list_n(n: usize) -> Vec<u8> {
         let id_size: u32 = 8;
         let str_size = 10u64;
         let str_first = 11u64;

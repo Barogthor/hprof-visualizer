@@ -23,7 +23,7 @@ use hashmap::MapKind;
 pub(crate) use background_walker::{
     MAX_WALKERS, WalkMessage, WalkerHandle, walk_collection_background,
 };
-pub(crate) use skip_index::{SKIP_INTERVAL, SkipIndex};
+pub(crate) use skip_index::{SKIP_INTERVAL, SkipCheckpoint, SkipIndex};
 
 /// Groups common pagination parameters to reduce
 /// function argument count.

@@ -20,12 +20,12 @@ pub(crate) use object_metadata::{
 mod collection_browser;
 mod metrics;
 mod object_inspector;
+mod skip_index_cache;
 mod thread_nav;
 
 use std::collections::HashMap as StdHashMap;
 use std::sync::Mutex;
 
-use lru::LruCache;
 use rustc_hash::FxHashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -54,7 +54,7 @@ pub struct Engine {
     pub(super) object_cache: crate::cache::ObjectCache,
     /// Skip-indexes for variable-size collection pagination.
     /// Lazily created when `offset > 0` is requested.
-    pub(super) skip_indexes: Mutex<LruCache<u64, crate::pagination::SkipIndex>>,
+    pub(super) skip_indexes: skip_index_cache::SkipIndexCache,
     /// Active background walkers keyed by collection ID.
     pub(super) walkers: Mutex<StdHashMap<u64, crate::pagination::WalkerHandle>>,
     /// On-demand cache for resolved hprof string refs.
@@ -95,7 +95,7 @@ impl Engine {
             thread_cache,
             memory_counter: counter,
             object_cache: crate::cache::ObjectCache::new(),
-            skip_indexes: Mutex::new(LruCache::unbounded()),
+            skip_indexes: skip_index_cache::SkipIndexCache::new(),
             walkers: Mutex::new(StdHashMap::new()),
             string_cache: Mutex::new(FxHashMap::default()),
             runtime_warnings: crate::runtime_warning::RuntimeWarningLog::default(),
@@ -137,7 +137,7 @@ impl Engine {
             thread_cache,
             memory_counter: counter,
             object_cache: crate::cache::ObjectCache::new(),
-            skip_indexes: Mutex::new(LruCache::unbounded()),
+            skip_indexes: skip_index_cache::SkipIndexCache::new(),
             walkers: Mutex::new(StdHashMap::new()),
             string_cache: Mutex::new(FxHashMap::default()),
             runtime_warnings: crate::runtime_warning::RuntimeWarningLog::default(),
@@ -447,10 +447,7 @@ impl HprofAccessor for Engine {
 #[cfg(test)]
 impl Engine {
     pub(crate) fn skip_index_count(&self) -> usize {
-        self.skip_indexes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.skip_indexes.len()
     }
 }
 
