@@ -1897,7 +1897,7 @@ mod collection_paging {
             other => panic!("expected At cursor, got {other:?}"),
         };
 
-        app.handle_input(InputEvent::Right); // triggers RightCmd::StartCollection
+        app.handle_input(InputEvent::Right); // Right on collection field → StartCollection command
 
         assert_eq!(
             app.engine.spawn_walker_calls().len(),
