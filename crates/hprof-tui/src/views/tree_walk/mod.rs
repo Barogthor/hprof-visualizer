@@ -17,15 +17,13 @@ use super::tree_render::TreeRoot;
 
 /// Maximum `NavigationPath` segment depth a walk will descend before
 /// truncating. The single depth home for the unified walker (TUI-19 fix).
-// Unread until `walk_tree`'s body (Task 2.2) replaces the four hardcoded
-// `18` guards. Remove this allow once that lands.
-#[allow(dead_code)]
 pub(crate) const MAX_TREE_PATH_SEGMENTS: usize = 18;
 
 /// A single visited node. One node == one rendered line == one cursor ==
 /// one metadata entry. All info the three consumers need is here.
-// Fields are set but never read outside this scaffold's own test until the
-// render/cursor/metadata consumers are wired in Task 2.3.
+// The cursor consumer ([`CursorCollector`]) reads only `path` + `kind`; the
+// remaining fields (`depth`, `phase`, `object_id`, `hidden`) feed the render
+// and metadata consumers landing in Phase 3/4. Drop this allow then.
 #[allow(dead_code)]
 pub(crate) struct TreeNode<'a> {
     /// Semantic identity of the row. Owned (cloned per node) — a deliberate
@@ -44,8 +42,10 @@ pub(crate) struct TreeNode<'a> {
 
 /// What a visited node IS. Inert variants (`NoFields`, `Cyclic`, `Loading`,
 /// `Overflow`, `ChunkHeader`) MUST be emitted — that is the TUI-18 fix.
-// Most variants are only constructed once `walk_tree`'s body (Task 2.2) and
-// the consumer migrations (Task 2.3) land. Remove this allow once that lands.
+// The cursor consumer matches by variant tag, so the payload fields
+// (`Frame`/`Var`/`Field`/`Static`/`Entry`/`Cyclic`/`Overflow`/`ChunkHeader`
+// data) plus the walker-unemitted `NoFrames` are read by the render/metadata
+// consumers landing in Phase 3/4. Drop this allow then.
 #[allow(dead_code)]
 pub(crate) enum NodeKind<'a> {
     Frame {
@@ -75,17 +75,14 @@ pub(crate) enum NodeKind<'a> {
 }
 
 /// Receives one callback per visited node, in traversal order.
-// `visit` is only called from this scaffold's own test until `walk_tree`
-// (Task 2.2) and its call sites (Task 2.3) land. Remove this allow then.
-#[allow(dead_code)]
 pub(crate) trait TreeVisitor {
     fn visit(&mut self, node: &TreeNode<'_>);
 }
 
 /// Immutable inputs to the walk. Borrowed from `ExpansionRegistry` (Live)
 /// or a `PinnedSnapshot` (Snapshot).
-// Never constructed until `walk_tree`'s call sites (Task 2.3) build it from
-// `ExpansionRegistry` / `PinnedSnapshot`. Remove this allow once that lands.
+// `object_errors` is read by the render consumer (Phase 3) to surface failed
+// expansions; the cursor consumer never inspects it. Drop this allow then.
 #[allow(dead_code)]
 pub(crate) struct TreeData<'a> {
     pub object_fields: &'a HashMap<u64, Vec<FieldInfo>>,
@@ -96,8 +93,8 @@ pub(crate) struct TreeData<'a> {
 
 /// Mode-specific policy. Live drives the stack view; Snapshot the favorites
 /// panel (frozen: no live phases, has hidden/collapse).
-// Never constructed until `walk_tree`'s call sites (Task 2.3) pass Live or
-// Snapshot policy in. Remove this allow once that lands.
+// The Live variant drives the cursor consumer; `Snapshot` is constructed by
+// the favorites/render consumer landing in Phase 3/4. Drop this allow then.
 #[allow(dead_code)]
 pub(crate) enum WalkMode<'a> {
     Live {
@@ -117,9 +114,6 @@ pub(crate) enum WalkMode<'a> {
 /// functions in `stack_view::state`. Emits one [`TreeNode`] per rendered row
 /// (including inert `NoFields` / `Loading` / `Overflow` / `ChunkHeader` /
 /// `NoLocals` rows) in exactly `flat_items` order.
-// Not called until Task 2.3 wires the cursor/render/metadata consumers onto
-// it. Remove this allow once 2.3 lands.
-#[allow(dead_code)]
 pub(crate) fn walk_tree(
     root: TreeRoot<'_>,
     data: &TreeData<'_>,
@@ -137,7 +131,6 @@ pub(crate) fn walk_tree(
 
 /// Immutable walk context bundling the data caches and the mode policy so the
 /// per-kind helpers stay under the argument-count and line budgets.
-#[allow(dead_code)]
 struct WalkCtx<'a, 'b> {
     data: &'b TreeData<'a>,
     mode: &'b WalkMode<'a>,
@@ -146,7 +139,6 @@ struct WalkCtx<'a, 'b> {
 /// Selects the cyclic-marker and recursion target for a field list. The
 /// divergence is load-bearing (contract rule 3): only `CollEntryObj` treats a
 /// cyclic ref as a navigable `Field`; the other contexts emit `Cyclic`.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 enum FieldCtx {
     Plain,
@@ -156,7 +148,6 @@ enum FieldCtx {
 }
 
 /// Selects the static-object-children walker used for `[static fields]` refs.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 enum StaticCtx {
     Plain,
@@ -166,7 +157,6 @@ enum StaticCtx {
 /// The single phase resolver (contract rule 5), replacing the three legacy
 /// lookups. Live reads `expansion_phases[path]`; Snapshot maps
 /// `local_collapsed` + data presence, with `Loading` unreachable.
-#[allow(dead_code)]
 fn resolve_phase(ctx: &WalkCtx, path: &NavigationPath, object_id: u64) -> ExpansionPhase {
     match ctx.mode {
         WalkMode::Live {
@@ -194,7 +184,6 @@ fn resolve_phase(ctx: &WalkCtx, path: &NavigationPath, object_id: u64) -> Expans
 
 /// Whether the `[static fields]` section at `path` is expanded. Snapshot mode
 /// has no live section state, so it is always collapsed there.
-#[allow(dead_code)]
 fn static_expanded(ctx: &WalkCtx, path: &NavigationPath) -> bool {
     match ctx.mode {
         WalkMode::Live {
@@ -205,7 +194,6 @@ fn static_expanded(ctx: &WalkCtx, path: &NavigationPath) -> bool {
     }
 }
 
-#[allow(dead_code)]
 fn field_object_id(value: &FieldValue) -> Option<u64> {
     match value {
         FieldValue::ObjectRef { id, .. } => Some(*id),
@@ -214,7 +202,6 @@ fn field_object_id(value: &FieldValue) -> Option<u64> {
 }
 
 /// Emits one node, deriving `depth` from the node's own path.
-#[allow(dead_code)]
 fn emit(
     v: &mut impl TreeVisitor,
     path: NavigationPath,
@@ -236,7 +223,6 @@ fn emit(
 
 /// Walks one expanded frame: the `Frame` row, then per-variable rows and
 /// subtrees (or the inert `NoLocals` row when the frame has no variables).
-#[allow(dead_code)]
 fn walk_frame<'a>(
     ctx: &WalkCtx<'a, '_>,
     vars: &'a [VariableInfo],
@@ -285,7 +271,6 @@ fn walk_frame<'a>(
 
 /// Ports `emit_object_children`: an expanded plain object's fields (index
 /// order), then its `[static fields]` section.
-#[allow(dead_code)]
 fn walk_object_children<'a>(
     ctx: &WalkCtx<'a, '_>,
     object_id: u64,
@@ -339,7 +324,6 @@ fn walk_object_children<'a>(
 
 /// Shared field-list iteration. Handles the cyclic-marker divergence and the
 /// per-context recursion target (contract rule 3).
-#[allow(dead_code)]
 fn walk_fields<'a>(
     ctx: &WalkCtx<'a, '_>,
     parent_path: &NavigationPath,
@@ -391,7 +375,6 @@ fn walk_fields<'a>(
 }
 
 /// Recurses into a non-collection object-ref field per its `FieldCtx`.
-#[allow(dead_code)]
 fn descend_field<'a>(
     ctx: &WalkCtx<'a, '_>,
     id: u64,
@@ -414,7 +397,6 @@ fn descend_field<'a>(
 
 /// Ports `emit_static_object_children`: a static ref's expanded object
 /// (empty → inert `NoFields`, missing data → `Loading`). No static section.
-#[allow(dead_code)]
 fn walk_static_object_children<'a>(
     ctx: &WalkCtx<'a, '_>,
     static_path: NavigationPath,
@@ -467,7 +449,6 @@ fn walk_static_object_children<'a>(
 
 /// Ports `emit_collection_entry_obj_children`: an entry object's fields (with
 /// the navigable-cycle nuance), then its `[static fields]` section.
-#[allow(dead_code)]
 fn walk_collection_entry_obj_children<'a>(
     ctx: &WalkCtx<'a, '_>,
     entry_path: &NavigationPath,
@@ -523,7 +504,6 @@ fn walk_collection_entry_obj_children<'a>(
 
 /// Ports `emit_coll_entry_static_object_children`: like the static walker but
 /// an empty expanded object emits nothing (no inert `NoFields`).
-#[allow(dead_code)]
 fn walk_coll_entry_static_object_children<'a>(
     ctx: &WalkCtx<'a, '_>,
     static_path: NavigationPath,
@@ -572,7 +552,6 @@ fn walk_coll_entry_static_object_children<'a>(
 
 /// Ports `emit_static_rows` / `emit_collection_entry_static_rows`: the
 /// `[static fields]` header, its (bounded) fields, and the overflow marker.
-#[allow(dead_code)]
 fn walk_static_rows<'a>(
     ctx: &WalkCtx<'a, '_>,
     parent_path: &NavigationPath,
@@ -631,7 +610,6 @@ fn walk_static_rows<'a>(
 }
 
 /// Descends a `[static fields]` object-ref, dispatching on the static context.
-#[allow(dead_code)]
 fn walk_static_field_ref<'a>(
     ctx: &WalkCtx<'a, '_>,
     value: &FieldValue,
@@ -662,7 +640,6 @@ fn walk_static_field_ref<'a>(
 
 /// Ports `emit_collection_children`: gates on the parent phase and loaded
 /// chunks before descending, with a fresh collection-cycle set.
-#[allow(dead_code)]
 fn walk_collection<'a>(
     ctx: &WalkCtx<'a, '_>,
     parent_path: &NavigationPath,
@@ -689,7 +666,6 @@ fn walk_collection<'a>(
 /// Ports `emit_collection_children_inner`: eager-page entries, then each chunk
 /// section header and its loaded entries. Path-length and collection-cycle
 /// guarded.
-#[allow(dead_code)]
 fn walk_collection_inner<'a>(
     ctx: &WalkCtx<'a, '_>,
     parent_path: &NavigationPath,
@@ -729,7 +705,6 @@ fn walk_collection_inner<'a>(
     visited_collections.remove(&collection_id.0);
 }
 
-#[allow(dead_code)]
 fn chunk_kind(cc: &CollectionChunks, offset: usize) -> ChunkKind {
     match cc.chunk_pages.get(&offset) {
         Some(ChunkState::Loaded(_)) => ChunkKind::Loaded,
@@ -740,7 +715,6 @@ fn chunk_kind(cc: &CollectionChunks, offset: usize) -> ChunkKind {
 
 /// Ports `emit_collection_entry_cursor`: the entry row, then either a nested
 /// collection (distinct id) or the entry object's subtree.
-#[allow(dead_code)]
 fn walk_collection_entry<'a>(
     ctx: &WalkCtx<'a, '_>,
     parent_path: &NavigationPath,
@@ -769,6 +743,9 @@ fn walk_collection_entry<'a>(
         walk_collection_entry_obj_children(ctx, &entry_path, *id, &mut visited, v);
     }
 }
+
+mod cursor_collector;
+pub(crate) use cursor_collector::CursorCollector;
 
 #[cfg(test)]
 mod tests;

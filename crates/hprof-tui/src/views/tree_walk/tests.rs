@@ -424,7 +424,54 @@ fn st_coll_entry_self_ref() -> (StackState, Vec<VariableInfo>, u64, bool) {
     (state, vars, 10, true)
 }
 
+/// A paginated collection (>100 entries) with one `ChunkState::Loaded` page.
+/// Pins the chunk branch: the eager entry, a `ChunkHeader`, then the loaded
+/// chunk's entry — the last shape on which `walk_tree` and the legacy `emit_*`
+/// can be differentially diffed before `emit_*` is deleted.
+fn st_chunk_pagination() -> (StackState, Vec<VariableInfo>, u64, bool) {
+    let coll_id = 700u64;
+    let vars = vec![make_coll_var(0, coll_id, 150)];
+    let mut state = StackState::new(vec![make_frame(10)]);
+    state.toggle_expand(10, vars.clone());
+    let var_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
+    state
+        .expansion
+        .expansion_phases
+        .insert(var_path, ExpansionPhase::Expanded);
+    let entry = |index: usize| hprof_engine::EntryInfo {
+        index,
+        key: None,
+        value: FieldValue::ObjectRef {
+            id: 800 + index as u64,
+            class_name: "Node".to_string(),
+            entry_count: None,
+            inline_value: None,
+        },
+    };
+    let page = |index: usize, offset: usize| CollectionPage {
+        entries: vec![entry(index)],
+        total_count: 150,
+        offset,
+        has_more: false,
+    };
+    let mut chunk_pages = std::collections::HashMap::new();
+    chunk_pages.insert(100usize, ChunkState::Loaded(page(100, 100)));
+    let cc = CollectionChunks {
+        total_count: 150,
+        eager_page: Some(page(0, 0)),
+        chunk_pages,
+    };
+    state.expansion.collection_chunks.insert(coll_id, cc);
+    (state, vars, 10, true)
+}
+
 // === Tests ===
+
+#[test]
+fn walk_matches_flat_chunk_pagination() {
+    let (s, v, f, e) = st_chunk_pagination();
+    assert_aligned(&s, &v, f, e);
+}
 
 #[test]
 fn walk_matches_flat_collapsed() {

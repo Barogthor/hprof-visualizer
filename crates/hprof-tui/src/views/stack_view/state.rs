@@ -14,9 +14,12 @@ use crate::views::cursor::CursorState;
 use super::expansion::ExpansionRegistry;
 use super::format::{collect_descendants, compute_chunk_ranges, format_frame_label};
 use super::types::{
-    ChunkOffset, ChunkState, CollectionChunks, CollectionId, EntryIdx, ExpansionPhase, FieldIdx,
-    FrameId, NavigationPath, NavigationPathBuilder, PathSegment, RenderCursor,
-    STATIC_FIELDS_RENDER_LIMIT, StaticFieldIdx, VarIdx,
+    ChunkState, CollectionChunks, ExpansionPhase, FrameId, NavigationPath, NavigationPathBuilder,
+    PathSegment, RenderCursor,
+};
+use crate::views::tree_render::TreeRoot;
+use crate::views::tree_walk::{
+    CursorCollector, NodeKind, TreeData, TreeNode, TreeVisitor, WalkMode, walk_tree,
 };
 
 /// Target for batch expansion via `c`.
@@ -1473,485 +1476,45 @@ impl StackState {
         *self.nav.list_state_mut().offset_mut() = offset;
     }
 
-    // === flat_items() and emit_* ===
+    // === flat_items() ===
 
     /// Flattened ordered list of cursors matching the rendered list items.
+    ///
+    /// Runs the unified [`walk_tree`] over each expanded frame and maps every
+    /// visited node to one [`RenderCursor`] via [`CursorCollector`]. Collapsed
+    /// frames carry no subtree, so the bare `Frame` row is emitted directly by
+    /// visiting a collapsed frame node (the same division of labour the outer
+    /// loop used before the walker landed).
     pub(crate) fn flat_items(&self) -> Vec<RenderCursor> {
-        let mut out = Vec::new();
+        let data = TreeData {
+            object_fields: &self.expansion.object_fields,
+            object_static_fields: &self.expansion.object_static_fields,
+            collection_chunks: &self.expansion.collection_chunks,
+            object_errors: &self.expansion.object_errors,
+        };
+        let mut collector = CursorCollector::new();
         for frame in &self.frames {
-            let fid = FrameId(frame.frame_id);
-            let frame_path = NavigationPathBuilder::frame_only(fid);
-            out.push(RenderCursor::At(frame_path.clone()));
             if self.expanded.contains(&frame.frame_id) {
                 let empty = vec![];
                 let vars = self.vars.get(&frame.frame_id).unwrap_or(&empty);
-                if vars.is_empty() {
-                    let var_path = NavigationPathBuilder::new(fid, VarIdx(0)).build();
-                    out.push(RenderCursor::At(var_path));
-                } else {
-                    for (vi, var) in vars.iter().enumerate() {
-                        let var_path = NavigationPathBuilder::new(fid, VarIdx(vi)).build();
-                        out.push(RenderCursor::At(var_path.clone()));
-                        if let VariableValue::ObjectRef {
-                            id: object_id,
-                            entry_count,
-                            ..
-                        } = &var.value
-                        {
-                            if entry_count.is_some() {
-                                // Gate on expansion_phases AND collection_chunks.
-                                let phase = self
-                                    .expansion
-                                    .expansion_phases
-                                    .get(&var_path)
-                                    .cloned()
-                                    .unwrap_or(ExpansionPhase::Collapsed);
-                                if phase == ExpansionPhase::Expanded
-                                    && let Some(cc) =
-                                        self.expansion.collection_chunks.get(object_id)
-                                {
-                                    let mut vis = HashSet::new();
-                                    self.emit_collection_children_inner(
-                                        &var_path,
-                                        CollectionId(*object_id),
-                                        cc,
-                                        &mut out,
-                                        &mut vis,
-                                    );
-                                }
-                                continue;
-                            }
-                            let mut visited = HashSet::new();
-                            self.emit_object_children(*object_id, var_path, &mut visited, &mut out);
-                        }
-                    }
-                }
+                let mode = WalkMode::Live {
+                    expansion_phases: &self.expansion.expansion_phases,
+                    static_section_expanded: &self.expansion.static_section_expanded,
+                };
+                let root = TreeRoot::Frame {
+                    vars,
+                    frame_id: frame.frame_id,
+                };
+                walk_tree(root, &data, mode, &mut collector);
+            } else {
+                collector.visit(&collapsed_frame_node(frame.frame_id));
             }
         }
+        let mut out = collector.into_items();
         if out.is_empty() {
             out.push(RenderCursor::NoFrames);
         }
         out
-    }
-
-    /// Emits cursor nodes for the children of `object_id`.
-    fn emit_object_children(
-        &self,
-        object_id: u64,
-        parent_path: NavigationPath,
-        visited: &mut HashSet<u64>,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        if parent_path.segments().len() >= 18 {
-            return;
-        }
-        match self.expansion_state_for_path(&parent_path) {
-            ExpansionPhase::Collapsed => {}
-            ExpansionPhase::Loading => {
-                out.push(RenderCursor::LoadingNode(parent_path));
-            }
-            ExpansionPhase::Expanded => {
-                visited.insert(object_id);
-                let fields = self.expansion.object_fields.get(&object_id);
-                let field_count = fields.map(|f| f.len()).unwrap_or(0);
-                if field_count == 0 {
-                    let no_fields = NavigationPathBuilder::extend(parent_path.clone())
-                        .field(FieldIdx(0))
-                        .build();
-                    out.push(RenderCursor::InfoRow(no_fields));
-                } else {
-                    let field_list = fields.unwrap();
-                    for (idx, field) in field_list.iter().enumerate() {
-                        let child_path = NavigationPathBuilder::extend(parent_path.clone())
-                            .field(FieldIdx(idx))
-                            .build();
-                        if let FieldValue::ObjectRef { id, .. } = field.value
-                            && visited.contains(&id)
-                        {
-                            out.push(RenderCursor::CyclicNode(child_path));
-                            continue;
-                        }
-                        out.push(RenderCursor::At(child_path.clone()));
-                        if let FieldValue::ObjectRef {
-                            id,
-                            entry_count: Some(_),
-                            ..
-                        } = field.value
-                        {
-                            self.emit_collection_children(&child_path, CollectionId(id), out);
-                            continue;
-                        }
-                        if let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.emit_object_children(id, child_path, visited, out);
-                        }
-                    }
-                }
-                self.emit_static_rows(&parent_path, object_id, out);
-                visited.remove(&object_id);
-            }
-            ExpansionPhase::Failed => {}
-        }
-    }
-
-    fn emit_static_rows(
-        &self,
-        parent_path: &NavigationPath,
-        object_id: u64,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        let Some(static_fields) = self.expansion.object_static_fields.get(&object_id) else {
-            return;
-        };
-        if static_fields.is_empty() {
-            return;
-        }
-        out.push(RenderCursor::SectionHeader(parent_path.clone()));
-        if !self.expansion.is_static_section_expanded(parent_path) {
-            return;
-        }
-        let shown = static_fields.len().min(STATIC_FIELDS_RENDER_LIMIT);
-        for (si, field) in static_fields.iter().take(shown).enumerate() {
-            let static_path = NavigationPathBuilder::extend(parent_path.clone())
-                .static_field(StaticFieldIdx(si))
-                .build();
-            out.push(RenderCursor::At(static_path.clone()));
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(_),
-                ..
-            } = field.value
-            {
-                self.emit_collection_children(&static_path, CollectionId(id), out);
-                continue;
-            }
-            if let FieldValue::ObjectRef { id, .. } = field.value {
-                let mut visited = HashSet::new();
-                self.emit_static_object_children(&static_path, id, &mut visited, out);
-            }
-        }
-        if static_fields.len() > STATIC_FIELDS_RENDER_LIMIT {
-            out.push(RenderCursor::OverflowRow(parent_path.clone()));
-        }
-    }
-
-    fn emit_static_object_children(
-        &self,
-        static_field_path: &NavigationPath,
-        obj_id: u64,
-        visited: &mut HashSet<u64>,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        if static_field_path.segments().len() >= 18 {
-            return;
-        }
-        match self.expansion_state_for_path(static_field_path) {
-            ExpansionPhase::Collapsed => {}
-            ExpansionPhase::Loading => {
-                out.push(RenderCursor::LoadingNode(static_field_path.clone()));
-            }
-            ExpansionPhase::Failed => {}
-            ExpansionPhase::Expanded => match self.expansion.object_fields.get(&obj_id) {
-                None => {
-                    out.push(RenderCursor::LoadingNode(static_field_path.clone()));
-                }
-                Some(field_list) if field_list.is_empty() => {
-                    let no_fields = NavigationPathBuilder::extend(static_field_path.clone())
-                        .field(FieldIdx(0))
-                        .build();
-                    out.push(RenderCursor::InfoRow(no_fields));
-                }
-                Some(field_list) => {
-                    visited.insert(obj_id);
-                    for (idx, field) in field_list.iter().enumerate() {
-                        let child_path = NavigationPathBuilder::extend(static_field_path.clone())
-                            .field(FieldIdx(idx))
-                            .build();
-                        if let FieldValue::ObjectRef { id, .. } = field.value
-                            && visited.contains(&id)
-                        {
-                            out.push(RenderCursor::CyclicNode(child_path));
-                            continue;
-                        }
-                        out.push(RenderCursor::At(child_path.clone()));
-                        if let FieldValue::ObjectRef {
-                            id,
-                            entry_count: Some(_),
-                            ..
-                        } = field.value
-                        {
-                            self.emit_collection_children(&child_path, CollectionId(id), out);
-                            continue;
-                        }
-                        if let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.emit_static_object_children(&child_path, id, visited, out);
-                        }
-                    }
-                    visited.remove(&obj_id);
-                }
-            },
-        }
-    }
-
-    /// Emits cursors for collection entries and chunk sections.
-    ///
-    /// Gates on `expansion_phases` for `parent_path` AND `collection_chunks`.
-    ///
-    /// `parent_path` is the row that owns the collection (a Var or Field row).
-    /// Only emits if `expansion_phases[parent_path] == Expanded` AND chunks are loaded.
-    fn emit_collection_children(
-        &self,
-        parent_path: &NavigationPath,
-        collection_id: CollectionId,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        let phase = self
-            .expansion
-            .expansion_phases
-            .get(parent_path)
-            .cloned()
-            .unwrap_or(ExpansionPhase::Collapsed);
-        if phase != ExpansionPhase::Expanded {
-            return;
-        }
-        let Some(cc) = self.expansion.collection_chunks.get(&collection_id.0) else {
-            return;
-        };
-        let mut vis = HashSet::new();
-        self.emit_collection_children_inner(parent_path, collection_id, cc, out, &mut vis);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_collection_children_inner(
-        &self,
-        parent_path: &NavigationPath,
-        collection_id: CollectionId,
-        cc: &CollectionChunks,
-        out: &mut Vec<RenderCursor>,
-        visited_collections: &mut HashSet<u64>,
-    ) {
-        if parent_path.segments().len() >= 18 {
-            return;
-        }
-        if !visited_collections.insert(collection_id.0) {
-            return;
-        }
-        if let Some(page) = &cc.eager_page {
-            for entry in &page.entries {
-                self.emit_collection_entry_cursor(parent_path, collection_id, entry, out);
-            }
-        }
-        let ranges = compute_chunk_ranges(cc.total_count);
-        for (offset, _) in &ranges {
-            let chunk_path = NavigationPathBuilder::extend(parent_path.clone())
-                .collection_entry(collection_id, EntryIdx(*offset))
-                .build();
-            out.push(RenderCursor::ChunkSection(chunk_path, ChunkOffset(*offset)));
-            if let Some(ChunkState::Loaded(page)) = cc.chunk_pages.get(offset) {
-                for entry in &page.entries {
-                    self.emit_collection_entry_cursor(parent_path, collection_id, entry, out);
-                }
-            }
-        }
-        visited_collections.remove(&collection_id.0);
-    }
-
-    fn emit_collection_entry_cursor(
-        &self,
-        parent_path: &NavigationPath,
-        collection_id: CollectionId,
-        entry: &hprof_engine::EntryInfo,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        let entry_path = NavigationPathBuilder::extend(parent_path.clone())
-            .collection_entry(collection_id, EntryIdx(entry.index))
-            .build();
-        out.push(RenderCursor::At(entry_path.clone()));
-
-        if let FieldValue::ObjectRef {
-            id,
-            entry_count: Some(_),
-            ..
-        } = &entry.value
-            && *id != collection_id.0
-        {
-            self.emit_collection_children(&entry_path, CollectionId(*id), out);
-            return;
-        }
-
-        if let FieldValue::ObjectRef { id, .. } = &entry.value {
-            let mut visited = HashSet::new();
-            self.emit_collection_entry_obj_children(&entry_path, *id, &mut visited, out);
-        }
-    }
-
-    fn emit_collection_entry_obj_children(
-        &self,
-        entry_path: &NavigationPath,
-        obj_id: u64,
-        visited: &mut HashSet<u64>,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        if entry_path.segments().len() >= 18 {
-            return;
-        }
-        match self.expansion_state_for_path(entry_path) {
-            ExpansionPhase::Collapsed => {}
-            ExpansionPhase::Loading => {
-                out.push(RenderCursor::LoadingNode(entry_path.clone()));
-            }
-            ExpansionPhase::Failed => {}
-            ExpansionPhase::Expanded => {
-                match self.expansion.object_fields.get(&obj_id) {
-                    None => {
-                        out.push(RenderCursor::LoadingNode(entry_path.clone()));
-                    }
-                    Some(field_list) if field_list.is_empty() => {
-                        let no_fields = NavigationPathBuilder::extend(entry_path.clone())
-                            .field(FieldIdx(0))
-                            .build();
-                        out.push(RenderCursor::InfoRow(no_fields));
-                    }
-                    Some(field_list) => {
-                        visited.insert(obj_id);
-                        for (idx, field) in field_list.iter().enumerate() {
-                            let child_path = NavigationPathBuilder::extend(entry_path.clone())
-                                .field(FieldIdx(idx))
-                                .build();
-                            // Cyclic refs emitted as At (non-recursive)
-                            // so they remain navigable; cycle detection
-                            // is in the accessor.
-                            let is_cyclic = matches!(
-                                field.value,
-                                FieldValue::ObjectRef { id, .. }
-                                if visited.contains(&id)
-                            );
-                            out.push(RenderCursor::At(child_path.clone()));
-                            if is_cyclic {
-                                continue;
-                            }
-                            if let FieldValue::ObjectRef {
-                                id,
-                                entry_count: Some(_),
-                                ..
-                            } = field.value
-                            {
-                                self.emit_collection_children(&child_path, CollectionId(id), out);
-                                continue;
-                            }
-                            if let FieldValue::ObjectRef { id, .. } = field.value {
-                                self.emit_collection_entry_obj_children(
-                                    &child_path,
-                                    id,
-                                    visited,
-                                    out,
-                                );
-                            }
-                        }
-                        visited.remove(&obj_id);
-                    }
-                }
-                self.emit_collection_entry_static_rows(entry_path, obj_id, out);
-            }
-        }
-    }
-
-    fn emit_collection_entry_static_rows(
-        &self,
-        entry_path: &NavigationPath,
-        object_id: u64,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        let Some(static_fields) = self.expansion.object_static_fields.get(&object_id) else {
-            return;
-        };
-        if static_fields.is_empty() {
-            return;
-        }
-        out.push(RenderCursor::SectionHeader(entry_path.clone()));
-        if !self.expansion.is_static_section_expanded(entry_path) {
-            return;
-        }
-        let shown = static_fields.len().min(STATIC_FIELDS_RENDER_LIMIT);
-        for (si, field) in static_fields.iter().take(shown).enumerate() {
-            let static_path = NavigationPathBuilder::extend(entry_path.clone())
-                .static_field(StaticFieldIdx(si))
-                .build();
-            out.push(RenderCursor::At(static_path.clone()));
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(_),
-                ..
-            } = field.value
-            {
-                self.emit_collection_children(&static_path, CollectionId(id), out);
-                continue;
-            }
-            if let FieldValue::ObjectRef { id, .. } = field.value {
-                let mut visited = HashSet::new();
-                self.emit_coll_entry_static_object_children(&static_path, id, &mut visited, out);
-            }
-        }
-        if static_fields.len() > STATIC_FIELDS_RENDER_LIMIT {
-            out.push(RenderCursor::OverflowRow(entry_path.clone()));
-        }
-    }
-
-    fn emit_coll_entry_static_object_children(
-        &self,
-        static_path: &NavigationPath,
-        obj_id: u64,
-        visited: &mut HashSet<u64>,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        if static_path.segments().len() >= 18 {
-            return;
-        }
-        match self.expansion_state_for_path(static_path) {
-            ExpansionPhase::Collapsed => {}
-            ExpansionPhase::Loading => {
-                out.push(RenderCursor::LoadingNode(static_path.clone()));
-            }
-            ExpansionPhase::Failed => {}
-            ExpansionPhase::Expanded => match self.expansion.object_fields.get(&obj_id) {
-                None => {
-                    out.push(RenderCursor::LoadingNode(static_path.clone()));
-                }
-                Some(field_list) if field_list.is_empty() => {}
-                Some(field_list) => {
-                    visited.insert(obj_id);
-                    for (idx, field) in field_list.iter().enumerate() {
-                        let child_path = NavigationPathBuilder::extend(static_path.clone())
-                            .field(FieldIdx(idx))
-                            .build();
-                        if let FieldValue::ObjectRef { id, .. } = field.value
-                            && visited.contains(&id)
-                        {
-                            out.push(RenderCursor::CyclicNode(child_path));
-                            continue;
-                        }
-                        out.push(RenderCursor::At(child_path.clone()));
-                        if let FieldValue::ObjectRef {
-                            id,
-                            entry_count: Some(_),
-                            ..
-                        } = field.value
-                        {
-                            self.emit_collection_children(&child_path, CollectionId(id), out);
-                            continue;
-                        }
-                        if let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.emit_coll_entry_static_object_children(
-                                &child_path,
-                                id,
-                                visited,
-                                out,
-                            );
-                        }
-                    }
-                    visited.remove(&obj_id);
-                }
-            },
-        }
     }
 
     // === Rendering ===
@@ -2012,5 +1575,21 @@ impl StackState {
             ))));
         }
         items
+    }
+}
+
+/// The bare `Frame` node emitted for a collapsed frame, which carries no
+/// subtree. Mapped by [`CursorCollector`] to `RenderCursor::At(frame_path)`.
+fn collapsed_frame_node<'a>(frame_id: u64) -> TreeNode<'a> {
+    TreeNode {
+        path: NavigationPathBuilder::frame_only(FrameId(frame_id)),
+        depth: 1,
+        kind: NodeKind::Frame {
+            frame_id,
+            expanded: false,
+        },
+        phase: ExpansionPhase::Collapsed,
+        object_id: None,
+        hidden: false,
     }
 }
