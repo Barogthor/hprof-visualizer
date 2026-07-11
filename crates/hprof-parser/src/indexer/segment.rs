@@ -14,6 +14,8 @@
 
 use xorf::{BinaryFuse8, Filter};
 
+use crate::warning::ParseWarning;
+
 /// Size of one file segment in bytes (64 MiB).
 pub const SEGMENT_SIZE: usize = 64 * 1024 * 1024;
 
@@ -61,7 +63,7 @@ pub(crate) struct SegmentFilterBuilder {
     current_segment: Option<usize>,
     current_ids: Vec<u64>,
     filters: Vec<SegmentFilter>,
-    warnings: Vec<String>,
+    warnings: Vec<ParseWarning>,
 }
 
 impl SegmentFilterBuilder {
@@ -105,11 +107,11 @@ impl SegmentFilterBuilder {
                     });
                 }
                 Err(e) => {
-                    self.warnings.push(format!(
-                        "segment {seg_idx}: BinaryFuse8 \
-                         build failed ({} IDs): {e}",
-                        ids.len()
-                    ));
+                    self.warnings.push(ParseWarning::SegmentFilterBuildFailed {
+                        segment_index: seg_idx,
+                        id_count: ids.len(),
+                        error: e.to_string(),
+                    });
                 }
             }
         }
@@ -122,7 +124,7 @@ impl SegmentFilterBuilder {
     /// by `batch_lookup_by_filter`. With ordered input
     /// they are already sorted; the sort is a safety net
     /// that costs nothing on sorted data.
-    pub(crate) fn finish(mut self) -> (Vec<SegmentFilter>, Vec<String>) {
+    pub(crate) fn finish(mut self) -> (Vec<SegmentFilter>, Vec<ParseWarning>) {
         self.finalize_current();
         self.filters.sort_unstable_by_key(|f| f.segment_index);
         (self.filters, self.warnings)
@@ -143,7 +145,7 @@ impl SegmentFilterBuilder {
 
     /// Alias for [`finish`](SegmentFilterBuilder::finish).
     #[cfg(test)]
-    pub(crate) fn build(self) -> (Vec<SegmentFilter>, Vec<String>) {
+    pub(crate) fn build(self) -> (Vec<SegmentFilter>, Vec<ParseWarning>) {
         self.finish()
     }
 }

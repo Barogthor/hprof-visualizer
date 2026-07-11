@@ -114,7 +114,10 @@ fn run() -> Result<(), CliError> {
     let mp = MultiProgress::new();
     let mut observer = progress::CliProgressObserver::new(&mp, file_len);
 
-    let config = hprof_engine::EngineConfig { budget_bytes };
+    let config = hprof_engine::EngineConfig {
+        budget_bytes,
+        ..Default::default()
+    };
     let engine = hprof_engine::Engine::from_file_with_progress(
         path,
         &config,
@@ -378,7 +381,10 @@ mod tests {
             .map(parse_memory_size)
             .transpose()
             .unwrap();
-        let config = hprof_engine::EngineConfig { budget_bytes };
+        let config = hprof_engine::EngineConfig {
+            budget_bytes,
+            ..Default::default()
+        };
         assert_eq!(config.effective_budget(), 8 * 1024 * 1024 * 1024);
     }
 }

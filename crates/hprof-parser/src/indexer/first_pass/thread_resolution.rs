@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use hprof_api::ProgressNotifier;
 
 use super::offset_lookup::{SegmentEntryPoint, batch_lookup_by_filter};
-use super::{RawFrameRoot, RawThreadObject, ResolveOutput, push_warning_capped};
+use super::{RawFrameRoot, RawThreadObject, ResolveOutput};
 use crate::HprofThread;
 use crate::format::IdSize;
 use crate::indexer::HeapRecordRange;
@@ -20,6 +20,7 @@ use crate::java_types::PRIM_TYPE_OBJECT_REF;
 use crate::java_types::value_byte_size;
 use crate::reader::{InstanceDumpBody, RecordReader};
 use crate::tags::HeapSubTag;
+use crate::warning::{ParseWarning, WarningSink};
 
 /// An object-reference field extracted by name from
 /// an instance's field data.
@@ -109,7 +110,7 @@ fn run_batch_round(
     ids: &HashSet<u64>,
     notifier: &mut ProgressNotifier,
     phase: &str,
-) -> (FxHashMap<u64, u64>, Vec<String>) {
+) -> (FxHashMap<u64, u64>, Vec<ParseWarning>) {
     notifier.phase_changed(phase);
     let (found, warns) = batch_lookup_by_filter(
         ctx.filters,
@@ -132,6 +133,7 @@ pub(super) struct ResolveCtx<'a> {
     pub heap_record_ranges: &'a [HeapRecordRange],
     pub filters: &'a [SegmentFilter],
     pub entry_points: &'a [SegmentEntryPoint],
+    pub thread_field_spec: &'a crate::ThreadFieldSpec,
 }
 
 /// Synthesises threads, correlates GC roots, and
@@ -159,8 +161,7 @@ pub(super) fn resolve_all(
         entry_points: ctx.entry_points,
     };
 
-    let mut warnings: Vec<String> = Vec::new();
-    let mut suppressed: u64 = 0;
+    let mut warnings = WarningSink::default();
 
     #[cfg(feature = "test-utils")]
     let t0 = Instant::now();
@@ -176,13 +177,15 @@ pub(super) fn resolve_all(
             notifier,
             "Resolving threads (round 1/3)\u{2026}",
         );
-        for w in w0 {
-            push_warning_capped(&mut warnings, &mut suppressed, || w);
-        }
+        warnings.extend(w0);
+
+        let name_fields = ctx.thread_field_spec.name_fields_refs();
+        let value_fields = ctx.thread_field_spec.value_fields_refs();
 
         // Round 1: collect name/holder refs from round-0 instances only.
         let mut round1_ids: HashSet<u64> = HashSet::new();
         let mut name_ref_ids: HashSet<u64> = HashSet::new();
+        let mut any_name_ref = false;
         for &offset in found0.values() {
             let Some(inst) = read_raw_instance_at(ctx.data, offset, ctx.id_size) else {
                 continue;
@@ -190,17 +193,24 @@ pub(super) fn resolve_all(
             for r in extract_obj_refs(
                 inst.field_data,
                 inst.class_object_id,
-                &["name", "holder"],
+                &name_fields,
                 index,
                 ctx.id_size,
             ) {
+                any_name_ref = true;
                 if !index.instance_offsets.contains(&r.ref_id) {
                     round1_ids.insert(r.ref_id);
-                    if r.field_name == "name" {
+                    if name_fields.first() == Some(&r.field_name.as_str()) {
                         name_ref_ids.insert(r.ref_id);
                     }
                 }
             }
+        }
+        if !found0.is_empty() && !any_name_ref {
+            warnings.push(ParseWarning::NoThreadFieldMatch {
+                round: 1,
+                fields: name_fields.join(", "),
+            });
         }
 
         if !round1_ids.is_empty() {
@@ -211,13 +221,12 @@ pub(super) fn resolve_all(
                 notifier,
                 "Resolving threads (round 2/3)\u{2026}",
             );
-            for w in w1 {
-                push_warning_capped(&mut warnings, &mut suppressed, || w);
-            }
+            warnings.extend(w1);
 
             // Round 2: collect value refs from String
             // instances.
             let mut round2_ids: HashSet<u64> = HashSet::new();
+            let mut any_value_ref = false;
             for id in &name_ref_ids {
                 let Some(&str_offset) = found1.get(id) else {
                     continue;
@@ -228,14 +237,21 @@ pub(super) fn resolve_all(
                 for r in extract_obj_refs(
                     str_inst.field_data,
                     str_inst.class_object_id,
-                    &["value"],
+                    &value_fields,
                     index,
                     ctx.id_size,
                 ) {
+                    any_value_ref = true;
                     if !index.instance_offsets.contains(&r.ref_id) {
                         round2_ids.insert(r.ref_id);
                     }
                 }
+            }
+            if !name_ref_ids.is_empty() && !any_value_ref {
+                warnings.push(ParseWarning::NoThreadFieldMatch {
+                    round: 2,
+                    fields: value_fields.join(", "),
+                });
             }
 
             if !round2_ids.is_empty() {
@@ -247,16 +263,13 @@ pub(super) fn resolve_all(
                     "Resolving threads (round 3/3)\
                      \u{2026}",
                 );
-                for w in w2 {
-                    push_warning_capped(&mut warnings, &mut suppressed, || w);
-                }
+                warnings.extend(w2);
             }
         }
     }
 
     ResolveOutput {
         warnings,
-        suppressed_warnings: suppressed,
         #[cfg(feature = "test-utils")]
         filter_lookup_ms: t0.elapsed().as_millis() as u64,
     }
@@ -347,6 +360,7 @@ fn extract_obj_refs(
 mod par_tests {
     use super::*;
     use crate::indexer::precise::PreciseIndex;
+    use crate::warning::ParseWarning;
 
     #[test]
     fn extract_obj_refs_reads_names_from_field_names_map() {
@@ -436,19 +450,24 @@ mod par_tests {
         // so round 0 runs and returns an empty found0.
         index.thread_object_ids.insert(1, 0x10);
 
+        let spec = crate::ThreadFieldSpec::default();
         let ctx = ResolveCtx {
             data: &data,
             id_size,
             heap_record_ranges: &[],
             filters: &[],
             entry_points: &[],
+            thread_field_spec: &spec,
         };
         let mut obs = hprof_api::NullProgressObserver;
         let mut notifier = ProgressNotifier::new(&mut obs);
         let out = resolve_all(&ctx, &mut index, vec![], vec![], &mut notifier);
 
         assert!(
-            out.warnings.iter().all(|w| !w.contains("0x777")),
+            out.warnings.as_slice().iter().all(|w| !matches!(
+                w,
+                ParseWarning::ObjectIdsNotFound { lowest, .. } if *lowest == 0x777
+            )),
             "round 1 must not harvest refs from pre-seeded non-thread entries: {:?}",
             out.warnings
         );

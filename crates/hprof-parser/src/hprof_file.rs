@@ -25,8 +25,8 @@ use crate::{HprofError, HprofHeader, open_readonly, parse_header};
 /// and record counts used to compute the indexing ratio.
 #[derive(Debug)]
 pub struct IndexStats {
-    /// Non-fatal warnings collected during indexing (truncated payloads, etc.).
-    pub warnings: Vec<String>,
+    /// Typed non-fatal warnings collected during indexing (PAR-06).
+    pub warnings: Vec<crate::warning::ParseWarning>,
     /// Known-type records whose header and payload window were within bounds.
     pub records_attempted: u64,
     /// Records successfully parsed and inserted into the index.
@@ -87,6 +87,7 @@ impl HprofFile {
         path: &Path,
         observer: &mut dyn ParseProgressObserver,
         budget: MemoryBudget,
+        thread_field_spec: &crate::ThreadFieldSpec,
     ) -> Result<Self, HprofError> {
         let mmap = open_readonly(path)?;
         let header = parse_header(&mmap)?;
@@ -98,6 +99,7 @@ impl HprofFile {
             records_start as u64,
             &mut notifier,
             budget,
+            thread_field_spec,
         );
         Ok(Self {
             mmap,
@@ -129,7 +131,12 @@ impl HprofFile {
     /// - [`HprofError::TruncatedRecord`] — file header is
     ///   truncated.
     pub fn from_path(path: &Path) -> Result<Self, HprofError> {
-        Self::from_path_with_progress(path, &mut NullProgressObserver, MemoryBudget::Unlimited)
+        Self::from_path_with_progress(
+            path,
+            &mut NullProgressObserver,
+            MemoryBudget::Unlimited,
+            &crate::ThreadFieldSpec::default(),
+        )
     }
 
     /// Returns the raw bytes of the records section (immediately after the
@@ -144,7 +151,7 @@ impl HprofFile {
     /// The offset in `sref` is relative to the records section start.
     /// Invalid UTF-8 bytes are replaced with `\u{FFFD}`.
     pub fn resolve_string(&self, sref: &crate::HprofStringRef) -> String {
-        sref.resolve(&self.mmap[self.records_start..])
+        sref.resolve_lossy(&self.mmap[self.records_start..])
     }
 
     /// Returns the ID width declared in the file header (`4` or `8` bytes).
@@ -315,7 +322,13 @@ mod tests {
             call_count: 0,
             last_offset: None,
         };
-        HprofFile::from_path_with_progress(tmp.path(), &mut obs, MemoryBudget::Unlimited).unwrap();
+        HprofFile::from_path_with_progress(
+            tmp.path(),
+            &mut obs,
+            MemoryBudget::Unlimited,
+            &crate::ThreadFieldSpec::default(),
+        )
+        .unwrap();
         assert!(obs.call_count >= 1, "observer must be called at least once");
         assert_eq!(
             obs.last_offset,
@@ -494,11 +507,11 @@ mod builder_tests {
             .expect("class dump must be indexed");
         assert!(info.partial, "class dump must be marked partial");
         assert!(
-            hfile
-                .stats
-                .warnings
-                .iter()
-                .any(|w| w.contains("parsed partially") && w.contains("0x100")),
+            hfile.stats.warnings.iter().any(|w| matches!(
+                w,
+                crate::warning::ParseWarning::PartialClassDump { class_object_id, .. }
+                    if *class_object_id == 0x100
+            )),
             "partial class dump warning must be surfaced"
         );
     }

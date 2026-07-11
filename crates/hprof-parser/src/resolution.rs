@@ -230,7 +230,9 @@ impl HprofFile {
         }
 
         for r in &self.heap_record_ranges {
-            let payload_end = r.payload_start + r.payload_length;
+            let Some(payload_end) = r.payload_start.checked_add(r.payload_length) else {
+                continue;
+            };
 
             for &seg in &candidate_segs {
                 let Some((scan_from, scan_to)) =
@@ -367,7 +369,9 @@ impl HprofFile {
                 let mut local_offsets: FxHashMap<u64, u64> = FxHashMap::default();
 
                 for r in &self.heap_record_ranges {
-                    let payload_end = r.payload_start + r.payload_length;
+                    let Some(payload_end) = r.payload_start.checked_add(r.payload_length) else {
+                        continue;
+                    };
                     let overlaps = r.payload_start < seg_end && payload_end > seg_start;
                     if !overlaps {
                         continue;
@@ -558,6 +562,7 @@ mod tests {
 #[cfg(all(test, feature = "test-utils"))]
 mod builder_tests {
     use crate::hprof_file::HprofFile;
+    use crate::indexer::HeapRecordRange;
     use crate::indexer::first_pass::offset_lookup::SegmentEntryPoint;
     use crate::test_utils::HprofTestBuilder;
     use std::cell::Cell;
@@ -858,6 +863,24 @@ mod builder_tests {
         assert_eq!(result.instances.len(), 1, "ID must appear exactly once");
         assert_eq!(result.instances[&0xAA].class_object_id, 100);
         assert_eq!(result.instances[&0xAA].data, vec![0x11]);
+    }
+
+    // ── PAR-14: forged HeapRecordRange must not panic ──
+
+    #[test]
+    fn forged_overflowing_heap_range_does_not_panic() {
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_instance(0x1, 0, 10, &[0u8])
+            .build();
+        let mut hfile = hfile_from_bytes(&bytes);
+        // A range no honest scan would emit: payload_start near u64::MAX.
+        hfile.heap_record_ranges.push(HeapRecordRange {
+            payload_start: u64::MAX - 1,
+            payload_length: 4,
+        });
+        // Must skip the bad range gracefully, not panic on a slice.
+        let _ = hfile.batch_find_instances(&[0x1]);
+        let _ = hfile.find_instance(0x1);
     }
 
     // ── Task 1.6: non-existing IDs → empty map ──

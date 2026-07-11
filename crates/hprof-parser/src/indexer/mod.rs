@@ -18,6 +18,15 @@ use segment::SegmentFilter;
 
 /// A single `HEAP_DUMP` or `HEAP_DUMP_SEGMENT` record
 /// location. Offsets are relative to the records section.
+///
+/// # Invariant
+/// `payload_start + payload_length <= records_len`, enforced
+/// at construction by `scan_records`
+/// (`first_pass/record_scan.rs:107-129`). The fields are `pub`,
+/// so a hand-built range (checkpoint, index serialisation)
+/// could violate it; every consumer must therefore still
+/// `checked_add` defensively and skip a range that overflows
+/// or exceeds the data, never panic (PAR-14).
 #[derive(Debug, Clone, Copy)]
 pub struct HeapRecordRange {
     /// Byte offset of the payload start within the
@@ -59,8 +68,8 @@ pub struct DiagnosticInfo {
 pub struct IndexResult {
     /// Populated structural index.
     pub index: PreciseIndex,
-    /// Human-readable description of each skipped or corrupted record.
-    pub warnings: Vec<String>,
+    /// Typed, per-variant-capped parse warnings (PAR-06).
+    pub warnings: Vec<crate::warning::ParseWarning>,
     /// Records where the header was valid and payload window was within bounds.
     pub records_attempted: u64,
     /// Records successfully parsed and inserted into the index.

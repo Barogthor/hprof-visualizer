@@ -7,18 +7,29 @@
 use rustc_hash::FxHashSet;
 
 use crate::indexer::IndexResult;
+use crate::warning::ParseWarning;
 
 /// Maximum validation warnings before summarising.
 const MAX_VALIDATION_WARNINGS: usize = 50;
 
 /// Pushes a validation warning, respecting the cap.
-fn push_validation_warning(warnings: &mut Vec<String>, suppressed: &mut usize, msg: String) {
+fn push_validation_warning(
+    warnings: &mut Vec<ParseWarning>,
+    suppressed: &mut usize,
+    w: ParseWarning,
+) {
     let validation_count = warnings
         .iter()
-        .filter(|w| w.starts_with("validation:"))
+        .filter(|w| {
+            matches!(
+                w,
+                ParseWarning::ValidationLoadClassWithoutClassDump { .. }
+                    | ParseWarning::ValidationSuperClassCycle { .. }
+            )
+        })
         .count();
     if validation_count < MAX_VALIDATION_WARNINGS {
-        warnings.push(msg);
+        warnings.push(w);
     } else {
         *suppressed += 1;
     }
@@ -35,11 +46,9 @@ pub(crate) fn validate_index(result: &mut IndexResult) {
     check_class_object_id_consistency(result, &mut suppressed);
     check_super_class_cycles(result, &mut suppressed);
     if suppressed > 0 {
-        result.warnings.push(format!(
-            "validation: ... {suppressed} additional \
-             validation warning(s) suppressed (only \
-             first {MAX_VALIDATION_WARNINGS} shown)"
-        ));
+        result.warnings.push(ParseWarning::WarningsSuppressed {
+            count: suppressed as u64,
+        });
     }
 }
 
@@ -52,11 +61,9 @@ fn check_class_object_id_consistency(result: &mut IndexResult, suppressed: &mut 
             push_validation_warning(
                 &mut result.warnings,
                 suppressed,
-                format!(
-                    "validation: LOAD_CLASS \
-                     class_object_id 0x{id:x} has no \
-                     matching CLASS_DUMP sub-record"
-                ),
+                ParseWarning::ValidationLoadClassWithoutClassDump {
+                    class_object_id: id,
+                },
             );
         }
     }
@@ -107,15 +114,10 @@ fn check_super_class_cycles(result: &mut IndexResult, suppressed: &mut usize) {
     if !in_cycle.is_empty() {
         let mut ids: Vec<_> = in_cycle.into_iter().collect();
         ids.sort_unstable();
-        let formatted: Vec<_> = ids.iter().map(|id| format!("0x{id:x}")).collect();
         push_validation_warning(
             &mut result.warnings,
             suppressed,
-            format!(
-                "validation: super_class_id cycle \
-                 detected among class IDs: [{}]",
-                formatted.join(", ")
-            ),
+            ParseWarning::ValidationSuperClassCycle { class_ids: ids },
         );
     }
 }
@@ -125,6 +127,7 @@ mod tests {
     use super::*;
     use crate::indexer::precise::PreciseIndex;
     use crate::types::{ClassDef, ClassDumpInfo};
+    use crate::warning::ParseWarning;
 
     fn empty_result() -> IndexResult {
         IndexResult {
@@ -193,10 +196,11 @@ mod tests {
             .insert(0xA, "com.example.Foo".to_string());
         validate_index(&mut result);
         assert!(
-            result
-                .warnings
-                .iter()
-                .any(|w| { w.contains("LOAD_CLASS") && w.contains("0xa") }),
+            result.warnings.iter().any(|w| matches!(
+                w,
+                ParseWarning::ValidationLoadClassWithoutClassDump { class_object_id }
+                    if *class_object_id == 0xA
+            )),
             "should warn about missing CLASS_DUMP: {:?}",
             result.warnings
         );
@@ -229,7 +233,10 @@ mod tests {
         );
         validate_index(&mut result);
         assert!(
-            result.warnings.iter().any(|w| w.contains("cycle")),
+            result
+                .warnings
+                .iter()
+                .any(|w| matches!(w, ParseWarning::ValidationSuperClassCycle { .. })),
             "should warn about cycle: {:?}",
             result.warnings
         );
@@ -262,7 +269,10 @@ mod tests {
         );
         validate_index(&mut result);
         assert!(
-            !result.warnings.iter().any(|w| w.contains("cycle")),
+            !result
+                .warnings
+                .iter()
+                .any(|w| matches!(w, ParseWarning::ValidationSuperClassCycle { .. })),
             "valid hierarchy must not produce cycle warnings"
         );
     }

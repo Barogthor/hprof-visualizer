@@ -61,6 +61,9 @@ pub struct EngineConfig {
     /// Memory budget override in bytes.
     /// `None` means auto-calculate from system RAM.
     pub budget_bytes: Option<u64>,
+    /// JDK thread-field vocabulary handed to the parser
+    /// (PAR-09). Defaults to `name`/`holder` then `value`.
+    pub thread_field_spec: hprof_parser::ThreadFieldSpec,
 }
 
 impl EngineConfig {
@@ -115,11 +118,12 @@ pub fn open_hprof_file_with_progress(
         path,
         observer,
         hprof_api::MemoryBudget::Unlimited,
+        &hprof_parser::ThreadFieldSpec::default(),
     )?;
     Ok(IndexSummary {
         records_attempted: hfile.stats.records_attempted,
         records_indexed: hfile.stats.records_indexed,
-        warnings: hfile.stats.warnings,
+        warnings: hfile.stats.warnings.iter().map(|w| w.to_string()).collect(),
     })
 }
 
@@ -310,6 +314,7 @@ mod tests {
     fn engine_config_effective_budget_uses_override() {
         let cfg = EngineConfig {
             budget_bytes: Some(1_000_000),
+            ..Default::default()
         };
         assert_eq!(cfg.effective_budget(), 1_000_000);
     }

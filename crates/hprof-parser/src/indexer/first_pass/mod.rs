@@ -29,6 +29,7 @@ use crate::indexer::HeapRecordRange;
 use crate::indexer::IndexResult;
 use crate::indexer::precise::PreciseIndex;
 use crate::indexer::segment::SegmentFilterBuilder;
+use crate::warning::{ParseWarning, WarningSink};
 
 /// `GC_ROOT_JAVA_FRAME` sub-record: links a heap object
 /// to a specific frame in a thread's stack trace.
@@ -69,8 +70,6 @@ pub(crate) mod offset_lookup;
 mod record_scan;
 mod thread_resolution;
 
-use hprof_primitives::MAX_WARNINGS;
-
 #[cfg(test)]
 mod tests;
 
@@ -78,8 +77,7 @@ mod tests;
 pub(super) struct RecordScanOutput {
     pub(super) index: PreciseIndex,
     pub(super) heap_record_ranges: Vec<HeapRecordRange>,
-    pub(super) warnings: Vec<String>,
-    pub(super) suppressed_warnings: u64,
+    pub(super) warnings: WarningSink,
     pub(super) records_attempted: u64,
     pub(super) records_indexed: u64,
 }
@@ -91,8 +89,7 @@ pub(super) struct HeapExtractionOutput {
     pub(super) raw_frame_roots: Vec<RawFrameRoot>,
     pub(super) raw_thread_objects: Vec<RawThreadObject>,
     pub(super) class_dumps: Vec<ClassDumpEntry>,
-    pub(super) warnings: Vec<String>,
-    pub(super) suppressed_warnings: u64,
+    pub(super) warnings: WarningSink,
     /// `true` when at least one heap segment had
     /// unrecognised or truncated sub-tags.
     pub(super) has_heap_parse_anomalies: bool,
@@ -100,34 +97,9 @@ pub(super) struct HeapExtractionOutput {
 
 /// Output of the thread resolution phase.
 pub(super) struct ResolveOutput {
-    pub(super) warnings: Vec<String>,
-    pub(super) suppressed_warnings: u64,
+    pub(super) warnings: WarningSink,
     #[cfg(feature = "test-utils")]
     pub(super) filter_lookup_ms: u64,
-}
-
-/// Pushes a warning with [`MAX_WARNINGS`] cap.
-pub(super) fn push_warning_capped(
-    warnings: &mut Vec<String>,
-    suppressed: &mut u64,
-    msg: impl FnOnce() -> String,
-) {
-    if warnings.len() < MAX_WARNINGS {
-        warnings.push(msg());
-    } else {
-        *suppressed += 1;
-    }
-}
-
-/// Extends warnings with global cap semantics.
-pub(super) fn extend_warnings_capped(
-    warnings: &mut Vec<String>,
-    suppressed: &mut u64,
-    incoming: impl IntoIterator<Item = String>,
-) {
-    for w in incoming {
-        push_warning_capped(warnings, suppressed, || w);
-    }
 }
 
 /// Resolves all unique field `name_string_id` values from
@@ -137,12 +109,7 @@ pub(super) fn extend_warnings_capped(
 /// Called once after heap extraction completes, when all
 /// `class_dumps` entries are fully populated. Missing
 /// string IDs are collected as warnings.
-fn preload_field_names(
-    index: &mut PreciseIndex,
-    data: &[u8],
-    warnings: &mut Vec<String>,
-    suppressed: &mut u64,
-) {
+fn preload_field_names(index: &mut PreciseIndex, data: &[u8], sink: &mut WarningSink) {
     let mut field_name_ids = FxHashSet::default();
     for class_dump in index.class_dumps.values() {
         for field in &class_dump.instance_fields {
@@ -157,25 +124,26 @@ fn preload_field_names(
 
     let mut resolved_names = Vec::with_capacity(field_name_ids.len());
     let mut missing_name_ids = Vec::new();
+    let mut oob_name_ids = Vec::new();
     {
         let strings = &index.strings;
         for name_string_id in field_name_ids {
-            if let Some(sref) = strings.get(&name_string_id) {
-                resolved_names.push((name_string_id, sref.resolve(data)));
-            } else {
-                missing_name_ids.push(name_string_id);
+            match strings.get(&name_string_id) {
+                Some(sref) => match sref.resolve(data) {
+                    Some(name) => resolved_names.push((name_string_id, name)),
+                    None => oob_name_ids.push(name_string_id),
+                },
+                None => missing_name_ids.push(name_string_id),
             }
         }
     }
 
     for name_string_id in missing_name_ids {
-        push_warning_capped(warnings, suppressed, || {
-            format!(
-                "field name string id \
-                 {name_string_id} missing from \
-                 STRING records"
-            )
-        });
+        sink.push(ParseWarning::MissingFieldNameString { name_string_id });
+    }
+
+    for string_id in oob_name_ids {
+        sink.push(ParseWarning::OutOfBoundsString { string_id });
     }
 
     for (name_string_id, name) in resolved_names {
@@ -190,6 +158,42 @@ fn preload_field_names(
             field_names_heap_bytes,
             "first-pass preloaded field_names cache"
         );
+    }
+}
+
+/// Resolves each `LOAD_CLASS` class name from `index.classes`
+/// against the now-complete `index.strings`, filling
+/// `class_names_by_id`. Runs at the same phase point as
+/// [`preload_field_names`], so a STRING emitted after its
+/// LOAD_CLASS still resolves (PAR-16). Binary JVM names are
+/// normalised to dot notation. Absent or out-of-bounds string
+/// ids yield an empty name plus a typed warning.
+fn preload_class_names(index: &mut PreciseIndex, data: &[u8], sink: &mut WarningSink) {
+    let classes: Vec<(u64, u64)> = index
+        .classes
+        .values()
+        .map(|c| (c.class_object_id, c.class_name_string_id))
+        .collect();
+    for (class_object_id, name_string_id) in classes {
+        let name = match index.strings.get(&name_string_id) {
+            Some(sref) => match sref.resolve(data) {
+                Some(raw) => raw.replace('/', "."),
+                None => {
+                    sink.push(ParseWarning::OutOfBoundsString {
+                        string_id: name_string_id,
+                    });
+                    String::new()
+                }
+            },
+            None => {
+                sink.push(ParseWarning::MissingClassNameString {
+                    class_object_id,
+                    name_string_id,
+                });
+                String::new()
+            }
+        };
+        index.class_names_by_id.insert(class_object_id, name);
     }
 }
 
@@ -229,12 +233,15 @@ fn field_names_heap_bytes(index: &PreciseIndex) -> usize {
 /// - `notifier`: progress observer wrapper.
 /// - `budget`: memory budget for chunked heap
 ///   extraction.
+/// - `thread_field_spec`: JDK thread-field vocabulary the
+///   resolution rounds match against (PAR-09).
 pub fn run_first_pass(
     data: &[u8],
     id_size: IdSize,
     base_offset: u64,
     notifier: &mut ProgressNotifier,
     budget: MemoryBudget,
+    thread_field_spec: &crate::ThreadFieldSpec,
 ) -> IndexResult {
     #[cfg(feature = "dev-profiling")]
     let _first_pass_span = tracing::info_span!("first_pass").entered();
@@ -252,13 +259,14 @@ pub fn run_first_pass(
         index.class_dumps.insert(entry.class_object_id, entry.info);
     }
 
-    // Merge warnings with global cap
-    let mut warnings = scan.warnings;
-    let mut suppressed = scan.suppressed_warnings + extraction.suppressed_warnings;
-    extend_warnings_capped(&mut warnings, &mut suppressed, extraction.warnings);
+    // Merge warnings via per-category-capped sink
+    let mut sink = WarningSink::default();
+    sink.merge(scan.warnings);
+    sink.merge(extraction.warnings);
 
     // Phase 3: Preload field names
-    preload_field_names(&mut index, data, &mut warnings, &mut suppressed);
+    preload_field_names(&mut index, data, &mut sink);
+    preload_class_names(&mut index, data, &mut sink);
 
     // Build segment filters
     notifier.phase_changed("Building segment filters\u{2026}");
@@ -267,7 +275,7 @@ pub fn run_first_pass(
         let _seg_filter_span = tracing::info_span!("segment_filter_build").entered();
         extraction.seg_builder.finish()
     };
-    extend_warnings_capped(&mut warnings, &mut suppressed, filter_warnings);
+    sink.extend(filter_warnings);
     let mut entry_points = extraction.segment_entry_points;
     entry_points.sort_unstable_by_key(|ep| ep.segment_index);
 
@@ -278,6 +286,7 @@ pub fn run_first_pass(
         heap_record_ranges: &scan.heap_record_ranges,
         filters: &filters,
         entry_points: &entry_points,
+        thread_field_spec,
     };
     let resolve = thread_resolution::resolve_all(
         &resolve_ctx,
@@ -286,8 +295,9 @@ pub fn run_first_pass(
         extraction.raw_thread_objects,
         notifier,
     );
-    suppressed += resolve.suppressed_warnings;
-    extend_warnings_capped(&mut warnings, &mut suppressed, resolve.warnings);
+    sink.merge(resolve.warnings);
+
+    let (warnings, main_suppressed) = sink.into_parts();
 
     // Build result
     let mut result = IndexResult {
@@ -314,12 +324,10 @@ pub fn run_first_pass(
 
     crate::indexer::validation::validate_index(&mut result);
 
-    if suppressed > 0 {
-        result.warnings.push(format!(
-            "... {suppressed} additional warning(s) \
-             suppressed (only first \
-             {MAX_WARNINGS} shown)",
-        ));
+    if main_suppressed > 0 {
+        result.warnings.push(ParseWarning::WarningsSuppressed {
+            count: main_suppressed,
+        });
     }
 
     result

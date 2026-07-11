@@ -54,6 +54,12 @@ pub use java_types::{
 pub mod tags;
 pub use tags::{HeapSubTag, RecordTag};
 
+pub mod warning;
+pub use warning::{ParseWarning, Severity};
+
+pub mod thread_field_spec;
+pub use thread_field_spec::ThreadFieldSpec;
+
 pub mod indexer;
 pub use indexer::HeapRecordRange;
 pub use indexer::precise::PreciseIndex;

@@ -5,13 +5,14 @@ use std::time::Instant;
 
 use hprof_api::ProgressNotifier;
 
+use super::RecordScanOutput;
 use super::hprof_primitives::maybe_report_progress;
-use super::{RecordScanOutput, push_warning_capped};
 use crate::format::IdSize;
 use crate::indexer::HeapRecordRange;
 use crate::indexer::precise::PreciseIndex;
 use crate::reader::RecordReader;
 use crate::tags::RecordTag;
+use crate::warning::{ParseWarning, WarningSink};
 use crate::{ClassDef, HprofStringRef, HprofThread, StackFrame, StackTrace};
 
 /// A successfully parsed structural record, ready for
@@ -45,18 +46,12 @@ fn try_parse(
 }
 
 /// Inserts a parsed record into the index.
-fn insert_record(index: &mut PreciseIndex, data: &[u8], record: ParsedRecord) {
+fn insert_record(index: &mut PreciseIndex, _data: &[u8], record: ParsedRecord) {
     match record {
         ParsedRecord::String(s) => {
             index.strings.insert(s.id, s);
         }
         ParsedRecord::LoadClass(c) => {
-            let java_name = index
-                .strings
-                .get(&c.class_name_string_id)
-                .map(|sref| sref.resolve(data).replace('/', "."))
-                .unwrap_or_default();
-            index.class_names_by_id.insert(c.class_object_id, java_name);
             index.classes.insert(c.class_serial, c);
         }
         ParsedRecord::StackFrame(f) => {
@@ -84,8 +79,7 @@ pub(super) fn scan_records(
 
     let mut index = PreciseIndex::with_capacity(data.len());
     let mut heap_record_ranges: Vec<HeapRecordRange> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    let mut suppressed: u64 = 0;
+    let mut warnings = WarningSink::default();
     let mut records_attempted: u64 = 0;
     let mut records_indexed: u64 = 0;
     let mut last_progress_bytes: usize = 0;
@@ -96,9 +90,7 @@ pub(super) fn scan_records(
 
     while (reader.position() as usize) < data.len() {
         let Some(header) = reader.parse_record_header() else {
-            push_warning_capped(&mut warnings, &mut suppressed, || {
-                "EOF mid-header".to_string()
-            });
+            warnings.push(ParseWarning::HeaderTruncated);
             break;
         };
 
@@ -107,22 +99,17 @@ pub(super) fn scan_records(
         let payload_end = match payload_start.checked_add(header.length as usize) {
             Some(end) if end <= data.len() => end,
             Some(end) => {
-                push_warning_capped(&mut warnings, &mut suppressed, || {
-                    format!(
-                        "record {tag} payload end \
-                             {end} exceeds file size {}",
-                        data.len()
-                    )
+                warnings.push(ParseWarning::PayloadExceedsFile {
+                    tag,
+                    end,
+                    file_size: data.len(),
                 });
                 break;
             }
             None => {
-                push_warning_capped(&mut warnings, &mut suppressed, || {
-                    format!(
-                        "record {tag} payload \
-                             length overflow: {}",
-                        header.length
-                    )
+                warnings.push(ParseWarning::PayloadLengthOverflow {
+                    tag,
+                    length: header.length,
                 });
                 break;
             }
@@ -179,28 +166,20 @@ pub(super) fn scan_records(
             Some(record) => {
                 let consumed = payload_reader.position() as usize == header.length as usize;
                 if !consumed {
-                    push_warning_capped(&mut warnings, &mut suppressed, || {
-                        format!(
-                            "record {tag} at offset \
-                                 {payload_start}: parsed \
-                                 OK but consumed {} of \
-                                 {} bytes (extra bytes \
-                                 ignored)",
-                            payload_reader.position(),
-                            header.length,
-                        )
+                    warnings.push(ParseWarning::RecordExtraBytes {
+                        tag,
+                        offset: payload_start as u64,
+                        consumed: payload_reader.position(),
+                        total: header.length,
                     });
                 }
                 insert_record(&mut index, data, record);
                 records_indexed += 1;
             }
             None => {
-                push_warning_capped(&mut warnings, &mut suppressed, || {
-                    format!(
-                        "record {tag} at offset \
-                             {payload_start}: \
-                             parse failed (truncated?)"
-                    )
+                warnings.push(ParseWarning::RecordParseFailed {
+                    tag,
+                    offset: payload_start as u64,
                 });
             }
         }
@@ -225,7 +204,6 @@ pub(super) fn scan_records(
         index,
         heap_record_ranges,
         warnings,
-        suppressed_warnings: suppressed,
         records_attempted,
         records_indexed,
     }

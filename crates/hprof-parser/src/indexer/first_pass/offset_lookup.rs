@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
 use crate::format::IdSize;
 use crate::heap_reader::{HeapSubRecord, HeapSubRecordIter};
 use crate::indexer::segment::{SEGMENT_SIZE, SegmentFilter};
+use crate::warning::ParseWarning;
 
 /// Marks the byte position of the first sub-record tag
 /// at or after a [`SEGMENT_SIZE`] boundary.
@@ -112,7 +113,9 @@ fn build_segment_range_index(
     let mut index: FxHashMap<usize, Vec<(usize, usize)>> = FxHashMap::default();
     for hr in heap_ranges {
         let ps = hr.payload_start as usize;
-        let pe = ps + hr.payload_length as usize;
+        let Some(pe) = ps.checked_add(hr.payload_length as usize) else {
+            continue;
+        };
         if pe == 0 || ps >= pe {
             continue;
         }
@@ -146,9 +149,9 @@ pub(crate) fn batch_lookup_by_filter(
     id_size: IdSize,
     target_ids: &HashSet<u64>,
     heap_ranges: &[crate::indexer::HeapRecordRange],
-) -> (FxHashMap<u64, u64>, Vec<String>) {
+) -> (FxHashMap<u64, u64>, Vec<ParseWarning>) {
     let mut result_map: FxHashMap<u64, u64> = FxHashMap::default();
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<ParseWarning> = Vec::new();
 
     if target_ids.is_empty() {
         return (result_map, warnings);
@@ -190,11 +193,9 @@ pub(crate) fn batch_lookup_by_filter(
         let scan_start = match ep_idx {
             Ok(i) => entry_points[i].scan_offset,
             Err(_) => {
-                warnings.push(format!(
-                    "no entry point for segment {}; \
-                     skipping filter lookup",
-                    filter.segment_index,
-                ));
+                warnings.push(ParseWarning::MissingSegmentEntryPoint {
+                    segment_index: filter.segment_index,
+                });
                 continue;
             }
         };
@@ -253,10 +254,10 @@ pub(crate) fn batch_lookup_by_filter(
         }
     }
     if missing_count > 0 {
-        warnings.push(format!(
-            "{missing_count} object ID(s) not found in any segment filter \
-             (lowest: 0x{lowest:X})"
-        ));
+        warnings.push(ParseWarning::ObjectIdsNotFound {
+            count: missing_count,
+            lowest,
+        });
     }
 
     (result_map, warnings)
@@ -267,6 +268,7 @@ mod tests {
     use super::*;
     use crate::indexer::HeapRecordRange;
     use crate::indexer::segment::SegmentFilterBuilder;
+    use crate::warning::ParseWarning;
 
     /// Creates a single HeapRecordRange covering
     /// [0, data_len).
@@ -368,7 +370,9 @@ mod tests {
 
         assert!(!found.contains_key(&0xDEAD), "0xDEAD should not be found");
         assert!(
-            warns.iter().any(|w| w.contains("0xDEAD")),
+            warns
+                .iter()
+                .any(|w| matches!(w, ParseWarning::ObjectIdsNotFound { .. })),
             "must warn about missing ID"
         );
     }
@@ -387,7 +391,10 @@ mod tests {
         let (_found, warns) =
             batch_lookup_by_filter(&filters, &ep, &data, id_size, &target, &ranges);
         assert_eq!(
-            warns.iter().filter(|w| w.contains("not found")).count(),
+            warns
+                .iter()
+                .filter(|w| matches!(w, ParseWarning::ObjectIdsNotFound { .. }))
+                .count(),
             1,
             "500 missing IDs must collapse to a single aggregated warning"
         );

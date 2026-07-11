@@ -9,10 +9,6 @@ pub(super) const PROGRESS_REPORT_INTERVAL: usize = 4 * 1024 * 1024;
 /// Maximum time between consecutive progress callbacks.
 pub(super) const PROGRESS_REPORT_MAX_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Maximum number of distinct warning strings kept in
-/// [`crate::indexer::IndexResult::warnings`].
-pub(super) const MAX_WARNINGS: usize = 100;
-
 /// Heap segments below this total size use the sequential
 /// path.
 pub(super) const PARALLEL_THRESHOLD: u64 = 32 * 1024 * 1024;
