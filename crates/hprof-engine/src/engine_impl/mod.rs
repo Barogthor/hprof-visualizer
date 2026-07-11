@@ -79,34 +79,7 @@ impl Engine {
     /// - [`HprofError::UnsupportedVersion`] — unrecognised version string.
     /// - [`HprofError::TruncatedRecord`] — file header is truncated.
     pub fn from_file(path: &Path, config: &EngineConfig) -> Result<Self, HprofError> {
-        let mut null_obs = NullProgressObserver;
-        let hfile = Arc::new(HprofFile::from_path_with_progress(
-            path,
-            &mut null_obs,
-            config.memory_budget(),
-        )?);
-        let mut notifier = ProgressNotifier::new(&mut null_obs);
-        let thread_cache = Self::build_thread_cache(&hfile, &mut notifier);
-        let (budget, detect_warn) = config.effective_budget();
-        let counter = Arc::new(crate::cache::MemoryCounter::new(budget));
-        let skeleton = Self::seed_counter(&counter, &hfile, &thread_cache);
-        let skip_indexes = skip_index_cache::SkipIndexCache::new(Arc::clone(&counter));
-        let engine = Self {
-            hfile,
-            thread_cache,
-            memory_counter: counter,
-            object_cache: crate::cache::ObjectCache::new(),
-            skip_indexes,
-            walkers: Mutex::new(StdHashMap::new()),
-            string_cache: Mutex::new(FxHashMap::default()),
-            runtime_warnings: crate::runtime_warning::RuntimeWarningLog::default(),
-            degraded: crate::runtime_warning::DegradedRegistry::default(),
-        };
-        engine.warn_if_budget_below_skeleton(budget, skeleton);
-        if let Some(w) = detect_warn {
-            engine.runtime_warnings.push(w);
-        }
-        Ok(engine)
+        Self::from_file_with_progress(path, config, &mut NullProgressObserver)
     }
 
     /// Opens `path`, runs the first-pass indexer with
@@ -200,21 +173,6 @@ impl Engine {
                 crate::runtime_warning::RuntimeWarning::BudgetBelowSkeleton { budget, skeleton },
             );
         }
-    }
-
-    /// Reads an instance by offset if available, falling back to
-    /// `find_instance`.
-    pub(super) fn read_instance(hfile: &HprofFile, obj_id: u64) -> Option<RawInstance> {
-        if let Some(off) = hfile.index.get_offset(obj_id)
-            && let Some(raw) = hfile.read_instance_at_offset(off)
-        {
-            return Some(raw);
-        }
-        if let Some((raw, offset)) = hfile.find_instance(obj_id) {
-            hfile.index.insert_offset(obj_id, offset);
-            return Some(raw);
-        }
-        None
     }
 }
 
@@ -349,7 +307,16 @@ impl HprofAccessor for Engine {
     }
 
     fn read_instance(&self, obj_id: u64) -> Option<RawInstance> {
-        Self::read_instance(&self.hfile, obj_id)
+        if let Some(off) = self.hfile.index.get_offset(obj_id)
+            && let Some(raw) = self.hfile.read_instance_at_offset(off)
+        {
+            return Some(raw);
+        }
+        if let Some((raw, offset)) = self.hfile.find_instance(obj_id) {
+            self.hfile.index.insert_offset(obj_id, offset);
+            return Some(raw);
+        }
+        None
     }
 
     fn find_object_array(&self, id: u64) -> Option<(u64, Vec<u64>)> {
