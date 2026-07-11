@@ -1717,3 +1717,237 @@ mod jump_pin_tests {
         assert_eq!(s.selected_index(), 0);
     }
 }
+
+/// Task 1.4 Step 3 (R4): Snapshot half of the alignment oracle.
+///
+/// `FavoritesPanelState.row_counts` is computed by `collect_row_metadata`
+/// (the `MetadataCollector` walk used for cursor/scroll navigation). The
+/// actual on-screen rows are produced by the widget's `render` body via
+/// `render_variable_tree` — a completely independent traversal. These two
+/// counts must always agree, including when hidden fields are involved
+/// (`show_hidden` toggling absent vs. placeholder rows).
+///
+/// A second, distinct "sentinel" `PinnedItem` is appended after the shape
+/// under test; its header text is a unique marker. Scanning the rendered
+/// `TestBackend` buffer for the row where that marker first appears gives
+/// an independent, buffer-derived row count for the shape under test —
+/// with no reliance on `row_counts` itself.
+mod snapshot_alignment_tests {
+    use super::*;
+
+    const SENTINEL_MARKER: &str = "ZZ_SENTINEL_ZZ";
+
+    fn sentinel_item() -> PinnedItem {
+        PinnedItem {
+            thread_name: SENTINEL_MARKER.to_string(),
+            frame_label: "Sentinel.frame()".to_string(),
+            item_label: "sentinel".to_string(),
+            snapshot: PinnedSnapshot::Primitive {
+                value_label: "sentinel-value".to_string(),
+            },
+            local_collapsed: HashSet::new(),
+            hidden_fields: HashSet::new(),
+            show_hidden: false,
+            key: PinKey {
+                thread_id: ThreadId(9999),
+                thread_name: SENTINEL_MARKER.to_string(),
+                nav_path: NavigationPathBuilder::new(FrameId(9999), VarIdx(0)).build(),
+            },
+        }
+    }
+
+    /// Shape A: a pinned object with 2 visible + 2 hidden instance fields.
+    fn pin_obj_hidden() -> PinnedItem {
+        let mut object_fields = HashMap::new();
+        object_fields.insert(
+            1u64,
+            vec![
+                FieldInfo {
+                    name: "a".to_string(),
+                    value: FieldValue::Int(1),
+                },
+                FieldInfo {
+                    name: "secret1".to_string(),
+                    value: FieldValue::Int(99),
+                },
+                FieldInfo {
+                    name: "b".to_string(),
+                    value: FieldValue::Int(2),
+                },
+                FieldInfo {
+                    name: "secret2".to_string(),
+                    value: FieldValue::Int(100),
+                },
+            ],
+        );
+        let mut hidden_fields = HashSet::new();
+        hidden_fields.insert(HideKey::Field {
+            parent_id: 1,
+            field_idx: 1,
+        });
+        hidden_fields.insert(HideKey::Field {
+            parent_id: 1,
+            field_idx: 3,
+        });
+        PinnedItem {
+            thread_name: "main".to_string(),
+            frame_label: "Foo.bar()".to_string(),
+            item_label: "var[0]".to_string(),
+            snapshot: PinnedSnapshot::Frame {
+                variables: vec![VariableInfo {
+                    index: 0,
+                    value: VariableValue::ObjectRef {
+                        id: 1,
+                        class_name: "Node".to_string(),
+                        entry_count: None,
+                    },
+                }],
+                object_fields,
+                object_static_fields: HashMap::new(),
+                collection_chunks: HashMap::new(),
+                truncated: false,
+            },
+            local_collapsed: HashSet::new(),
+            hidden_fields,
+            show_hidden: false,
+            key: PinKey {
+                thread_id: ThreadId(1),
+                thread_name: "main".to_string(),
+                nav_path: NavigationPathBuilder::new(FrameId(1), VarIdx(0)).build(),
+            },
+        }
+    }
+
+    /// Shape B: a pinned collection whose single entry object carries one
+    /// hidden field.
+    fn pin_entry_hidden() -> PinnedItem {
+        let mut object_fields = HashMap::new();
+        object_fields.insert(
+            20u64,
+            vec![
+                FieldInfo {
+                    name: "x".to_string(),
+                    value: FieldValue::Int(5),
+                },
+                FieldInfo {
+                    name: "secret".to_string(),
+                    value: FieldValue::Int(7),
+                },
+            ],
+        );
+        let mut collection_chunks = HashMap::new();
+        collection_chunks.insert(
+            10u64,
+            CollectionChunks {
+                total_count: 1,
+                eager_page: Some(CollectionPage {
+                    entries: vec![EntryInfo {
+                        index: 0,
+                        key: None,
+                        value: FieldValue::ObjectRef {
+                            id: 20,
+                            class_name: "Inner".to_string(),
+                            entry_count: None,
+                            inline_value: None,
+                        },
+                    }],
+                    total_count: 1,
+                    offset: 0,
+                    has_more: false,
+                }),
+                chunk_pages: HashMap::new(),
+            },
+        );
+        let mut hidden_fields = HashSet::new();
+        hidden_fields.insert(HideKey::Field {
+            parent_id: 20,
+            field_idx: 1,
+        });
+        PinnedItem {
+            thread_name: "main".to_string(),
+            frame_label: "Foo.bar()".to_string(),
+            item_label: "var[0]".to_string(),
+            snapshot: PinnedSnapshot::Subtree {
+                root_id: 10,
+                object_fields,
+                object_static_fields: HashMap::new(),
+                collection_chunks,
+                truncated: false,
+            },
+            local_collapsed: HashSet::new(),
+            hidden_fields,
+            show_hidden: false,
+            key: PinKey {
+                thread_id: ThreadId(1),
+                thread_name: "main".to_string(),
+                nav_path: NavigationPathBuilder::new(FrameId(1), VarIdx(0)).build(),
+            },
+        }
+    }
+
+    fn line_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+        let area = buf.area;
+        (area.left()..area.right())
+            .filter_map(|x| buf.cell((x, y)))
+            .map(|c| c.symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    /// Returns the 0-based content-row index (within the inner list area,
+    /// i.e. below the top border) of the first row whose text contains
+    /// `marker`.
+    fn row_of_marker(buf: &ratatui::buffer::Buffer, marker: &str) -> usize {
+        let area = buf.area;
+        for y in area.top()..area.bottom() {
+            if line_text(buf, y).contains(marker) {
+                return usize::from(y - area.top() - 1);
+            }
+        }
+        panic!("marker {marker:?} not found in buffer");
+    }
+
+    /// Renders `item` followed by a sentinel item, returning
+    /// `(state.row_counts[0], buffer-derived row count for item)`.
+    fn render_snapshot_lines(item: PinnedItem) -> (usize, usize) {
+        let pinned = vec![item, sentinel_item()];
+        let backend = TestBackend::new(100, 60);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut state = FavoritesPanelState::default();
+        terminal
+            .draw(|f| {
+                f.render_stateful_widget(
+                    FavoritesPanel {
+                        focused: false,
+                        show_object_ids: false,
+                        pinned: &pinned,
+                    },
+                    f.area(),
+                    &mut state,
+                );
+            })
+            .unwrap();
+        let row_count = state.row_counts[0];
+        let rendered = row_of_marker(terminal.backend().buffer(), SENTINEL_MARKER);
+        (row_count, rendered)
+    }
+
+    fn assert_snapshot_row_count_matches(label: &str, build: fn() -> PinnedItem) {
+        for show_hidden in [false, true] {
+            let mut item = build();
+            item.show_hidden = show_hidden;
+            let (row_count, rendered) = render_snapshot_lines(item);
+            assert_eq!(
+                row_count, rendered,
+                "snapshot row_count != rendered lines: {label} show_hidden={show_hidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_row_count_matches_render_including_hidden() {
+        assert_snapshot_row_count_matches("obj_hidden", pin_obj_hidden);
+        assert_snapshot_row_count_matches("entry_hidden", pin_entry_hidden);
+    }
+}

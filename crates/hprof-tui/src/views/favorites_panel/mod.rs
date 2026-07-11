@@ -614,6 +614,19 @@ impl<'a> MetadataCollector<'a> {
                 } else {
                     visited.insert(obj_id);
                     for (fi, field) in field_list.iter().enumerate() {
+                        let hide_key = HideKey::Field {
+                            parent_id: obj_id,
+                            field_idx: fi,
+                        };
+                        let is_hidden = self.hidden_fields.contains(&hide_key);
+                        if is_hidden {
+                            if self.show_hidden {
+                                let row = self.push_row(None);
+                                self.field_row_map.insert(row, (hide_key, true));
+                            }
+                            continue;
+                        }
+
                         if let FieldValue::ObjectRef { id, .. } = &field.value
                             && visited.contains(id)
                         {
@@ -640,6 +653,7 @@ impl<'a> MetadataCollector<'a> {
                         } else {
                             None
                         });
+                        self.field_row_map.insert(row, (hide_key, false));
                         if toggleable && let FieldValue::ObjectRef { id, .. } = field.value {
                             self.kind_map.insert(
                                 row,

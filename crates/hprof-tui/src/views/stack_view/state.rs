@@ -1729,6 +1729,9 @@ impl StackState {
         out: &mut Vec<RenderCursor>,
         visited_collections: &mut HashSet<u64>,
     ) {
+        if parent_path.segments().len() >= 18 {
+            return;
+        }
         if !visited_collections.insert(collection_id.0) {
             return;
         }
