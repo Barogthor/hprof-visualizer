@@ -2010,11 +2010,7 @@ impl<E: NavigationEngine> App<E> {
                                 ExpandTarget::Object(oid) => {
                                     if !seen_oids.contains(&oid) && !pending_oids.contains(&oid) {
                                         seen_oids.insert(oid);
-                                        self.start_object_expansion(
-                                            oid,
-                                            path,
-                                            JobPriority::Interactive,
-                                        );
+                                        self.start_object_expansion(oid, path, JobPriority::Batch);
                                     }
                                 }
                                 ExpandTarget::Collection(cid, ec) => {
@@ -2044,7 +2040,7 @@ impl<E: NavigationEngine> App<E> {
                                         cid,
                                         0,
                                         limit,
-                                        JobPriority::Interactive,
+                                        JobPriority::Batch,
                                     );
                                     self.engine.spawn_walker(cid);
                                     if let Some(pp) = self.pending_pages.get_mut(&(cid, 0)) {

@@ -1463,6 +1463,70 @@ mod object_expansion {
             "no orphaned Expanded phase under a collapsed parent"
         );
     }
+
+    #[test]
+    fn interactive_expansion_jumps_ahead_of_a_running_batch() {
+        let frames = vec![make_frame(10)];
+        let vars = vec![make_obj_var(0, 42), make_obj_var(1, 777)];
+        let parent_fields = vec![
+            FieldInfo {
+                name: "a".to_string(),
+                value: FieldValue::ObjectRef {
+                    id: 100,
+                    class_name: "A".to_string(),
+                    entry_count: None,
+                    inline_value: None,
+                },
+            },
+            FieldInfo {
+                name: "b".to_string(),
+                value: FieldValue::ObjectRef {
+                    id: 200,
+                    class_name: "B".to_string(),
+                    entry_count: None,
+                    inline_value: None,
+                },
+            },
+        ];
+        let engine = StubEngine::with_threads_and_frames(&["main"], frames)
+            .with_vars(10, vars)
+            .with_expand(42, Some(parent_fields));
+        let (mut app, spawner) = app_with_manual_spawner(engine);
+        app.handle_input(InputEvent::Enter); // → StackFrames
+        app.handle_input(InputEvent::Enter); // expand frame 10
+        app.handle_input(InputEvent::Down); // → OnVar{0,0} (ObjectRef 42)
+
+        // Expand the parent so its two ObjectRef fields become visible,
+        // collapsed descendants for BatchExpand to fan out over.
+        app.handle_input(InputEvent::Enter); // start_object_expansion(42)
+        drain(&mut app, &spawner);
+
+        // Open a stack whose cursor sits above >= 2 collapsed expandable
+        // objects, so BatchExpand (`c`) enqueues multiple Batch jobs.
+        app.handle_input(InputEvent::BatchExpand);
+        let batch_count = spawner.queued_len();
+        assert!(batch_count >= 2, "batch enqueued multiple jobs");
+
+        // A direct interactive expansion of a different object.
+        let oid = 777u64;
+        let path = NavigationPathBuilder::new(FrameId(10), VarIdx(1)).build();
+        app.start_object_expansion(oid, path.clone(), JobPriority::Interactive);
+
+        // The next released job must be the interactive one: after one
+        // release, exactly that expansion resolves while the batch jobs
+        // remain queued.
+        spawner.release_next();
+        app.poll_expansions();
+        assert!(
+            !app.pending_expansions.contains_key(&path),
+            "interactive expansion was served first"
+        );
+        assert_eq!(
+            spawner.queued_len(),
+            batch_count,
+            "all batch jobs are still queued"
+        );
+    }
 }
 
 mod collection_paging {
