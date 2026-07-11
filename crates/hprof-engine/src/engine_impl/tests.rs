@@ -1396,6 +1396,50 @@ mod collection_tests {
     }
 
     #[test]
+    fn user_class_sharing_jdk_hashmap_short_name_is_not_a_collection() {
+        // `com.acme.HashMap` collides on the short name "HashMap" but is NOT a JDK
+        // collection: it must not advertise an entry_count (it would paginate to
+        // nothing under the package-qualified dispatch).
+        let mut acc = make_int_accessor(100, 0, "size", 10);
+        acc.index
+            .class_names_by_id
+            .insert(100, "com.acme.HashMap".to_string());
+        let raw = RawInstance {
+            class_object_id: 100,
+            data: 42i32.to_be_bytes().to_vec(),
+        };
+        assert_eq!(collection_entry_count(&raw, &acc), None);
+    }
+
+    #[test]
+    fn user_class_sharing_jdk_linkedlist_short_name_is_not_a_collection() {
+        // Symmetry with the map case (the recurring LinkedList<->HashMap trap).
+        let mut acc = make_int_accessor(200, 0, "size", 10);
+        acc.index
+            .class_names_by_id
+            .insert(200, "com.acme.LinkedList".to_string());
+        let raw = RawInstance {
+            class_object_id: 200,
+            data: 9i32.to_be_bytes().to_vec(),
+        };
+        assert_eq!(collection_entry_count(&raw, &acc), None);
+    }
+
+    #[test]
+    fn qualified_jdk_linkedlist_is_a_collection() {
+        // Positive parity: the genuine JDK LinkedList still advertises entry_count.
+        let mut acc = make_int_accessor(300, 0, "size", 10);
+        acc.index
+            .class_names_by_id
+            .insert(300, "java.util.LinkedList".to_string());
+        let raw = RawInstance {
+            class_object_id: 300,
+            data: 4i32.to_be_bytes().to_vec(),
+        };
+        assert_eq!(collection_entry_count(&raw, &acc), Some(4));
+    }
+
+    #[test]
     fn plain_object_returns_none() {
         let mut acc = make_int_accessor(100, 0, "size", 10);
         acc.index

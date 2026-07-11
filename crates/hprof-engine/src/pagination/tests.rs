@@ -1923,9 +1923,8 @@ mod batch_pre_resolution {
 #[test]
 fn collection_extractors_are_registered_collections() {
     for &(name, _) in COLLECTION_EXTRACTORS {
-        let short = name.rsplit('.').next().unwrap_or(name);
         assert!(
-            crate::collection_registry::is_collection(short),
+            crate::collection_registry::is_collection(name),
             "Extractor {name} missing from collection_registry"
         );
     }
