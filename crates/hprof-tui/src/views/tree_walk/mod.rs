@@ -21,9 +21,14 @@ pub(crate) const MAX_TREE_PATH_SEGMENTS: usize = 18;
 
 /// A single visited node. One node == one rendered line == one cursor ==
 /// one metadata entry. All info the three consumers need is here.
-// The cursor consumer ([`CursorCollector`]) reads only `path` + `kind`; the
-// remaining fields (`depth`, `phase`, `object_id`, `hidden`) feed the render
-// and metadata consumers landing in Phase 3/4. Drop this allow then.
+///
+/// The cursor consumer ([`CursorCollector`]) reads only `path` + `kind`;
+/// `depth`, `phase`, `object_id`, `hidden` are read by the render consumer
+/// ([`ItemRenderer`](super::ItemRenderer)) — exercised by its own tests, but
+/// not yet wired into a production caller (Task 3.2 rewires
+/// `StackState::build_items_with_object_ids` onto it), so rustc still sees
+/// this struct's fields as dead outside `#[cfg(test)]`. Drop this allow once
+/// that wiring lands.
 #[allow(dead_code)]
 pub(crate) struct TreeNode<'a> {
     /// Semantic identity of the row. Owned (cloned per node) — a deliberate
@@ -42,10 +47,15 @@ pub(crate) struct TreeNode<'a> {
 
 /// What a visited node IS. Inert variants (`NoFields`, `Cyclic`, `Loading`,
 /// `Overflow`, `ChunkHeader`) MUST be emitted — that is the TUI-18 fix.
-// The cursor consumer matches by variant tag, so the payload fields
-// (`Frame`/`Var`/`Field`/`Static`/`Entry`/`Cyclic`/`Overflow`/`ChunkHeader`
-// data) plus the walker-unemitted `NoFrames` are read by the render/metadata
-// consumers landing in Phase 3/4. Drop this allow then.
+///
+/// The cursor consumer matches by variant tag only; the payload fields
+/// (`Frame`/`Var`/`Field`/`Static`/`Entry`/`Cyclic`/`Overflow`/`ChunkHeader`
+/// data) are read by the render consumer ([`ItemRenderer`](super::ItemRenderer))
+/// — see the `#[allow(dead_code)]` note on [`TreeNode`]; `field_idx`/
+/// `static_idx` specifically are read only by the metadata consumer
+/// (Phase 4). `NoFrames` is never constructed by the walker itself (the
+/// flat-list consumer pushes it directly when a walk produces zero nodes at
+/// all).
 #[allow(dead_code)]
 pub(crate) enum NodeKind<'a> {
     Frame {
@@ -81,8 +91,11 @@ pub(crate) trait TreeVisitor {
 
 /// Immutable inputs to the walk. Borrowed from `ExpansionRegistry` (Live)
 /// or a `PinnedSnapshot` (Snapshot).
-// `object_errors` is read by the render consumer (Phase 3) to surface failed
-// expansions; the cursor consumer never inspects it. Drop this allow then.
+///
+/// `object_errors` is read by the render consumer
+/// ([`ItemRenderer`](super::ItemRenderer)) to surface failed expansions; the
+/// cursor consumer never inspects it — see the `#[allow(dead_code)]` note on
+/// [`TreeNode`].
 #[allow(dead_code)]
 pub(crate) struct TreeData<'a> {
     pub object_fields: &'a HashMap<u64, Vec<FieldInfo>>,
@@ -746,6 +759,11 @@ fn walk_collection_entry<'a>(
 
 mod cursor_collector;
 pub(crate) use cursor_collector::CursorCollector;
+
+mod item_renderer;
+// Wired into `StackState::build_items_with_object_ids` in Task 3.2.
+#[allow(unused_imports)]
+pub(crate) use item_renderer::ItemRenderer;
 
 #[cfg(test)]
 mod tests;

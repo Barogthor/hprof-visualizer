@@ -91,7 +91,7 @@ pub(super) fn spans_with_dimmed_object_id(text: String, base_style: Style) -> Ve
 
 /// Formats a failed object label as
 /// `ShortClass — error message`.
-pub(super) fn format_failed_label(class_name: &str, err: &str) -> String {
+pub(crate) fn format_failed_label(class_name: &str, err: &str) -> String {
     let short = if class_name.is_empty() {
         "Object"
     } else {
@@ -102,7 +102,7 @@ pub(super) fn format_failed_label(class_name: &str, err: &str) -> String {
 
 /// Appends a single field row with toggle indicator and dimmed
 /// object ID.
-pub(super) fn push_field_row(
+pub(crate) fn push_field_row(
     items: &mut Vec<ListItem<'static>>,
     indent: &str,
     toggle: &str,

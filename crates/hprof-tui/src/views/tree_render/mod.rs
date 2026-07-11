@@ -8,7 +8,7 @@
 
 mod collection;
 mod expansion;
-mod helpers;
+pub(crate) mod helpers;
 mod variable;
 
 use std::collections::{HashMap, HashSet};
