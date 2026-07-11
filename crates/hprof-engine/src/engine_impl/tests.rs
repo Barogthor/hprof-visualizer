@@ -1048,6 +1048,42 @@ mod stack_frame_tests {
             "must fall back to Thread-{{serial}}"
         );
     }
+
+    #[test]
+    fn expand_object_unknown_field_type_emits_lost_fields_warning() {
+        // Class 0xC0: [int "a" (type 10)], [type 42 "bad" (unknown)], [int "size" (type 10)].
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_string(1, "a")
+            .add_string(2, "bad")
+            .add_string(3, "size")
+            .add_class(1, 0xC0, 0, 1)
+            .add_class_dump(0xC0, 0, 0, &[(1, 10), (2, 42), (3, 10)])
+            .add_instance(0x500, 0, 0xC0, &{
+                let mut d = Vec::new();
+                d.extend_from_slice(&7i32.to_be_bytes()); // a = 7
+                d.extend_from_slice(&99i32.to_be_bytes()); // never reached: stops on "bad"
+                d
+            })
+            .build();
+        let engine = engine_from_bytes(&bytes);
+
+        let fields = engine.expand_object(0x500).expect("instance decodes");
+        // The field before the unknown type is kept; "bad" and "size" are lost.
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "a");
+
+        let warnings = engine.runtime_warnings();
+        assert!(
+            warnings.iter().any(|w| matches!(
+                w,
+                crate::RuntimeWarning::LostInstanceFields {
+                    class_object_id,
+                    field_type,
+                } if *class_object_id == 0xC0 && *field_type == 42
+            )),
+            "expected LostInstanceFields{{class 0xC0, type 42}}, got {warnings:?}"
+        );
+    }
 }
 
 mod decode_prim_array_tests {

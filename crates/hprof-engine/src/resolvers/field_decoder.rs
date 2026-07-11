@@ -19,8 +19,12 @@ use crate::hprof_accessor::HprofAccessor;
 ///
 /// Field order matches the HotSpot `INSTANCE_DUMP` byte layout:
 /// subclass (leaf) fields first, superclass fields last.
-/// Unknown field types produce a break in decoding
-/// (safe fallback -- cannot determine byte width).
+/// A field whose declared type is not a recognized HPROF type code halts
+/// decoding and reports a `RuntimeWarning::LostInstanceFields` via
+/// [`HprofAccessor::report_lost_instance_fields`] (this field and every
+/// field after it in the layout are dropped). Truncated data (a known type
+/// running out of bytes) also halts decoding, but stays silent — this is
+/// the pre-existing behavior.
 ///
 /// Field names are resolved via [`HprofAccessor::field_name`],
 /// backed by data preloaded during first-pass indexing.
@@ -41,11 +45,14 @@ pub fn decode_fields(raw: &RawInstance, accessor: &dyn HprofAccessor) -> Vec<Fie
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("<field:{name_string_id}>"));
 
-        let value = match read_field_value(&mut cursor, field_type, id_size) {
-            Some(v) => v,
-            None => break,
-        };
-        fields.push(FieldInfo { name, value });
+        match read_field_value(&mut cursor, field_type, id_size) {
+            FieldRead::Value(value) => fields.push(FieldInfo { name, value }),
+            FieldRead::UnknownType => {
+                accessor.report_lost_instance_fields(raw.class_object_id, field_type);
+                break;
+            }
+            FieldRead::Truncated => break,
+        }
     }
 
     fields
@@ -86,38 +93,51 @@ fn collect_fields(class_id: u64, accessor: &dyn HprofAccessor, out: &mut Vec<(u6
     }
 }
 
-fn read_field_value(
-    cursor: &mut Cursor<&[u8]>,
-    type_code: u8,
-    id_size: IdSize,
-) -> Option<FieldValue> {
+/// Outcome of decoding a single field's bytes.
+enum FieldRead {
+    /// Successfully decoded value.
+    Value(FieldValue),
+    /// A known type whose bytes ran out mid-field (truncated instance data).
+    Truncated,
+    /// The declared type code is not a recognized HPROF field type.
+    UnknownType,
+}
+
+fn read_field_value(cursor: &mut Cursor<&[u8]>, type_code: u8, id_size: IdSize) -> FieldRead {
+    use FieldRead::{Truncated, UnknownType, Value};
+
+    // Maps an io read result to Value/Truncated, folding the repetitive `.ok()`.
+    macro_rules! val {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => Value(v),
+                Err(_) => Truncated,
+            }
+        };
+    }
+
     match type_code {
-        PRIM_TYPE_OBJECT_REF => {
-            let id = read_id(cursor, id_size).ok()?;
-            Some(if id == 0 {
-                FieldValue::Null
-            } else {
-                FieldValue::ObjectRef {
-                    id,
-                    class_name: String::new(),
-                    entry_count: None,
-                    inline_value: None,
-                }
-            })
-        }
-        PRIM_TYPE_BOOLEAN => Some(FieldValue::Bool(cursor.read_u8().ok()? != 0)),
-        PRIM_TYPE_CHAR => {
-            let code = cursor.read_u16::<BigEndian>().ok()?;
-            let ch = char::from_u32(code as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
-            Some(FieldValue::Char(ch))
-        }
-        PRIM_TYPE_FLOAT => Some(FieldValue::Float(cursor.read_f32::<BigEndian>().ok()?)),
-        PRIM_TYPE_DOUBLE => Some(FieldValue::Double(cursor.read_f64::<BigEndian>().ok()?)),
-        PRIM_TYPE_BYTE => Some(FieldValue::Byte(cursor.read_i8().ok()?)),
-        PRIM_TYPE_SHORT => Some(FieldValue::Short(cursor.read_i16::<BigEndian>().ok()?)),
-        PRIM_TYPE_INT => Some(FieldValue::Int(cursor.read_i32::<BigEndian>().ok()?)),
-        PRIM_TYPE_LONG => Some(FieldValue::Long(cursor.read_i64::<BigEndian>().ok()?)),
-        _ => None,
+        PRIM_TYPE_OBJECT_REF => match read_id(cursor, id_size) {
+            Ok(0) => Value(FieldValue::Null),
+            Ok(id) => Value(FieldValue::ObjectRef {
+                id,
+                class_name: String::new(),
+                entry_count: None,
+                inline_value: None,
+            }),
+            Err(_) => Truncated,
+        },
+        PRIM_TYPE_BOOLEAN => val!(cursor.read_u8().map(|b| FieldValue::Bool(b != 0))),
+        PRIM_TYPE_CHAR => val!(cursor.read_u16::<BigEndian>().map(|code| {
+            FieldValue::Char(char::from_u32(code as u32).unwrap_or(char::REPLACEMENT_CHARACTER))
+        })),
+        PRIM_TYPE_FLOAT => val!(cursor.read_f32::<BigEndian>().map(FieldValue::Float)),
+        PRIM_TYPE_DOUBLE => val!(cursor.read_f64::<BigEndian>().map(FieldValue::Double)),
+        PRIM_TYPE_BYTE => val!(cursor.read_i8().map(FieldValue::Byte)),
+        PRIM_TYPE_SHORT => val!(cursor.read_i16::<BigEndian>().map(FieldValue::Short)),
+        PRIM_TYPE_INT => val!(cursor.read_i32::<BigEndian>().map(FieldValue::Int)),
+        PRIM_TYPE_LONG => val!(cursor.read_i64::<BigEndian>().map(FieldValue::Long)),
+        _ => UnknownType,
     }
 }
 
@@ -424,5 +444,31 @@ mod tests {
         };
         let fields = decode_fields(&raw, &acc);
         assert!(fields.is_empty());
+    }
+
+    #[test]
+    fn decode_fields_unknown_type_keeps_prior_fields_and_stops() {
+        // Layout leaf-first: [int "a"=1] (known), [type 42 "b"=2] (unknown),
+        // [int "c"=3] (known).
+        let acc = make_accessor(
+            100,
+            0,
+            &[(1, 10), (2, 42), (3, 10)],
+            &[(1, "a"), (2, "b"), (3, "c")],
+        );
+        let mut data = Vec::new();
+        data.extend_from_slice(&5i32.to_be_bytes()); // a
+        data.extend_from_slice(&9i32.to_be_bytes()); // never read: decoding stops on "b"
+        let raw = RawInstance {
+            class_object_id: 100,
+            data,
+        };
+
+        let fields = decode_fields(&raw, &acc);
+
+        // Only the field before the unknown type is kept; "b" and "c" are lost.
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "a");
+        assert_eq!(fields[0].value, FieldValue::Int(5));
     }
 }

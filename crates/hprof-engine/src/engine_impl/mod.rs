@@ -407,6 +407,14 @@ impl HprofAccessor for Engine {
         use hprof_api::MemorySize;
         self.hfile.index.memory_size()
     }
+
+    fn report_lost_instance_fields(&self, class_object_id: u64, field_type: u8) {
+        self.runtime_warnings
+            .push(crate::runtime_warning::RuntimeWarning::LostInstanceFields {
+                class_object_id,
+                field_type,
+            });
+    }
 }
 
 #[cfg(test)]

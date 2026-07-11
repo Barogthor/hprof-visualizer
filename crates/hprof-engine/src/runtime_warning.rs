@@ -52,6 +52,15 @@ pub enum RuntimeWarning {
         /// The fallback budget in bytes that was used instead.
         fallback_bytes: u64,
     },
+    /// Instance decoding halted at a field whose HPROF type code is
+    /// unrecognized; this field and every field after it in the layout
+    /// (possibly including a collection's `size`) are dropped from the result.
+    LostInstanceFields {
+        /// Class object id whose instance layout could not be fully decoded.
+        class_object_id: u64,
+        /// The unrecognized field type code that halted decoding.
+        field_type: u8,
+    },
 }
 
 impl RuntimeWarning {
@@ -64,6 +73,9 @@ impl RuntimeWarning {
             RuntimeWarning::BudgetBelowSkeleton { .. } => (2, 0),
             RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id } => (3, *collection_id),
             RuntimeWarning::MemoryDetectionFailed { .. } => (4, 0),
+            RuntimeWarning::LostInstanceFields {
+                class_object_id, ..
+            } => (5, *class_object_id),
         }
     }
 }
@@ -99,6 +111,14 @@ impl std::fmt::Display for RuntimeWarning {
                 f,
                 "system memory detection failed; using fallback budget \
                  ({fallback_bytes} B)"
+            ),
+            RuntimeWarning::LostInstanceFields {
+                class_object_id,
+                field_type,
+            } => write!(
+                f,
+                "class {class_object_id:#x}: unknown field type {field_type}; \
+                 this and following instance fields dropped"
             ),
         }
     }
@@ -312,6 +332,30 @@ mod tests {
         };
         assert_ne!(w.dedup_key(), deg.dedup_key());
         assert_ne!(w.dedup_key(), m.dedup_key());
+    }
+
+    #[test]
+    fn lost_instance_fields_display_and_dedup_by_class() {
+        let w = RuntimeWarning::LostInstanceFields {
+            class_object_id: 0x2a,
+            field_type: 42,
+        };
+        assert!(w.to_string().contains("0x2a"));
+        assert!(w.to_string().contains("42"));
+        assert!(w.to_string().contains("dropped"));
+
+        // Dedup by class: same class, different type -> same key (one warning per class).
+        let w2 = RuntimeWarning::LostInstanceFields {
+            class_object_id: 0x2a,
+            field_type: 7,
+        };
+        assert_eq!(w.dedup_key(), w2.dedup_key());
+
+        // Discriminant distinct from existing variants.
+        let deg = RuntimeWarning::DegradedCollection {
+            collection_id: 0x2a,
+        };
+        assert_ne!(w.dedup_key(), deg.dedup_key());
     }
 
     #[test]
