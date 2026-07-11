@@ -1,7 +1,7 @@
 //! [`ObjectInspector`] implementation for [`Engine`].
 
 use crate::cache::lru::{EVICTION_TARGET, EVICTION_TRIGGER};
-use crate::engine::{FieldInfo, ObjectInspector};
+use crate::engine::{EngineMetrics, FieldInfo, ObjectInspector};
 use crate::hprof_accessor::HprofAccessor;
 use crate::mutex_ext::MutexExt;
 use crate::resolvers::extract_obj_ref_id;
@@ -27,7 +27,7 @@ impl ObjectInspector for Engine {
         let mem = self.object_cache.insert(object_id, fields.clone());
         self.memory_counter.add(mem);
         // Evict LRU entries: trigger at 80%, target 60%
-        while self.memory_counter.usage_ratio() >= EVICTION_TRIGGER {
+        while self.memory_usage_ratio() >= EVICTION_TRIGGER {
             if let Some(freed) = self.object_cache.evict_lru() {
                 let current = self.memory_counter.current();
                 self.memory_counter.subtract(freed.min(current));
@@ -36,7 +36,7 @@ impl ObjectInspector for Engine {
                 let mut si_guard = self.skip_indexes.lock_or_recover();
                 si_guard.pop_lru();
                 drop(si_guard);
-                if self.memory_counter.usage_ratio() < EVICTION_TARGET {
+                if self.memory_usage_ratio() < EVICTION_TARGET {
                     break;
                 }
             } else {

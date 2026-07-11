@@ -182,6 +182,9 @@ mod tests {
             false
         }
         fn insert_offset_batch(&self, _: &rustc_hash::FxHashMap<u64, u64>) {}
+        fn offset_capacity(&self) -> usize {
+            self.index.offset_capacity()
+        }
         fn thread_count(&self) -> usize {
             0
         }

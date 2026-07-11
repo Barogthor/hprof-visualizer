@@ -355,6 +355,18 @@ pub trait EngineMetrics {
     /// object cache.
     fn cache_bytes(&self) -> usize;
 
+    /// Live memory usage as a fraction of the budget. `0.0` when the budget is `0`
+    /// (unlimited). Unlike a raw counter ratio, this includes the live offset-cache
+    /// footprint (see [`memory_used`](Self::memory_used)), so eviction accounts for
+    /// non-evictable offset-cache growth.
+    fn memory_usage_ratio(&self) -> f64 {
+        let budget = self.memory_budget();
+        if budget == 0 {
+            return 0.0;
+        }
+        self.memory_used() as f64 / budget as f64
+    }
+
     /// Returns the percentage of attempted records
     /// successfully indexed (100.0 when the file is
     /// complete, < 100.0 for truncated/corrupt files).

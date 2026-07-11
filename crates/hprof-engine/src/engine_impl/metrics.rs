@@ -9,6 +9,7 @@ use super::Engine;
 impl EngineMetrics for Engine {
     fn memory_used(&self) -> usize {
         self.memory_counter.current()
+            + hprof_api::fxhashmap_memory_size::<u64, u64>(self.hfile.index.offset_capacity())
     }
 
     fn memory_budget(&self) -> u64 {

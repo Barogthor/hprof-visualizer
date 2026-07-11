@@ -71,6 +71,12 @@ pub(crate) trait HprofAccessor {
     /// into the offset cache.
     fn insert_offset_batch(&self, offsets: &FxHashMap<u64, u64>);
 
+    /// Returns the **capacity** (slots) of the instance-offset map.
+    ///
+    /// Read live by the memory accounting to size the offset cache's footprint
+    /// (`fxhashmap_memory_size(capacity)`) without accumulating it into the counter.
+    fn offset_capacity(&self) -> usize;
+
     // --- Format metadata ---
 
     /// Returns the identifier size (4 or 8 bytes).
@@ -180,6 +186,10 @@ impl HprofAccessor for HprofFile {
 
     fn insert_offset_batch(&self, offsets: &FxHashMap<u64, u64>) {
         self.index.insert_offset_batch(offsets)
+    }
+
+    fn offset_capacity(&self) -> usize {
+        self.index.offset_capacity()
     }
 
     fn id_size(&self) -> IdSize {

@@ -48,9 +48,10 @@ fn memory_used_equals_precise_index_static_size_for_empty_file() {
 }
 
 /// D4.1 foreground: reading a deep collection page grows the offset cache, and
-/// `memory_used()` must grow with it, keeping `memory_used() >= skeleton_bytes()`.
+/// `memory_used()` must grow with it (measured live), keeping
+/// `memory_used() >= skeleton_bytes()`.
 #[test]
-fn foreground_page_read_credits_offset_cache_growth() {
+fn foreground_page_read_grows_live_memory() {
     use crate::engine::{CollectionBrowser, EngineMetrics};
     use crate::pagination::tests::skip_index_integration::build_hashmap_n;
 
@@ -67,7 +68,7 @@ fn foreground_page_read_credits_offset_cache_growth() {
 
     assert!(
         after > before,
-        "offset-cache growth must credit the counter"
+        "offset-cache growth must be reflected by live memory_used()"
     );
     assert!(
         engine.memory_used() >= engine.skeleton_bytes(),
@@ -75,6 +76,21 @@ fn foreground_page_read_credits_offset_cache_growth() {
         engine.memory_used(),
         engine.skeleton_bytes()
     );
+}
+
+/// D4.1 construction: `memory_used()` must never read below the non-evictable
+/// skeleton, even right after construction before any offset growth occurs.
+#[test]
+fn memory_used_at_least_skeleton_from_construction() {
+    use crate::engine::EngineMetrics;
+    use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+
+    let bytes = build_hashmap_n(500, 0.0);
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&bytes).unwrap();
+    tmp.flush().unwrap();
+    let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+    assert!(engine.memory_used() >= engine.skeleton_bytes());
 }
 
 #[test]
@@ -999,6 +1015,9 @@ mod collection_tests {
             false
         }
         fn insert_offset_batch(&self, _: &rustc_hash::FxHashMap<u64, u64>) {}
+        fn offset_capacity(&self) -> usize {
+            self.index.offset_capacity()
+        }
         fn thread_count(&self) -> usize {
             0
         }
@@ -2709,24 +2728,22 @@ mod walker_integration {
 }
 
 /// D4.0: no engine_impl decode path may hand the bare `HprofFile` to an
-/// accessor argument — that seam would skip any credit routed through the
-/// Engine's own `HprofAccessor` impl. Guards against regressing the bypass fix.
+/// accessor argument — that seam would bypass the Engine's own `HprofAccessor`
+/// impl. Guards against regressing the bypass fix.
 ///
 /// Two exclusions are load-bearing, not cosmetic:
 /// - This test's own source (`tests.rs`) is skipped: the detector's match
 ///   strings are themselves shaped like the bypass, so scanning this file
 ///   would flag the guard's own definition every run.
 /// - `Engine`'s `impl HprofAccessor for Engine::read_instance` body — the
-///   single line `|| Self::read_instance(&self.hfile, obj_id),` (the
-///   `credit_offset_delta` closure L3a Task 2 wraps it in) — is skipped: it
+///   single line `Self::read_instance(&self.hfile, obj_id)` — is skipped: it
 ///   IS the shared read implementation, syntactically identical to the
 ///   caller-bypass shape this test hunts, and is deliberately kept (see
-///   task-1 brief) as the seam L3a Task 2 wraps with credit. Any other
-///   occurrence of this shape (e.g. a caller reaching for it again) is still
-///   caught.
+///   task-1 brief) as the one legitimate call site. Any other occurrence of
+///   this shape (e.g. a caller reaching for it again) is still caught.
 #[test]
 fn no_bare_file_accessor_bypass_in_engine_impl() {
-    const SHARED_READ_IMPL_BODY: &str = "|| Self::read_instance(&self.hfile, obj_id),";
+    const SHARED_READ_IMPL_BODY: &str = "Self::read_instance(&self.hfile, obj_id)";
 
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine_impl");
     let mut offenders = Vec::new();

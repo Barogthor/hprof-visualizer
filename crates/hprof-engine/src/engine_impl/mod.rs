@@ -89,7 +89,7 @@ impl Engine {
         let thread_cache = Self::build_thread_cache(&hfile, &mut notifier);
         let budget = config.effective_budget();
         let counter = Arc::new(crate::cache::MemoryCounter::new(budget));
-        counter.add(Self::initial_memory(&hfile, &thread_cache));
+        Self::seed_counter(&counter, &hfile, &thread_cache);
         Ok(Self {
             hfile,
             thread_cache,
@@ -126,7 +126,7 @@ impl Engine {
         let thread_cache = Self::build_thread_cache(&hfile, &mut notifier);
         let budget = config.effective_budget();
         let counter = Arc::new(crate::cache::MemoryCounter::new(budget));
-        counter.add(Self::initial_memory(&hfile, &thread_cache));
+        Self::seed_counter(&counter, &hfile, &thread_cache);
         Ok(Self {
             hfile,
             thread_cache,
@@ -154,6 +154,26 @@ impl Engine {
         let cache_overhead =
             hprof_api::fxhashmap_memory_size::<u32, ThreadMetadata>(thread_cache.capacity());
         index_size + cache_size + cache_overhead
+    }
+
+    /// Seeds `counter` with the non-offset skeleton so that
+    /// `memory_used() == initial_memory(..)` at construction, while leaving the
+    /// offset-cache footprint to be measured live (see [`crate::engine::EngineMetrics
+    /// ::memory_used`]).
+    ///
+    /// `memory_used()` = `counter.current() + live_offset_footprint`. Seeding with
+    /// `skeleton - offset_at_start` (instead of the full `skeleton`) means the live
+    /// offset term added back in `memory_used()` exactly cancels, so the sum equals
+    /// `skeleton` at construction — no double count, no undercount.
+    fn seed_counter(
+        counter: &crate::cache::MemoryCounter,
+        hfile: &HprofFile,
+        thread_cache: &FxHashMap<u32, ThreadMetadata>,
+    ) {
+        let skeleton = Self::initial_memory(hfile, thread_cache);
+        let offset_at_start =
+            hprof_api::fxhashmap_memory_size::<u64, u64>(hfile.index.offset_capacity());
+        counter.add(skeleton.saturating_sub(offset_at_start));
     }
 
     /// Reads an instance by offset if available, falling back to
@@ -301,11 +321,7 @@ impl HprofAccessor for Engine {
     }
 
     fn read_instance(&self, obj_id: u64) -> Option<RawInstance> {
-        crate::counting_accessor::credit_offset_delta(
-            &self.hfile.index,
-            &self.memory_counter,
-            || Self::read_instance(&self.hfile, obj_id),
-        )
+        Self::read_instance(&self.hfile, obj_id)
     }
 
     fn find_object_array(&self, id: u64) -> Option<(u64, Vec<u64>)> {
@@ -337,11 +353,11 @@ impl HprofAccessor for Engine {
     }
 
     fn insert_offset_batch(&self, offsets: &rustc_hash::FxHashMap<u64, u64>) {
-        crate::counting_accessor::credit_offset_delta(
-            &self.hfile.index,
-            &self.memory_counter,
-            || self.hfile.index.insert_offset_batch(offsets),
-        )
+        self.hfile.index.insert_offset_batch(offsets)
+    }
+
+    fn offset_capacity(&self) -> usize {
+        self.hfile.index.offset_capacity()
     }
 
     fn id_size(&self) -> IdSize {
