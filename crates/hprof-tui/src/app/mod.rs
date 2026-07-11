@@ -3,6 +3,10 @@
 //! `App` owns the navigation engine and all UI state. `run_tui` sets up
 //! the terminal and drives the 16ms event loop (60 fps target, NFR4).
 
+// Consumers land in later tasks of the L2 lot (TUI-07 socle).
+#[allow(dead_code)]
+mod spawner;
+
 use std::{
     collections::{HashMap, HashSet},
     io,
