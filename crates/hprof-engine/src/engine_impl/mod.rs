@@ -58,8 +58,8 @@ pub struct Engine {
     /// Active background walkers keyed by collection ID.
     pub(super) walkers: Mutex<StdHashMap<u64, crate::pagination::WalkerHandle>>,
     /// On-demand cache for resolved hprof string refs.
-    /// Not tracked by `memory_counter` — bounded by
-    /// distinct string IDs (typically < 200 KB).
+    /// Bounded by distinct string IDs (typically < 200 KB).
+    /// Each insert is credited to `memory_counter` (D4.4).
     pub(super) string_cache: Mutex<FxHashMap<u64, Arc<str>>>,
     /// Warnings emitted during navigation (deduped, capped). Populated by
     /// pagination and cache paths in later lots.
@@ -89,8 +89,8 @@ impl Engine {
         let thread_cache = Self::build_thread_cache(&hfile, &mut notifier);
         let budget = config.effective_budget();
         let counter = Arc::new(crate::cache::MemoryCounter::new(budget));
-        Self::seed_counter(&counter, &hfile, &thread_cache);
-        Ok(Self {
+        let skeleton = Self::seed_counter(&counter, &hfile, &thread_cache);
+        let engine = Self {
             hfile,
             thread_cache,
             memory_counter: counter,
@@ -100,7 +100,9 @@ impl Engine {
             string_cache: Mutex::new(FxHashMap::default()),
             runtime_warnings: crate::runtime_warning::RuntimeWarningLog::default(),
             degraded: crate::runtime_warning::DegradedRegistry::default(),
-        })
+        };
+        engine.warn_if_budget_below_skeleton(budget, skeleton);
+        Ok(engine)
     }
 
     /// Opens `path`, runs the first-pass indexer with
@@ -126,8 +128,8 @@ impl Engine {
         let thread_cache = Self::build_thread_cache(&hfile, &mut notifier);
         let budget = config.effective_budget();
         let counter = Arc::new(crate::cache::MemoryCounter::new(budget));
-        Self::seed_counter(&counter, &hfile, &thread_cache);
-        Ok(Self {
+        let skeleton = Self::seed_counter(&counter, &hfile, &thread_cache);
+        let engine = Self {
             hfile,
             thread_cache,
             memory_counter: counter,
@@ -137,7 +139,9 @@ impl Engine {
             string_cache: Mutex::new(FxHashMap::default()),
             runtime_warnings: crate::runtime_warning::RuntimeWarningLog::default(),
             degraded: crate::runtime_warning::DegradedRegistry::default(),
-        })
+        };
+        engine.warn_if_budget_below_skeleton(budget, skeleton);
+        Ok(engine)
     }
 
     /// Returns the identifier size used in this heap dump.
@@ -159,7 +163,8 @@ impl Engine {
     /// Seeds `counter` with the non-offset skeleton so that
     /// `memory_used() == initial_memory(..)` at construction, while leaving the
     /// offset-cache footprint to be measured live (see [`crate::engine::EngineMetrics
-    /// ::memory_used`]).
+    /// ::memory_used`]). Returns the skeleton size so callers can run the ENG-20
+    /// budget check without recomputing it.
     ///
     /// `memory_used()` = `counter.current() + live_offset_footprint`. Seeding with
     /// `skeleton - offset_at_start` (instead of the full `skeleton`) means the live
@@ -169,11 +174,24 @@ impl Engine {
         counter: &crate::cache::MemoryCounter,
         hfile: &HprofFile,
         thread_cache: &FxHashMap<u32, ThreadMetadata>,
-    ) {
+    ) -> usize {
         let skeleton = Self::initial_memory(hfile, thread_cache);
         let offset_at_start =
             hprof_api::fxhashmap_memory_size::<u64, u64>(hfile.index.offset_capacity());
         counter.add(skeleton.saturating_sub(offset_at_start));
+        skeleton
+    }
+
+    /// ENG-20: warns once if `budget` is already filled past `EVICTION_TARGET` by
+    /// the non-evictable `skeleton` alone — cache churn is expected from the
+    /// first `expand_object` call. `budget == 0` means unlimited (D7) and must
+    /// never warn.
+    fn warn_if_budget_below_skeleton(&self, budget: u64, skeleton: usize) {
+        if budget > 0 && skeleton as f64 >= budget as f64 * crate::cache::lru::EVICTION_TARGET {
+            self.runtime_warnings.push(
+                crate::runtime_warning::RuntimeWarning::BudgetBelowSkeleton { budget, skeleton },
+            );
+        }
     }
 
     /// Reads an instance by offset if available, falling back to
@@ -239,6 +257,8 @@ impl Engine {
             return Arc::clone(cached);
         }
         let resolved: Arc<str> = self.hfile.resolve_string(sref).into();
+        self.memory_counter
+            .add(std::mem::size_of::<u64>() + resolved.len());
         cache.insert(sref.id, Arc::clone(&resolved));
         resolved
     }

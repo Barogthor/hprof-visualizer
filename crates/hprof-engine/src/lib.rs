@@ -57,6 +57,10 @@ pub use runtime_warning::RuntimeWarning;
 ///   (50% of total RAM via `sysinfo`)
 /// - `Some(n)` → explicit override in bytes
 ///
+/// A resolved budget of `0` means **unlimited**: no eviction and no walker
+/// self-cancellation. Whether to reject/warn on an explicit `0` is a CLI
+/// concern (CLI-05), out of scope here.
+///
 /// Story 6.1 will add TOML config file support.
 #[derive(Debug, Default)]
 pub struct EngineConfig {

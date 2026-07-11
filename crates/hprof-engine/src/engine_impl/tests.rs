@@ -106,6 +106,60 @@ fn runtime_warnings_empty_after_construction() {
     assert_eq!(engine.runtime_warnings_suppressed(), 0);
 }
 
+/// ENG-20: a budget the immovable skeleton already fills past
+/// `EVICTION_TARGET` emits one `BudgetBelowSkeleton` warning at construction.
+#[test]
+fn tiny_budget_warns_below_skeleton_at_construction() {
+    use crate::runtime_warning::RuntimeWarning;
+
+    let bytes = minimal_hprof_bytes();
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&bytes).unwrap();
+    tmp.flush().unwrap();
+    let engine = Engine::from_file(
+        tmp.path(),
+        &EngineConfig {
+            budget_bytes: Some(1),
+        },
+    )
+    .unwrap();
+
+    assert!(
+        engine
+            .runtime_warnings()
+            .iter()
+            .any(|w| matches!(w, RuntimeWarning::BudgetBelowSkeleton { .. })),
+        "a below-skeleton budget must warn at construction"
+    );
+}
+
+/// ENG-20: `budget == 0` means unlimited (D7) and must never warn, even
+/// though the skeleton trivially satisfies `skeleton >= 0 * EVICTION_TARGET`.
+#[test]
+fn zero_budget_never_warns_below_skeleton() {
+    use crate::runtime_warning::RuntimeWarning;
+
+    let bytes = minimal_hprof_bytes();
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&bytes).unwrap();
+    tmp.flush().unwrap();
+    let engine = Engine::from_file(
+        tmp.path(),
+        &EngineConfig {
+            budget_bytes: Some(0),
+        },
+    )
+    .unwrap();
+
+    assert!(
+        !engine
+            .runtime_warnings()
+            .iter()
+            .any(|w| matches!(w, RuntimeWarning::BudgetBelowSkeleton { .. })),
+        "budget_bytes == 0 (unlimited) must never warn"
+    );
+}
+
 #[test]
 fn runtime_warnings_surface_through_metrics() {
     use crate::runtime_warning::RuntimeWarning;
@@ -496,6 +550,34 @@ mod stack_frame_tests {
         let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8).build();
         let engine = engine_from_bytes(&bytes);
         assert!(engine.get_stack_frames(999).is_empty());
+    }
+
+    /// D4.4: resolving strings (method/class/source-file names, none of which
+    /// are pre-populated `field_names`) populates `string_cache`, and that
+    /// memory is credited to the counter (which live memory accounting
+    /// includes via `memory_used`).
+    #[test]
+    fn string_cache_insert_credits_counter() {
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_string(1, "myMethod")
+            .add_string(2, "()")
+            .add_string(3, "Foo.java")
+            .add_string(4, "com/example/Foo")
+            .add_class(1, 100, 0, 4)
+            .add_stack_frame(50, 1, 2, 3, 1, 5)
+            .add_stack_trace(10, 1, &[50])
+            .add_thread(1, 200, 10, 1, 0, 0)
+            .build();
+        let engine = engine_from_bytes(&bytes);
+        let before = engine.memory_used();
+
+        let frames = engine.get_stack_frames(1);
+
+        assert_eq!(frames.len(), 1);
+        assert!(
+            engine.memory_used() > before,
+            "resolved strings must be credited"
+        );
     }
 
     #[test]
