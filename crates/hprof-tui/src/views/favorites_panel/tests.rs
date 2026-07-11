@@ -1,6 +1,6 @@
 //! Tests for the favorites panel: rendering, scroll state, row metadata, and toggles.
 
-use hprof_engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue, VariableInfo, VariableValue};
+use hprof_engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue, VariableInfo};
 use ratatui::{Terminal, backend::TestBackend};
 use std::collections::{HashMap, HashSet};
 
@@ -34,7 +34,7 @@ fn make_frame_item() -> PinnedItem {
         snapshot: PinnedSnapshot::Frame {
             variables: vec![VariableInfo {
                 index: 0,
-                value: VariableValue::Null,
+                value: FieldValue::Null,
             }],
             object_fields: HashMap::new(),
             object_static_fields: HashMap::new(),
@@ -99,10 +99,11 @@ fn make_frame_with_nested_objects() -> PinnedItem {
         snapshot: PinnedSnapshot::Frame {
             variables: vec![VariableInfo {
                 index: 0,
-                value: VariableValue::ObjectRef {
+                value: FieldValue::ObjectRef {
                     id: 10,
                     class_name: "Node".to_string(),
                     entry_count: None,
+                    inline_value: None,
                 },
             }],
             object_fields,
@@ -225,10 +226,11 @@ mod rendering_tests {
             snapshot: PinnedSnapshot::Frame {
                 variables: vec![VariableInfo {
                     index: 0,
-                    value: VariableValue::ObjectRef {
+                    value: FieldValue::ObjectRef {
                         id: 999,
                         class_name: "Node".to_string(),
                         entry_count: None,
+                        inline_value: None,
                     },
                 }],
                 object_fields: HashMap::new(),
@@ -309,10 +311,11 @@ mod rendering_tests {
             snapshot: PinnedSnapshot::Frame {
                 variables: vec![VariableInfo {
                     index: 0,
-                    value: VariableValue::ObjectRef {
+                    value: FieldValue::ObjectRef {
                         id: 1,
                         class_name: "Node".to_string(),
                         entry_count: None,
+                        inline_value: None,
                     },
                 }],
                 object_fields,
@@ -376,10 +379,11 @@ mod rendering_tests {
             snapshot: PinnedSnapshot::Frame {
                 variables: vec![VariableInfo {
                     index: 0,
-                    value: VariableValue::ObjectRef {
+                    value: FieldValue::ObjectRef {
                         id: 10,
                         class_name: "Node".to_string(),
                         entry_count: None,
+                        inline_value: None,
                     },
                 }],
                 object_fields: object_fields.clone(),
@@ -656,10 +660,11 @@ mod row_metadata_tests {
             snapshot: PinnedSnapshot::Frame {
                 variables: vec![VariableInfo {
                     index: 0,
-                    value: VariableValue::ObjectRef {
+                    value: FieldValue::ObjectRef {
                         id: 10,
                         class_name: "Node".to_string(),
                         entry_count: None,
+                        inline_value: None,
                     },
                 }],
                 object_fields: object_fields.clone(),
@@ -717,10 +722,11 @@ mod row_metadata_tests {
             snapshot: PinnedSnapshot::Frame {
                 variables: vec![VariableInfo {
                     index: 0,
-                    value: VariableValue::ObjectRef {
+                    value: FieldValue::ObjectRef {
                         id: 999,
                         class_name: "Node".to_string(),
                         entry_count: None,
+                        inline_value: None,
                     },
                 }],
                 object_fields: HashMap::new(),
@@ -855,10 +861,11 @@ mod row_metadata_tests {
             snapshot: PinnedSnapshot::Frame {
                 variables: vec![VariableInfo {
                     index: 0,
-                    value: VariableValue::ObjectRef {
+                    value: FieldValue::ObjectRef {
                         id: 1,
                         class_name: "A".to_string(),
                         entry_count: None,
+                        inline_value: None,
                     },
                 }],
                 object_fields,
@@ -948,11 +955,11 @@ mod hide_field_tests {
                 variables: vec![
                     VariableInfo {
                         index: 0,
-                        value: VariableValue::Null,
+                        value: FieldValue::Null,
                     },
                     VariableInfo {
                         index: 1,
-                        value: VariableValue::Null,
+                        value: FieldValue::Null,
                     },
                 ],
                 object_fields: HashMap::new(),
@@ -1274,18 +1281,20 @@ mod path_based_collapse_tests {
                 variables: vec![
                     VariableInfo {
                         index: 0,
-                        value: VariableValue::ObjectRef {
+                        value: FieldValue::ObjectRef {
                             id: 0x1234,
                             class_name: "Obj".to_string(),
                             entry_count: None,
+                            inline_value: None,
                         },
                     },
                     VariableInfo {
                         index: 1,
-                        value: VariableValue::ObjectRef {
+                        value: FieldValue::ObjectRef {
                             id: 0x1234,
                             class_name: "Obj".to_string(),
                             entry_count: None,
+                            inline_value: None,
                         },
                     },
                 ],
@@ -1399,10 +1408,11 @@ mod path_based_collapse_tests {
             snapshot: PinnedSnapshot::Frame {
                 variables: vec![VariableInfo {
                     index: 0,
-                    value: VariableValue::ObjectRef {
+                    value: FieldValue::ObjectRef {
                         id: 0xAA,
                         class_name: "MyEnum".to_string(),
                         entry_count: None,
+                        inline_value: None,
                     },
                 }],
                 object_fields,

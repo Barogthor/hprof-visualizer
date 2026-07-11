@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hprof_engine::{EntryInfo, FieldInfo, FieldValue, VariableInfo, VariableValue};
+use hprof_engine::{EntryInfo, FieldInfo, FieldValue, VariableInfo};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -385,7 +385,7 @@ impl<'a> MetadataCollector<'a> {
     }
 
     fn collect_var_row(&mut self, var: &VariableInfo, path: NavigationPath) {
-        let VariableValue::ObjectRef {
+        let FieldValue::ObjectRef {
             id, entry_count, ..
         } = var.value
         else {

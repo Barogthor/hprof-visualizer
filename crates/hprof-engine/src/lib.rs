@@ -38,7 +38,7 @@ mod runtime_warning;
 pub use engine::{
     CollectionBrowser, CollectionPage, EngineMetrics, EntryInfo, FieldInfo, FieldValue, FrameInfo,
     LineNumber, NavigationEngine, ObjectInspector, ThreadInfo, ThreadNavigation, ThreadState,
-    VariableInfo, VariableValue,
+    VariableInfo,
 };
 pub use engine_impl::Engine;
 pub use runtime_warning::RuntimeWarning;

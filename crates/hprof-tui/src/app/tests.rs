@@ -1,7 +1,7 @@
 use hprof_engine::{
     CollectionBrowser, CollectionPage, EngineMetrics, EntryInfo, FieldInfo, FieldValue, FrameInfo,
     LineNumber, NavigationEngine, ObjectInspector, ThreadInfo, ThreadNavigation, ThreadState,
-    VariableInfo, VariableValue,
+    VariableInfo,
 };
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -387,10 +387,11 @@ fn make_frame(frame_id: u64) -> FrameInfo {
 fn make_obj_var(index: usize, object_id: u64) -> VariableInfo {
     VariableInfo {
         index,
-        value: VariableValue::ObjectRef {
+        value: FieldValue::ObjectRef {
             id: object_id,
             class_name: "Object".to_string(),
             entry_count: None,
+            inline_value: None,
         },
     }
 }
@@ -738,8 +739,8 @@ mod stack_navigation {
 
     #[test]
     fn variable_value_variants_accessible_via_hprof_engine() {
-        let v = VariableValue::Null;
-        assert_eq!(v, VariableValue::Null);
+        let v = FieldValue::Null;
+        assert_eq!(v, FieldValue::Null);
     }
 
     #[test]
@@ -1236,10 +1237,11 @@ mod collection_paging {
         }];
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 888,
                 class_name: "Object[]".to_string(),
                 entry_count: Some(ec),
+                inline_value: None,
             },
         }];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
@@ -1592,10 +1594,11 @@ mod collection_paging {
         }];
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 888,
                 class_name: "int[]".to_string(),
                 entry_count: Some(5),
+                inline_value: None,
             },
         }];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
@@ -2850,10 +2853,11 @@ mod favorites {
         let frames = vec![make_frame(10)];
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 889,
                 class_name: "Object[]".to_string(),
                 entry_count: Some(3),
+                inline_value: None,
             },
         }];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
@@ -2895,10 +2899,11 @@ mod favorites {
         let frames = vec![make_frame(10)];
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 889,
                 class_name: "Object[]".to_string(),
                 entry_count: Some(3),
+                inline_value: None,
             },
         }];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames)
@@ -3907,10 +3912,11 @@ mod async_navigation {
         let frames = vec![make_frame(10)];
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 889,
                 class_name: "Object[]".to_string(),
                 entry_count: Some(3),
+                inline_value: None,
             },
         }];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);

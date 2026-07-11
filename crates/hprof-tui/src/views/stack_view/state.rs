@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hprof_engine::{FieldInfo, FieldValue, FrameInfo, VariableInfo, VariableValue};
+use hprof_engine::{FieldInfo, FieldValue, FrameInfo, VariableInfo};
 use ratatui::{
     text::{Line, Span},
     widgets::{ListItem, ListState},
@@ -148,7 +148,7 @@ impl StackState {
     fn var_object_id(&self, frame_id: u64, var_idx: usize) -> Option<u64> {
         let vars = self.vars.get(&frame_id)?;
         let var = vars.get(var_idx)?;
-        if let VariableValue::ObjectRef { id, .. } = var.value {
+        if let FieldValue::ObjectRef { id, .. } = var.value {
             Some(id)
         } else {
             None
@@ -244,7 +244,7 @@ impl StackState {
         };
         let vars = self.vars.get(&frame_id)?;
         let var = vars.get(var_idx)?;
-        if let VariableValue::ObjectRef { entry_count, .. } = &var.value {
+        if let FieldValue::ObjectRef { entry_count, .. } = &var.value {
             *entry_count
         } else {
             None
@@ -1009,7 +1009,7 @@ impl StackState {
                 let object_ids: Vec<u64> = cached_vars
                     .iter()
                     .filter_map(|v| {
-                        if let VariableValue::ObjectRef { id, .. } = v.value {
+                        if let FieldValue::ObjectRef { id, .. } = v.value {
                             Some(id)
                         } else {
                             None
@@ -1105,7 +1105,7 @@ impl StackState {
         };
         let vars = self.vars.get(&fid.0)?;
         let var = vars.get(vidx.0)?;
-        let VariableValue::ObjectRef {
+        let FieldValue::ObjectRef {
             id, entry_count, ..
         } = var.value
         else {
@@ -1491,7 +1491,7 @@ impl StackState {
                     for (vi, var) in vars.iter().enumerate() {
                         let var_path = NavigationPathBuilder::new(fid, VarIdx(vi)).build();
                         out.push(RenderCursor::At(var_path.clone()));
-                        if let VariableValue::ObjectRef {
+                        if let FieldValue::ObjectRef {
                             id: object_id,
                             entry_count,
                             ..

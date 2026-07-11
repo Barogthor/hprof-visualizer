@@ -11,11 +11,8 @@ use thread_resolver::ThreadMetadata;
 pub(crate) use thread_resolver::thread_state_from_status;
 
 #[cfg(test)]
-pub(crate) use object_metadata::truncate_inline;
-pub(crate) use object_metadata::{
-    collection_entry_count, decode_prim_array_as_string, field_byte_size, prim_array_type_name,
-    resolve_object_metadata,
-};
+pub(crate) use object_metadata::{collection_entry_count, truncate_inline};
+pub(crate) use object_metadata::{decode_prim_array_as_string, resolve_object_metadata};
 
 mod collection_browser;
 mod metrics;
@@ -123,11 +120,6 @@ impl Engine {
             engine.runtime_warnings.push(w);
         }
         Ok(engine)
-    }
-
-    /// Returns the identifier size used in this heap dump.
-    fn id_size(&self) -> IdSize {
-        self.hfile.id_size()
     }
 
     /// Computes initial memory usage from PreciseIndex +

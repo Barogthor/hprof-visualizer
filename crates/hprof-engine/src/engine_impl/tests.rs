@@ -411,7 +411,7 @@ mod stack_frame_tests {
     use hprof_parser::HprofTestBuilder;
 
     use super::*;
-    use crate::engine::{LineNumber, VariableValue};
+    use crate::engine::LineNumber;
 
     fn engine_from_bytes(bytes: &[u8]) -> Engine {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -599,7 +599,7 @@ mod stack_frame_tests {
         assert_eq!(vars[0].index, 0);
         assert!(matches!(
             vars[0].value,
-            VariableValue::ObjectRef { id: 42, .. }
+            FieldValue::ObjectRef { id: 42, .. }
         ));
     }
 
@@ -619,7 +619,7 @@ mod stack_frame_tests {
         let engine = engine_from_bytes(&bytes);
         let vars = engine.get_local_variables(50);
         assert_eq!(vars.len(), 1);
-        assert_eq!(vars[0].value, VariableValue::Null);
+        assert_eq!(vars[0].value, FieldValue::Null);
     }
 
     #[test]
@@ -651,10 +651,11 @@ mod stack_frame_tests {
         assert_eq!(vars.len(), 1);
         assert_eq!(
             vars[0].value,
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 id: 42,
                 class_name: "sun.misc.NativeReferenceQueue".to_string(),
                 entry_count: None,
+                inline_value: None,
             }
         );
     }
@@ -679,10 +680,11 @@ mod stack_frame_tests {
         assert_eq!(vars.len(), 1);
         assert_eq!(
             vars[0].value,
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 id: 0x999,
                 class_name: "Object".to_string(),
                 entry_count: None,
+                inline_value: None,
             }
         );
     }
@@ -705,7 +707,7 @@ mod stack_frame_tests {
         let vars = engine.get_local_variables(50);
         assert_eq!(vars.len(), 1);
         match &vars[0].value {
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 class_name,
                 entry_count,
                 ..
@@ -736,7 +738,7 @@ mod stack_frame_tests {
         let vars = engine.get_local_variables(50);
         assert_eq!(vars.len(), 1);
         match &vars[0].value {
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 class_name,
                 entry_count,
                 ..
@@ -767,7 +769,7 @@ mod stack_frame_tests {
         let vars = engine.get_local_variables(50);
         assert_eq!(vars.len(), 1);
         match &vars[0].value {
-            VariableValue::ObjectRef { entry_count, .. } => {
+            FieldValue::ObjectRef { entry_count, .. } => {
                 assert_eq!(*entry_count, None);
             }
             _ => panic!("expected ObjectRef"),
@@ -791,7 +793,7 @@ mod stack_frame_tests {
         let engine = engine_from_bytes(&bytes);
         let vars = engine.get_local_variables(50);
         match &vars[0].value {
-            VariableValue::ObjectRef { entry_count, .. } => {
+            FieldValue::ObjectRef { entry_count, .. } => {
                 assert_eq!(*entry_count, Some(0));
             }
             _ => panic!("expected ObjectRef"),
@@ -819,7 +821,7 @@ mod stack_frame_tests {
         let vars = engine.get_local_variables(50);
         assert_eq!(vars.len(), 1);
         match &vars[0].value {
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 class_name,
                 entry_count,
                 ..
@@ -828,6 +830,53 @@ mod stack_frame_tests {
                 assert_eq!(*entry_count, Some(3));
             }
             _ => panic!("expected ObjectRef"),
+        }
+    }
+
+    #[test]
+    fn get_local_variables_string_root_has_inline_value() {
+        // A local variable pointing to a java.lang.String instance must get
+        // the same inline_value metadata a String field would (ENG-09):
+        // FieldValue::ObjectRef { inline_value: Some(_), .. }, not
+        // FieldValue::ObjectRef { inline_value: None, .. }.
+        let content = "hello";
+        let char_bytes: Vec<u8> = content
+            .encode_utf16()
+            .flat_map(|c| c.to_be_bytes())
+            .collect();
+        let num_chars = content.encode_utf16().count() as u32;
+        let array_field_data = 0x300u64.to_be_bytes().to_vec();
+
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_string(1, "foo")
+            .add_string(2, "()")
+            .add_string(3, "")
+            .add_string(4, "Foo")
+            .add_string(5, "value")
+            .add_string(6, "java/lang/String")
+            .add_class(1, 100, 0, 4)
+            .add_class(2, 1000, 0, 6)
+            .add_stack_frame(50, 1, 2, 3, 1, 1)
+            .add_stack_trace(10, 1, &[50])
+            .add_thread(1, 200, 10, 1, 0, 0)
+            .add_class_dump(1000, 0, 8, &[(5, 2u8)]) // one ObjectRef field named "value"
+            .add_instance(0x200, 0, 1000, &array_field_data)
+            .add_prim_array(0x300, 0, num_chars, 5, &char_bytes)
+            .add_java_frame_root(0x200, 1, 0)
+            .build();
+        let engine = engine_from_bytes(&bytes);
+        let vars = engine.get_local_variables(50);
+        assert_eq!(vars.len(), 1);
+        match &vars[0].value {
+            FieldValue::ObjectRef {
+                class_name,
+                inline_value,
+                ..
+            } => {
+                assert_eq!(class_name, "java.lang.String");
+                assert_eq!(inline_value.as_deref(), Some("\"hello\""));
+            }
+            _ => panic!("expected ObjectRef with inline_value"),
         }
     }
 

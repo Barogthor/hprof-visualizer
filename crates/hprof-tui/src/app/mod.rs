@@ -14,7 +14,7 @@ use std::{
 };
 
 use crossterm::event::{self, Event, KeyEventKind};
-use hprof_engine::{CollectionPage, FieldInfo, FieldValue, NavigationEngine, VariableValue};
+use hprof_engine::{CollectionPage, FieldInfo, FieldValue, NavigationEngine};
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
@@ -281,7 +281,7 @@ impl<E: NavigationEngine> App<E> {
                 .get(&frame_id)
                 .and_then(|vars| vars.get(var_idx))
                 .and_then(|var| {
-                    if let VariableValue::ObjectRef { id, .. } = var.value {
+                    if let FieldValue::ObjectRef { id, .. } = var.value {
                         Some(id)
                     } else {
                         None

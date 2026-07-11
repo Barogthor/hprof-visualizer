@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use hprof_engine::{VariableInfo, VariableValue};
+use hprof_engine::{FieldValue, VariableInfo};
 use ratatui::style::Style;
 
 use crate::theme::THEME;
@@ -25,10 +25,11 @@ pub(super) fn append_var(
     items: &mut Vec<ratatui::widgets::ListItem<'static>>,
     path: Option<NavigationPath>,
 ) {
-    let VariableValue::ObjectRef {
+    let FieldValue::ObjectRef {
         id,
         class_name,
         entry_count,
+        ..
     } = &var.value
     else {
         push_field_row(

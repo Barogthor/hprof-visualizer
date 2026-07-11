@@ -1,6 +1,4 @@
-use hprof_engine::{
-    CollectionPage, FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo, VariableValue,
-};
+use hprof_engine::{CollectionPage, FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo};
 use ratatui::widgets::{List, ListItem};
 
 use super::expansion::ExpansionRegistry;
@@ -22,12 +20,13 @@ fn make_var(index: usize, object_id: u64) -> VariableInfo {
     VariableInfo {
         index,
         value: if object_id == 0 {
-            VariableValue::Null
+            FieldValue::Null
         } else {
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 id: object_id,
                 class_name: "Object".to_string(),
                 entry_count: None,
+                inline_value: None,
             }
         },
     }
@@ -36,10 +35,11 @@ fn make_var(index: usize, object_id: u64) -> VariableInfo {
 fn make_var_object_ref(index: usize, object_id: u64) -> VariableInfo {
     VariableInfo {
         index,
-        value: VariableValue::ObjectRef {
+        value: FieldValue::ObjectRef {
             id: object_id,
             class_name: "Object".to_string(),
             entry_count: None,
+            inline_value: None,
         },
     }
 }
@@ -1883,10 +1883,11 @@ mod collection_tests {
         let mut state = StackState::new(frames);
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 0xA00,
                 class_name: "Object[]".to_string(),
                 entry_count: Some(42),
+                inline_value: None,
             },
         }];
         state.toggle_expand(10, vars);
@@ -1900,10 +1901,11 @@ mod collection_tests {
         let mut state = StackState::new(frames);
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 0xA01,
                 class_name: "Foo".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         }];
         state.toggle_expand(10, vars);
@@ -1924,10 +1926,11 @@ mod collection_tests {
         let mut state = StackState::new(frames);
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 0xA00,
                 class_name: "Object[]".to_string(),
                 entry_count: Some(3),
+                inline_value: None,
             },
         }];
         state.toggle_expand(10, vars);
@@ -2116,10 +2119,11 @@ mod collection_tests {
             10,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::ObjectRef {
+                value: FieldValue::ObjectRef {
                     id: outer_id,
                     class_name: "Object[]".to_string(),
                     entry_count: Some(1),
+                    inline_value: None,
                 },
             }],
         );
@@ -2216,10 +2220,11 @@ mod collection_tests {
         let mut state = StackState::new(frames);
         let collection_var = VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 0xAB,
                 class_name: "ArrayList".to_string(),
                 entry_count: Some(5),
+                inline_value: None,
             },
         };
         state.toggle_expand(10, vec![collection_var]);
@@ -2244,10 +2249,11 @@ mod collection_tests {
         let mut state = StackState::new(frames);
         let obj_var = VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 100,
                 class_name: "MyObject".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         };
         state.toggle_expand(10, vec![obj_var]);
@@ -4116,10 +4122,11 @@ fn expand_target_at_collection_entry_path() {
     // Var 0 is a collection (entry_count = Some(3))
     let vars = vec![VariableInfo {
         index: 0,
-        value: VariableValue::ObjectRef {
+        value: FieldValue::ObjectRef {
             id: 42,
             class_name: "ArrayList".to_string(),
             entry_count: Some(3),
+            inline_value: None,
         },
     }];
     let mut state = StackState::new(frames);
@@ -4205,10 +4212,11 @@ fn expand_target_at_collection_entry_child_field() {
     let frames = vec![make_frame(10)];
     let vars = vec![VariableInfo {
         index: 0,
-        value: VariableValue::ObjectRef {
+        value: FieldValue::ObjectRef {
             id: 42,
             class_name: "ArrayList".to_string(),
             entry_count: Some(3),
+            inline_value: None,
         },
     }];
     let mut state = StackState::new(frames);
@@ -4357,58 +4365,65 @@ fn scenario_expand_through_collection_field_into_entry_children() {
     let vars = vec![
         VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 100,
                 class_name: "FixtureOptions".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         },
         VariableInfo {
             index: 1,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 101,
                 class_name: "ProfileSpec".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         },
         VariableInfo {
             index: 2,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 102,
                 class_name: "Scenario01StackFrameTypes".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         },
         VariableInfo {
             index: 3,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 103,
                 class_name: "UnixPath".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         },
         VariableInfo {
             index: 4,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 400,
                 class_name: "ScenarioHandle".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         },
         VariableInfo {
             index: 5,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 105,
                 class_name: "ArrayList".to_string(),
                 entry_count: Some(1),
+                inline_value: None,
             },
         },
         VariableInfo {
             index: 6,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 106,
                 class_name: "UnixPath".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         },
     ];

@@ -78,32 +78,20 @@ pub struct FrameInfo {
     pub has_variables: bool,
 }
 
-/// The value of a local variable (GC root) for a stack frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VariableValue {
-    /// Null reference (object_id == 0).
-    Null,
-    /// Non-null object reference with resolved class name.
-    ObjectRef {
-        /// Heap object ID.
-        id: u64,
-        /// Resolved class name, or `"Object"` if unresolvable.
-        class_name: String,
-        /// Element count if the object is a collection or array, `None` otherwise.
-        entry_count: Option<u64>,
-    },
-}
-
 /// One local variable entry for a stack frame.
 ///
 /// hprof `GC_ROOT_JAVA_FRAME` records carry object IDs but no variable names.
 /// Variables are numbered by their 0-based position in the root list.
+///
+/// A frame-root value is always [`FieldValue::Null`] or [`FieldValue::ObjectRef`]
+/// (never a primitive variant); it reuses `FieldValue` so a local variable pointing
+/// to a `java.lang.String` gets the same `inline_value` metadata a String field would.
 #[derive(Debug, Clone)]
 pub struct VariableInfo {
     /// 0-based index in the frame's root list (used as display label).
     pub index: usize,
     /// Resolved variable value.
-    pub value: VariableValue,
+    pub value: FieldValue,
 }
 
 /// Value of one object field, decoded from instance data bytes.
@@ -188,20 +176,9 @@ impl MemorySize for FrameInfo {
     }
 }
 
-impl MemorySize for VariableValue {
-    fn memory_size(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + match self {
-                VariableValue::Null => 0,
-                VariableValue::ObjectRef { class_name, .. } => class_name.capacity(),
-            }
-    }
-}
-
 impl MemorySize for VariableInfo {
     fn memory_size(&self) -> usize {
-        std::mem::size_of::<Self>() + self.value.memory_size()
-            - std::mem::size_of::<VariableValue>()
+        std::mem::size_of::<Self>() + self.value.memory_size() - std::mem::size_of::<FieldValue>()
     }
 }
 
@@ -446,7 +423,7 @@ mod tests {
         fn get_local_variables(&self, _frame_id: u64) -> Vec<VariableInfo> {
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::Null,
+                value: FieldValue::Null,
             }]
         }
     }
@@ -528,32 +505,6 @@ mod tests {
         }
 
         #[test]
-        fn variable_value_null_and_object_ref_variants_exist() {
-            assert_eq!(VariableValue::Null, VariableValue::Null);
-            let oref = VariableValue::ObjectRef {
-                id: 1,
-                class_name: "Object".to_string(),
-                entry_count: None,
-            };
-            assert_eq!(
-                oref,
-                VariableValue::ObjectRef {
-                    id: 1,
-                    class_name: "Object".to_string(),
-                    entry_count: None,
-                }
-            );
-            assert_ne!(
-                VariableValue::Null,
-                VariableValue::ObjectRef {
-                    id: 0,
-                    class_name: "Object".to_string(),
-                    entry_count: None,
-                }
-            );
-        }
-
-        #[test]
         fn thread_state_variants_are_distinct() {
             assert_ne!(ThreadState::Unknown, ThreadState::Runnable);
             assert_ne!(ThreadState::Runnable, ThreadState::Waiting);
@@ -596,19 +547,21 @@ mod tests {
         fn variable_info_has_index_and_value() {
             let v = VariableInfo {
                 index: 2,
-                value: VariableValue::ObjectRef {
+                value: FieldValue::ObjectRef {
                     id: 0xDEAD,
                     class_name: "Object".to_string(),
                     entry_count: None,
+                    inline_value: None,
                 },
             };
             assert_eq!(v.index, 2);
             assert_eq!(
                 v.value,
-                VariableValue::ObjectRef {
+                FieldValue::ObjectRef {
                     id: 0xDEAD,
                     class_name: "Object".to_string(),
                     entry_count: None,
+                    inline_value: None,
                 }
             );
         }
@@ -693,8 +646,8 @@ mod tests {
 
     mod memory_size {
         //! Validates the `MemorySize` trait implementation for all domain types:
-        //! `ThreadInfo`, `FrameInfo`, `FieldValue`, `FieldInfo`, `VariableValue`,
-        //! `VariableInfo`, `EntryInfo`, `CollectionPage`.
+        //! `ThreadInfo`, `FrameInfo`, `FieldValue`, `FieldInfo`, `VariableInfo`,
+        //! `EntryInfo`, `CollectionPage`.
         use super::*;
 
         #[test]
@@ -755,27 +708,10 @@ mod tests {
         }
 
         #[test]
-        fn variable_value_null_returns_static_size() {
-            let v = VariableValue::Null;
-            assert_eq!(v.memory_size(), std::mem::size_of::<VariableValue>());
-        }
-
-        #[test]
-        fn variable_value_obj_ref_includes_class_name() {
-            let v = VariableValue::ObjectRef {
-                id: 1,
-                class_name: "Object".to_string(),
-                entry_count: None,
-            };
-            let expected = std::mem::size_of::<VariableValue>() + "Object".len();
-            assert!(v.memory_size() >= expected);
-        }
-
-        #[test]
         fn variable_info_memory_size() {
             let v = VariableInfo {
                 index: 0,
-                value: VariableValue::Null,
+                value: FieldValue::Null,
             };
             assert_eq!(v.memory_size(), std::mem::size_of::<VariableInfo>());
         }

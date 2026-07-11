@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hprof_engine::{EntryInfo, FieldInfo, FieldValue, VariableInfo, VariableValue};
+use hprof_engine::{EntryInfo, FieldInfo, FieldValue, VariableInfo};
 use ratatui::{Terminal, backend::TestBackend, widgets::ListItem};
 
 use super::helpers::split_object_id_range;
@@ -34,12 +34,13 @@ fn make_var(index: usize, object_id: u64) -> VariableInfo {
     VariableInfo {
         index,
         value: if object_id == 0 {
-            VariableValue::Null
+            FieldValue::Null
         } else {
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 id: object_id,
                 class_name: "Object".to_string(),
                 entry_count: None,
+                inline_value: None,
             }
         },
     }
@@ -645,7 +646,7 @@ mod hidden_fields_tests {
         // show_hidden=true: hidden row renders as placeholder
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::Null,
+            value: FieldValue::Null,
         }];
         let mut hidden = HashSet::new();
         hidden.insert(HideKey::Var(0));
@@ -680,7 +681,7 @@ mod hidden_fields_tests {
         // completely absent
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::Null,
+            value: FieldValue::Null,
         }];
         let mut hidden = HashSet::new();
         hidden.insert(HideKey::Var(0));
@@ -707,7 +708,7 @@ mod hidden_fields_tests {
     fn render_variable_tree_not_hidden_var_shows_normal() {
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::Null,
+            value: FieldValue::Null,
         }];
         let items = render_variable_tree(
             TreeRoot::Frame {
@@ -834,10 +835,11 @@ mod empty_collections {
     fn empty_collection_var_renders_without_toggle() {
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 0x50,
                 class_name: "Object[]".to_string(),
                 entry_count: Some(0),
+                inline_value: None,
             },
         }];
         let items = render_variable_tree(
