@@ -25,6 +25,8 @@ use ratatui::{
 };
 use spawner::{JobHandle, JobPriority, TaskSpawner, ThreadPoolSpawner};
 
+use cursor_command::{Intent, NodeCommand, classify_cursor, command_for};
+
 use crate::{
     favorites::{PinnedItem, PinnedSnapshot, snapshot_from_cursor},
     input::{self, InputEvent, InputMode},
@@ -1368,157 +1370,14 @@ impl<E: NavigationEngine> App<E> {
                 }
             }
             InputEvent::Right => {
-                // Expand static section if collapsed; no-op if expanded
-                if let Some(s) = &self.stack_state
-                    && let RenderCursor::SectionHeader(path) = s.cursor().clone()
-                {
-                    if !s.is_static_section_expanded(&path) {
-                        self.stack_state
-                            .as_mut()
-                            .unwrap()
-                            .toggle_static_section(&path);
-                        return AppAction::Continue;
-                    }
-                    return AppAction::Continue;
-                }
-                enum RightCmd {
-                    ExpandFrame(u64),
-                    StartObj(u64, NavigationPath),
-                    StartCollection(u64, u64),
-                    StartEntryObj(u64, NavigationPath),
-                    LoadChunk(u64, usize, usize),
-                }
-                let cmd = self.stack_state.as_ref().and_then(|s| {
-                    Some(match s.cursor().clone() {
-                        RenderCursor::At(ref path) => {
-                            let segs = path.segments();
-                            if segs.len() == 1 {
-                                let fid = s.selected_frame_id()?;
-                                if s.is_expanded(fid) {
-                                    return None;
-                                }
-                                RightCmd::ExpandFrame(fid)
-                            } else if segs.len() == 2 {
-                                let oid = s.selected_object_id()?;
-                                if let Some(ec) = s.selected_var_entry_count() {
-                                    if ec == 0 || s.expansion.collection_chunks.contains_key(&oid) {
-                                        return None;
-                                    }
-                                    return Some(RightCmd::StartCollection(oid, ec));
-                                }
-                                match s.expansion_state_for_path(path) {
-                                    ExpansionPhase::Collapsed => {
-                                        RightCmd::StartObj(oid, path.clone())
-                                    }
-                                    _ => return None,
-                                }
-                            } else {
-                                let last = segs.last()?;
-                                match last {
-                                    PathSegment::Field(_) => {
-                                        if let Some((cid, ec)) = s.selected_field_collection_info()
-                                        {
-                                            if ec == 0
-                                                || s.expansion.collection_chunks.contains_key(&cid)
-                                            {
-                                                return None;
-                                            }
-                                            return Some(RightCmd::StartCollection(cid, ec));
-                                        }
-                                        let nested_id = s.selected_field_ref_id()?;
-                                        match s.expansion_state_for_path(path) {
-                                            ExpansionPhase::Collapsed => {
-                                                RightCmd::StartObj(nested_id, path.clone())
-                                            }
-                                            _ => return None,
-                                        }
-                                    }
-                                    PathSegment::CollectionEntry(_, _) => {
-                                        let oid = s.selected_collection_entry_ref_id()?;
-                                        if let Some(ec) = s.selected_collection_entry_count() {
-                                            if ec == 0
-                                                || s.expansion.collection_chunks.contains_key(&oid)
-                                            {
-                                                return None;
-                                            }
-                                            return Some(RightCmd::StartCollection(oid, ec));
-                                        }
-                                        match s.expansion_state_for_path(path) {
-                                            ExpansionPhase::Collapsed => {
-                                                RightCmd::StartEntryObj(oid, path.clone())
-                                            }
-                                            _ => return None,
-                                        }
-                                    }
-                                    PathSegment::StaticField(_) => {
-                                        if let Some((cid, ec)) =
-                                            s.selected_static_field_collection_info()
-                                        {
-                                            if ec == 0
-                                                || s.expansion.collection_chunks.contains_key(&cid)
-                                            {
-                                                return None;
-                                            }
-                                            return Some(RightCmd::StartCollection(cid, ec));
-                                        }
-                                        let nested_id = s.selected_static_field_ref_id()?;
-                                        match s.expansion_state_for_path(path) {
-                                            ExpansionPhase::Collapsed => {
-                                                RightCmd::StartObj(nested_id, path.clone())
-                                            }
-                                            _ => return None,
-                                        }
-                                    }
-                                    _ => return None,
-                                }
-                            }
-                        }
-                        RenderCursor::ChunkSection(_, _) => {
-                            if let Some((cid, co, cl)) = s.selected_chunk_info() {
-                                match s.chunk_state(cid, co) {
-                                    Some(ChunkState::Collapsed) => RightCmd::LoadChunk(cid, co, cl),
-                                    _ => return None,
-                                }
-                            } else {
-                                return None;
-                            }
-                        }
-                        _ => return None,
-                    })
-                });
-                match cmd {
-                    Some(RightCmd::ExpandFrame(fid)) => {
-                        let vars = self.engine.get_local_variables(fid);
-                        if let Some(s) = &mut self.stack_state {
-                            s.toggle_expand(fid, vars);
-                        }
-                    }
-                    Some(RightCmd::StartObj(oid, path)) => {
-                        self.start_object_expansion(oid, path, JobPriority::Interactive);
-                    }
-                    Some(RightCmd::StartCollection(cid, ec)) => {
-                        let cursor_path =
-                            self.stack_state.as_ref().and_then(|s| match s.cursor() {
-                                RenderCursor::At(p) => Some(p.clone()),
-                                _ => None,
-                            });
-                        if let Some(path) = cursor_path {
-                            self.start_collection(cid, ec, path, JobPriority::Interactive);
-                        }
-                    }
-                    Some(RightCmd::StartEntryObj(oid, path)) => {
-                        self.start_object_expansion(oid, path, JobPriority::Interactive);
-                    }
-                    Some(RightCmd::LoadChunk(cid, offset, limit)) => {
-                        self.start_collection_page_load(
-                            cid,
-                            offset,
-                            limit,
-                            None,
-                            JobPriority::Interactive,
-                        );
-                    }
-                    None => {}
+                // Resolve the command while `stack_state` is borrowed, then drop
+                // the borrow before `execute` takes `&mut self`.
+                let cmd = self
+                    .stack_state
+                    .as_ref()
+                    .and_then(|s| command_for(classify_cursor(s), Intent::Expand));
+                if let Some(cmd) = cmd {
+                    self.execute(cmd);
                 }
             }
             InputEvent::Left => {
@@ -2136,6 +1995,84 @@ impl<E: NavigationEngine> App<E> {
         }
         self.start_collection_page_load(cid, 0, limit, Some(parent_path), priority);
         self.engine.spawn_walker(cid);
+    }
+
+    /// Performs a resolved [`NodeCommand`]. The only impure half of the
+    /// classify → command_for → execute pipeline (engine calls, spawns,
+    /// pending-map mutations).
+    fn execute(&mut self, cmd: NodeCommand)
+    where
+        E: Send + Sync + 'static,
+    {
+        match cmd {
+            NodeCommand::ExpandFrame(fid) => {
+                let vars = self.engine.get_local_variables(fid);
+                if let Some(s) = &mut self.stack_state {
+                    s.toggle_expand(fid, vars);
+                }
+            }
+            NodeCommand::CollapseFrame(fid) => {
+                if let Some(s) = &mut self.stack_state {
+                    s.toggle_expand(fid, vec![]);
+                }
+            }
+            NodeCommand::StartObject { oid, path } => {
+                self.start_object_expansion(oid, path, JobPriority::Interactive);
+            }
+            NodeCommand::CollapseObject {
+                oid,
+                path,
+                recursive,
+            } => {
+                if recursive {
+                    self.pending_expansions.retain(|p, _| !p.starts_with(&path));
+                    if let Some(s) = &mut self.stack_state {
+                        s.collapse_object_recursive(&path);
+                    }
+                } else {
+                    self.pending_expansions.retain(|_, pe| pe.object_id != oid);
+                    if let Some(s) = &mut self.stack_state {
+                        s.collapse_object(&path);
+                    }
+                }
+            }
+            NodeCommand::StartCollection {
+                cid,
+                entry_count,
+                path,
+            } => {
+                self.start_collection(cid, entry_count, path, JobPriority::Interactive);
+            }
+            NodeCommand::CollapseCollection { cid, path } => {
+                self.engine.cancel_walker(cid);
+                if let Some(s) = &mut self.stack_state {
+                    s.expansion.collection_chunks.remove(&cid);
+                    s.expansion.collapse_at_path(&path);
+                }
+                self.pending_pages.retain(|&(id, _), _| id != cid);
+            }
+            NodeCommand::LoadChunk { cid, offset, limit } => {
+                self.start_collection_page_load(cid, offset, limit, None, JobPriority::Interactive);
+            }
+            NodeCommand::ToggleChunk { cid, offset } => {
+                if let Some(s) = &mut self.stack_state
+                    && let Some(cc) = s.expansion.collection_chunks.get_mut(&cid)
+                {
+                    cc.chunk_pages.insert(offset, ChunkState::Collapsed);
+                }
+            }
+            NodeCommand::ToggleStaticSection(path) => {
+                if let Some(s) = &mut self.stack_state {
+                    s.toggle_static_section(&path);
+                }
+            }
+            NodeCommand::NavigateToParent => {
+                let parent = self.stack_state.as_ref().and_then(|s| s.parent_cursor());
+                if let (Some(p), Some(s)) = (parent, self.stack_state.as_mut()) {
+                    s.set_cursor(p);
+                }
+            }
+        }
     }
 
     /// Polls in-flight collection page receivers.

@@ -7,11 +7,12 @@
 //! [`NodeCommand`]. `App::execute` is the only impure part. The mapping is a
 //! frozen contract: L4's unified walker must keep this module's table green.
 
-use crate::views::stack_view::{ExpansionPhase, NavigationPath, PathSegment};
+use crate::views::stack_view::{
+    ChunkState, ExpansionPhase, NavigationPath, PathSegment, RenderCursor, StackState,
+};
 
 /// Discriminant of [`crate::views::stack_view::ChunkState`] without its
 /// payload, so a [`CursorNode`] stays cheap to build and compare.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ChunkKind {
     Collapsed,
@@ -23,7 +24,6 @@ pub(crate) enum ChunkKind {
 ///
 /// Resolved once by [`classify_cursor`]; carries any already-looked-up id so
 /// there is no second lookup in the command layer (TUI-12).
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CursorNode {
     /// A stack frame header. `expanded` is `is_expanded(fid)`.
@@ -59,16 +59,16 @@ pub(crate) enum CursorNode {
 }
 
 /// The user's directional intent. `Expand`=Right, `Collapse`=Left, `Toggle`=Enter.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Intent {
     Expand,
+    #[allow(dead_code)]
     Collapse,
+    #[allow(dead_code)]
     Toggle,
 }
 
 /// A resolved action for `App::execute` to perform. Pure data — no engine calls.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NodeCommand {
     ExpandFrame(u64),
@@ -108,7 +108,6 @@ pub(crate) enum NodeCommand {
 
 /// Whether collapsing an object at `path` recurses (var / collection-entry) or
 /// stays shallow (field / static-field). Preserves the existing divergence.
-#[allow(dead_code)]
 fn object_collapse_recursive(path: &NavigationPath) -> bool {
     !matches!(
         path.segments().last(),
@@ -117,7 +116,6 @@ fn object_collapse_recursive(path: &NavigationPath) -> bool {
 }
 
 /// Maps a `Frame` cursor + [`Intent`] to its command, or `None` for a no-op.
-#[allow(dead_code)]
 fn frame_command(fid: u64, expanded: bool, intent: Intent) -> Option<NodeCommand> {
     use NodeCommand as C;
     match intent {
@@ -132,7 +130,6 @@ fn frame_command(fid: u64, expanded: bool, intent: Intent) -> Option<NodeCommand
 }
 
 /// Maps a `Collection` cursor + [`Intent`] to its command, or `None`.
-#[allow(dead_code)]
 fn collection_command(
     cid: u64,
     entry_count: u64,
@@ -169,7 +166,6 @@ fn collection_command(
 }
 
 /// Maps an `Object` cursor + [`Intent`] to its command, or `None`.
-#[allow(dead_code)]
 fn object_command(
     oid: u64,
     phase: ExpansionPhase,
@@ -203,7 +199,6 @@ fn object_command(
 }
 
 /// Maps a `Chunk` cursor + [`Intent`] to its command, or `None`.
-#[allow(dead_code)]
 fn chunk_command(
     cid: u64,
     offset: usize,
@@ -226,7 +221,6 @@ fn chunk_command(
 }
 
 /// Maps a `StaticSection` cursor + [`Intent`] to its command, or `None`.
-#[allow(dead_code)]
 fn static_section_command(
     path: NavigationPath,
     expanded: bool,
@@ -249,7 +243,6 @@ fn static_section_command(
 /// Pure: no engine, no `App`. Delegates each node kind to a small helper; the
 /// full table is exercised by this module's tests and is the contract L4 must
 /// preserve.
-#[allow(dead_code)]
 pub(crate) fn command_for(node: CursorNode, intent: Intent) -> Option<NodeCommand> {
     use CursorNode as N;
     match node {
@@ -272,6 +265,150 @@ pub(crate) fn command_for(node: CursorNode, intent: Intent) -> Option<NodeComman
             Intent::Collapse => Some(NodeCommand::NavigateToParent),
             Intent::Expand | Intent::Toggle => None,
         },
+    }
+}
+
+/// Resolves the [`CursorNode`] under the cursor by calling the existing
+/// `selected_*` selectors once. Pure read of [`StackState`].
+pub(crate) fn classify_cursor(s: &StackState) -> CursorNode {
+    match s.cursor().clone() {
+        RenderCursor::At(path) => classify_at(s, path),
+        RenderCursor::ChunkSection(..) => classify_chunk(s),
+        RenderCursor::SectionHeader(path) => {
+            let expanded = s.is_static_section_expanded(&path);
+            CursorNode::StaticSection { path, expanded }
+        }
+        RenderCursor::NoFrames
+        | RenderCursor::LoadingNode(_)
+        | RenderCursor::FailedNode(_)
+        | RenderCursor::CyclicNode(_)
+        | RenderCursor::OverflowRow(_) => CursorNode::Inert,
+    }
+}
+
+/// Classifies an `At(path)` cursor by segment depth: frame (1), var (2), or
+/// a deeper field/entry node.
+fn classify_at(s: &StackState, path: NavigationPath) -> CursorNode {
+    match path.segments().len() {
+        1 => match s.selected_frame_id() {
+            Some(fid) => CursorNode::Frame {
+                fid,
+                expanded: s.is_expanded(fid),
+            },
+            None => CursorNode::Inert,
+        },
+        2 => classify_var(s, path),
+        _ => classify_deep(s, path),
+    }
+}
+
+/// Classifies a depth-2 `At(path)` cursor (a local variable) as a
+/// `Collection` or `Object`, or `Inert` if nothing is selected.
+fn classify_var(s: &StackState, path: NavigationPath) -> CursorNode {
+    let Some(oid) = s.selected_object_id() else {
+        return CursorNode::Inert;
+    };
+    if let Some(entry_count) = s.selected_var_entry_count() {
+        let open = s.collection_chunks_map().contains_key(&oid);
+        return CursorNode::Collection {
+            cid: oid,
+            entry_count,
+            open,
+            path,
+        };
+    }
+    CursorNode::Object {
+        oid,
+        phase: s.expansion_state_for_path(&path),
+        path,
+    }
+}
+
+/// Classifies a depth-3+ `At(path)` cursor by its last path segment
+/// (field, static field, or collection entry).
+fn classify_deep(s: &StackState, path: NavigationPath) -> CursorNode {
+    match path.segments().last() {
+        Some(PathSegment::Field(_)) => classify_ref(
+            s,
+            path,
+            s.selected_field_collection_info(),
+            s.selected_field_ref_id(),
+        ),
+        Some(PathSegment::StaticField(_)) => classify_ref(
+            s,
+            path,
+            s.selected_static_field_collection_info(),
+            s.selected_static_field_ref_id(),
+        ),
+        Some(PathSegment::CollectionEntry(_, _)) => classify_entry(s, path),
+        _ => CursorNode::Inert,
+    }
+}
+
+/// Classifies a field/static-field cursor as a `Collection` (if it holds
+/// one) or an `Object` reference, or `Inert` if neither resolves.
+fn classify_ref(
+    s: &StackState,
+    path: NavigationPath,
+    coll_info: Option<(u64, u64)>,
+    ref_id: Option<u64>,
+) -> CursorNode {
+    if let Some((cid, entry_count)) = coll_info {
+        let open = s.collection_chunks_map().contains_key(&cid);
+        return CursorNode::Collection {
+            cid,
+            entry_count,
+            open,
+            path,
+        };
+    }
+    match ref_id {
+        Some(oid) => CursorNode::Object {
+            oid,
+            phase: s.expansion_state_for_path(&path),
+            path,
+        },
+        None => CursorNode::Inert,
+    }
+}
+
+/// Classifies a `CollectionEntry` cursor as a nested `Collection` or `Object`.
+fn classify_entry(s: &StackState, path: NavigationPath) -> CursorNode {
+    let Some(oid) = s.selected_collection_entry_ref_id() else {
+        return CursorNode::Inert;
+    };
+    if let Some(entry_count) = s.selected_collection_entry_count() {
+        let open = s.collection_chunks_map().contains_key(&oid);
+        return CursorNode::Collection {
+            cid: oid,
+            entry_count,
+            open,
+            path,
+        };
+    }
+    CursorNode::Object {
+        oid,
+        phase: s.expansion_state_for_path(&path),
+        path,
+    }
+}
+
+/// Classifies a `ChunkSection` cursor by looking up its chunk state.
+fn classify_chunk(s: &StackState) -> CursorNode {
+    let Some((cid, offset, limit)) = s.selected_chunk_info() else {
+        return CursorNode::Inert;
+    };
+    let state = match s.chunk_state(cid, offset) {
+        Some(ChunkState::Collapsed) => ChunkKind::Collapsed,
+        Some(ChunkState::Loaded(_)) => ChunkKind::Loaded,
+        Some(ChunkState::Loading) => ChunkKind::Loading,
+        None => return CursorNode::Inert,
+    };
+    CursorNode::Chunk {
+        cid,
+        offset,
+        limit,
+        state,
     }
 }
 
