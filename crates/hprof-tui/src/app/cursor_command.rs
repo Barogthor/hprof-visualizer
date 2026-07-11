@@ -280,7 +280,8 @@ pub(crate) fn classify_cursor(s: &StackState) -> CursorNode {
         | RenderCursor::LoadingNode(_)
         | RenderCursor::FailedNode(_)
         | RenderCursor::CyclicNode(_)
-        | RenderCursor::OverflowRow(_) => CursorNode::Inert,
+        | RenderCursor::OverflowRow(_)
+        | RenderCursor::InfoRow(_) => CursorNode::Inert,
     }
 }
 

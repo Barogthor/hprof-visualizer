@@ -228,6 +228,8 @@ pub enum RenderCursor {
     SectionHeader(NavigationPath),
     /// Non-interactive `[+N more static fields]` overflow row.
     OverflowRow(NavigationPath),
+    /// Non-interactive informational row (e.g. `(no fields)`).
+    InfoRow(NavigationPath),
 }
 
 // === ExpansionPhase ===

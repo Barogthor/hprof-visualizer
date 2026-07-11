@@ -139,7 +139,8 @@ impl StackState {
             | RenderCursor::FailedNode(p)
             | RenderCursor::CyclicNode(p)
             | RenderCursor::SectionHeader(p)
-            | RenderCursor::OverflowRow(p) => Some(p),
+            | RenderCursor::OverflowRow(p)
+            | RenderCursor::InfoRow(p) => Some(p),
             RenderCursor::ChunkSection(p, _) => Some(p),
         }
     }
