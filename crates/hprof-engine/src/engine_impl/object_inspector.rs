@@ -10,33 +10,27 @@ use super::decode_prim_array_as_string;
 
 impl ObjectInspector for Engine {
     fn expand_object(&self, object_id: u64) -> Option<std::sync::Arc<[FieldInfo]>> {
-        // Cache hit: return Arc clone (refcount bump), entry promoted to MRU
+        // Fast path: cache hit returns an Arc clone (refcount bump), MRU-promoted.
         if let Some(fields) = self.object_cache.get(object_id) {
             return Some(fields);
         }
-        // Cache miss: decode from mmap
-        let fields: std::sync::Arc<[FieldInfo]> =
+        // Miss: decode outside the lock, then get-or-insert under a single lock.
+        // A racing thread may have inserted meanwhile — get_or_insert returns
+        // its entry and 0 bytes, so we credit nothing and skip eviction.
+        let decoded: std::sync::Arc<[FieldInfo]> =
             std::sync::Arc::from(self.decode_object_fields(object_id)?);
-        // Re-check after decode — another thread may
-        // have inserted while we were decoding
-        // (concurrent expand_object calls).
-        if let Some(fields) = self.object_cache.get(object_id) {
-            return Some(fields);
-        }
-        // Insert into cache, track memory
-        let mem = self
-            .object_cache
-            .insert(object_id, std::sync::Arc::clone(&fields));
-        self.memory_counter.add(mem);
-        // Evict LRU entries: trigger at 80%, target 60%
-        while self.memory_usage_ratio() >= EVICTION_TRIGGER {
-            if let Some(freed) = self.object_cache.evict_lru() {
-                self.memory_counter.subtract(freed);
-                if self.memory_usage_ratio() < EVICTION_TARGET {
-                    break;
+        let (fields, mem) = self.object_cache.get_or_insert(object_id, decoded);
+        if mem > 0 {
+            self.memory_counter.add(mem);
+            while self.memory_usage_ratio() >= EVICTION_TRIGGER {
+                if let Some(freed) = self.object_cache.evict_lru() {
+                    self.memory_counter.subtract(freed);
+                    if self.memory_usage_ratio() < EVICTION_TARGET {
+                        break;
+                    }
+                } else {
+                    break; // cache empty
                 }
-            } else {
-                break; // cache empty
             }
         }
         Some(fields)

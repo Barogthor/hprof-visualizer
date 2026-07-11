@@ -50,23 +50,27 @@ impl ObjectCache {
             .map(|(fields, _)| Arc::clone(fields))
     }
 
-    /// Inserts fields into the cache, returning the
-    /// precomputed memory size in bytes.
+    /// Returns the cached fields for `id`, inserting `fields` if absent.
     ///
-    /// # Panics (debug)
+    /// A single lock covers the presence check and the insert, so racing
+    /// `expand_object` calls for the same `id` can never both insert
+    /// (the TOCTOU double-credit ENG-03 targets).
     ///
-    /// Panics in debug builds if `id` is already cached.
-    /// The caller must check for a cache hit before inserting
-    /// to keep `MemoryCounter` consistent.
-    pub fn insert(&self, id: u64, fields: Arc<[FieldInfo]>) -> usize {
+    /// # Returns
+    ///
+    /// `(Arc<[FieldInfo]>, usize)`:
+    /// - on a **hit**: the already-cached `Arc` (promoted to MRU) and `0` —
+    ///   the caller must credit nothing to `MemoryCounter`;
+    /// - on a **miss**: the just-stored `fields` and their precomputed
+    ///   memory size in bytes, which the caller credits to `MemoryCounter`.
+    pub fn get_or_insert(&self, id: u64, fields: Arc<[FieldInfo]>) -> (Arc<[FieldInfo]>, usize) {
+        let mut cache = self.0.lock_or_recover();
+        if let Some((existing, _)) = cache.get(&id) {
+            return (Arc::clone(existing), 0);
+        }
         let mem = compute_fields_size(&fields);
-        let old = self.0.lock_or_recover().put(id, (fields, mem));
-        debug_assert!(
-            old.is_none(),
-            "ObjectCache: re-inserting existing id {id:#x} \
-             would cause MemoryCounter drift"
-        );
-        mem
+        cache.put(id, (Arc::clone(&fields), mem));
+        (fields, mem)
     }
 
     /// Evicts the least recently used entry, returning
@@ -129,7 +133,7 @@ mod tests {
         let cache = ObjectCache::new();
         let fields: std::sync::Arc<[FieldInfo]> =
             std::sync::Arc::from(vec![make_field("x"), make_field("y")]);
-        cache.insert(1, std::sync::Arc::clone(&fields));
+        cache.get_or_insert(1, std::sync::Arc::clone(&fields));
         let got = cache.get(1).unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].name, "x");
@@ -139,8 +143,8 @@ mod tests {
     #[test]
     fn cache_hit_promotes_to_mru() {
         let cache = ObjectCache::new();
-        cache.insert(1, std::sync::Arc::from(vec![make_field("a")]));
-        cache.insert(2, std::sync::Arc::from(vec![make_field("b")]));
+        cache.get_or_insert(1, std::sync::Arc::from(vec![make_field("a")]));
+        cache.get_or_insert(2, std::sync::Arc::from(vec![make_field("b")]));
         // Promote A to MRU
         let _ = cache.get(1);
         // Evict LRU → should be B (id=2)
@@ -161,14 +165,15 @@ mod tests {
     #[test]
     fn insert_returns_nonzero_size_for_nonempty_fields() {
         let cache = ObjectCache::new();
-        let size = cache.insert(1, std::sync::Arc::from(vec![make_field("big_field_name")]));
+        let (_, size) =
+            cache.get_or_insert(1, std::sync::Arc::from(vec![make_field("big_field_name")]));
         assert!(size > 0);
     }
 
     #[test]
     fn evict_lru_returns_precomputed_size() {
         let cache = ObjectCache::new();
-        let size = cache.insert(1, std::sync::Arc::from(vec![make_field("x")]));
+        let (_, size) = cache.get_or_insert(1, std::sync::Arc::from(vec![make_field("x")]));
         let evicted = cache.evict_lru().unwrap();
         assert_eq!(evicted, size);
     }
@@ -181,10 +186,54 @@ mod tests {
     #[test]
     fn len_reflects_inserted_entries() {
         let cache = ObjectCache::new();
-        cache.insert(1, std::sync::Arc::from(vec![make_field("a")]));
-        cache.insert(2, std::sync::Arc::from(vec![make_field("b")]));
+        cache.get_or_insert(1, std::sync::Arc::from(vec![make_field("a")]));
+        cache.get_or_insert(2, std::sync::Arc::from(vec![make_field("b")]));
         assert_eq!(cache.len(), 2);
         cache.evict_lru();
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn get_or_insert_miss_stores_and_returns_nonzero_size() {
+        let cache = ObjectCache::new();
+        let fields: std::sync::Arc<[FieldInfo]> = std::sync::Arc::from(vec![make_field("x")]);
+        let (got, mem) = cache.get_or_insert(1, std::sync::Arc::clone(&fields));
+        assert_eq!(got.len(), 1);
+        assert!(mem > 0, "a fresh insert must report its byte size");
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn get_or_insert_hit_returns_existing_and_zero_size() {
+        let cache = ObjectCache::new();
+        let first: std::sync::Arc<[FieldInfo]> = std::sync::Arc::from(vec![make_field("x")]);
+        let (_, mem_first) = cache.get_or_insert(1, std::sync::Arc::clone(&first));
+        assert!(mem_first > 0);
+
+        // A second decode of the same id must NOT be stored and must credit 0 bytes.
+        let second: std::sync::Arc<[FieldInfo]> =
+            std::sync::Arc::from(vec![make_field("y"), make_field("z")]);
+        let (got, mem_second) = cache.get_or_insert(1, second);
+        assert_eq!(mem_second, 0, "an id already cached must credit 0 bytes");
+        assert_eq!(
+            got.len(),
+            1,
+            "the first-stored entry wins, not the racing decode"
+        );
+        assert_eq!(got[0].name, "x");
+        assert_eq!(cache.len(), 1, "no duplicate entry");
+    }
+
+    #[test]
+    fn get_or_insert_hit_promotes_to_mru() {
+        let cache = ObjectCache::new();
+        cache.get_or_insert(1, std::sync::Arc::from(vec![make_field("a")]));
+        cache.get_or_insert(2, std::sync::Arc::from(vec![make_field("b")]));
+        // Touch id=1 via get_or_insert (hit) → promote it to MRU.
+        cache.get_or_insert(1, std::sync::Arc::from(vec![make_field("a2")]));
+        // LRU is now id=2 → it evicts first.
+        let _ = cache.evict_lru();
+        assert!(cache.get(2).is_none(), "id=2 was LRU and must be evicted");
+        assert!(cache.get(1).is_some(), "id=1 was promoted and must survive");
     }
 }
