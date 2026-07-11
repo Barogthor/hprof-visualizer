@@ -143,11 +143,13 @@ fn record_walk(
     frame_id: u64,
     expanded: bool,
 ) -> RecordingVisitor {
+    let object_phases = state.expansion.derive_object_phases();
     let data = TreeData {
         object_fields: &state.expansion.object_fields,
         object_static_fields: &state.expansion.object_static_fields,
         collection_chunks: &state.expansion.collection_chunks,
         object_errors: &state.expansion.object_errors,
+        object_phases: &object_phases,
     };
     let mode = WalkMode::Live {
         expansion_phases: &state.expansion.expansion_phases,
@@ -581,11 +583,13 @@ fn walk_subtree_snapshot_expands_root_and_applies_hidden_overlay() {
     let static_fields = HashMap::new();
     let chunks = HashMap::new();
     let errors = HashMap::new();
+    let phases = HashMap::new();
     let data = TreeData {
         object_fields: &object_fields,
         object_static_fields: &static_fields,
         collection_chunks: &chunks,
         object_errors: &errors,
+        object_phases: &phases,
     };
     let collapsed = HashSet::new();
 

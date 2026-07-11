@@ -1486,11 +1486,16 @@ impl StackState {
     /// visiting a collapsed frame node (the same division of labour the outer
     /// loop used before the walker landed).
     pub(crate) fn flat_items(&self) -> Vec<RenderCursor> {
+        // The cursor consumer never reads `object_phases`, and Live mode
+        // resolves phases from `expansion_phases`; an empty map keeps the
+        // output identical while satisfying `TreeData`.
+        let object_phases = HashMap::new();
         let data = TreeData {
             object_fields: &self.expansion.object_fields,
             object_static_fields: &self.expansion.object_static_fields,
             collection_chunks: &self.expansion.collection_chunks,
             object_errors: &self.expansion.object_errors,
+            object_phases: &object_phases,
         };
         let mut collector = CursorCollector::new();
         for frame in &self.frames {

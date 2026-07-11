@@ -24,12 +24,8 @@ pub(crate) const MAX_TREE_PATH_SEGMENTS: usize = 18;
 ///
 /// The cursor consumer ([`CursorCollector`]) reads only `path` + `kind`;
 /// `depth`, `phase`, `object_id`, `hidden` are read by the render consumer
-/// ([`ItemRenderer`](super::ItemRenderer)) — exercised by its own tests, but
-/// not yet wired into a production caller (Task 3.2 rewires
-/// `StackState::build_items_with_object_ids` onto it), so rustc still sees
-/// this struct's fields as dead outside `#[cfg(test)]`. Drop this allow once
-/// that wiring lands.
-#[allow(dead_code)]
+/// ([`ItemRenderer`](super::ItemRenderer)), now wired into
+/// `render_variable_tree` (Task 3.2b), so every field has a production reader.
 pub(crate) struct TreeNode<'a> {
     /// Semantic identity of the row. Owned (cloned per node) — a deliberate
     /// deviation from the spec's `&'a NavigationPath`. Matches today's
@@ -48,14 +44,12 @@ pub(crate) struct TreeNode<'a> {
 /// What a visited node IS. Inert variants (`NoFields`, `Cyclic`, `Loading`,
 /// `Overflow`, `ChunkHeader`) MUST be emitted — that is the TUI-18 fix.
 ///
-/// The cursor consumer matches by variant tag only; the payload fields
-/// (`Frame`/`Var`/`Field`/`Static`/`Entry`/`Cyclic`/`Overflow`/`ChunkHeader`
-/// data) are read by the render consumer ([`ItemRenderer`](super::ItemRenderer))
-/// — see the `#[allow(dead_code)]` note on [`TreeNode`]; `field_idx`/
-/// `static_idx` specifically are read only by the metadata consumer
-/// (Phase 4). `NoFrames` is never constructed by the walker itself (the
-/// flat-list consumer pushes it directly when a walk produces zero nodes at
-/// all).
+/// The cursor consumer matches by variant tag only; most payload fields are
+/// read by the render consumer ([`ItemRenderer`](super::ItemRenderer)). The
+/// `Field`/`Static` index fields (`field_idx`/`static_idx`) are read only by
+/// the metadata consumer (Phase 4, not yet landed), and `NoFrames` is never
+/// constructed by the walker itself (the flat-list consumer pushes it directly
+/// when a walk produces zero nodes) — hence the retained `dead_code` allow.
 #[allow(dead_code)]
 pub(crate) enum NodeKind<'a> {
     Frame {
@@ -103,21 +97,21 @@ pub(crate) trait TreeVisitor {
 ///
 /// `object_errors` is read by the render consumer
 /// ([`ItemRenderer`](super::ItemRenderer)) to surface failed expansions; the
-/// cursor consumer never inspects it — see the `#[allow(dead_code)]` note on
-/// [`TreeNode`].
-#[allow(dead_code)]
+/// cursor consumer never inspects it. `object_phases` is the object-id-keyed
+/// phase map used both by [`WalkMode::Derived`]'s phase resolution and by the
+/// render consumer's `unavailable` (`?`) predicate.
 pub(crate) struct TreeData<'a> {
     pub object_fields: &'a HashMap<u64, Vec<FieldInfo>>,
     pub object_static_fields: &'a HashMap<u64, Vec<FieldInfo>>,
     pub collection_chunks: &'a HashMap<u64, CollectionChunks>,
     pub object_errors: &'a HashMap<u64, String>,
+    pub object_phases: &'a HashMap<u64, ExpansionPhase>,
 }
 
 /// Mode-specific policy. Live drives the stack view; Snapshot the favorites
-/// panel (frozen: no live phases, has hidden/collapse).
-// The Live variant drives the cursor consumer; `Snapshot` is constructed by
-// the favorites/render consumer landing in Phase 3/4. Drop this allow then.
-#[allow(dead_code)]
+/// panel (frozen collapse state); Derived reproduces the legacy
+/// object-id-keyed phase lookup that `render_variable_tree` used when neither
+/// path-keyed phase source was supplied.
 pub(crate) enum WalkMode<'a> {
     Live {
         expansion_phases: &'a HashMap<NavigationPath, ExpansionPhase>,
@@ -127,6 +121,17 @@ pub(crate) enum WalkMode<'a> {
         local_collapsed: &'a HashSet<NavigationPath>,
         hidden_fields: &'a HashSet<HideKey>,
         show_hidden: bool,
+    },
+    /// Legacy `object_phases`-keyed regime: phase is looked up by object id in
+    /// [`TreeData::object_phases`]. `snapshot_mode` mirrors the render option —
+    /// it gates unloaded-chunk omission and forces loaded collections to
+    /// `Expanded` when off (the old `object_ref_state` collection rule). The
+    /// `[static fields]` section is always omitted (this regime never carried
+    /// live section state).
+    Derived {
+        hidden_fields: &'a HashSet<HideKey>,
+        show_hidden: bool,
+        snapshot_mode: bool,
     },
 }
 
@@ -157,11 +162,24 @@ struct WalkCtx<'a, 'b> {
 }
 
 impl WalkCtx<'_, '_> {
-    /// Whether this walk is a frozen favorites snapshot (vs the live view).
-    /// Gates the snapshot-only render omissions: no `[static fields]` section
-    /// and no unloaded chunk sections.
-    fn is_snapshot(&self) -> bool {
-        matches!(self.mode, WalkMode::Snapshot { .. })
+    /// Whether the `[static fields]` section is omitted entirely. Live shows
+    /// it; both frozen regimes (Snapshot / Derived) drop it — neither carries
+    /// live section state.
+    fn omit_static_section(&self) -> bool {
+        matches!(
+            self.mode,
+            WalkMode::Snapshot { .. } | WalkMode::Derived { .. }
+        )
+    }
+
+    /// Whether unloaded chunk sections are omitted. Frozen snapshots cannot
+    /// fetch new pages, so they hide them; Derived mirrors the render option.
+    fn omit_unloaded_chunks(&self) -> bool {
+        match self.mode {
+            WalkMode::Live { .. } => false,
+            WalkMode::Snapshot { .. } => true,
+            WalkMode::Derived { snapshot_mode, .. } => *snapshot_mode,
+        }
     }
 }
 
@@ -233,6 +251,18 @@ fn resolve_phase(ctx: &WalkCtx, path: &NavigationPath, object_id: u64) -> Expans
                 ExpansionPhase::Collapsed
             }
         }
+        WalkMode::Derived { snapshot_mode, .. } => {
+            // Old `object_ref_state` rule: a loaded collection with the render
+            // option off is forced open regardless of its object phase.
+            if !*snapshot_mode && ctx.data.collection_chunks.contains_key(&object_id) {
+                return ExpansionPhase::Expanded;
+            }
+            ctx.data
+                .object_phases
+                .get(&object_id)
+                .cloned()
+                .unwrap_or(ExpansionPhase::Collapsed)
+        }
     }
 }
 
@@ -244,7 +274,7 @@ fn static_expanded(ctx: &WalkCtx, path: &NavigationPath) -> bool {
             static_section_expanded,
             ..
         } => static_section_expanded.contains(path),
-        WalkMode::Snapshot { .. } => false,
+        WalkMode::Snapshot { .. } | WalkMode::Derived { .. } => false,
     }
 }
 
@@ -290,21 +320,25 @@ enum HiddenState {
 /// [`HiddenState::Visible`]; Snapshot mode mirrors `hidden_field_skip` /
 /// `append_fields_expanded`'s hidden handling exactly.
 fn hidden_state(ctx: &WalkCtx, key: HideKey) -> HiddenState {
-    match ctx.mode {
-        WalkMode::Live { .. } => HiddenState::Visible,
+    let (hidden_fields, show_hidden) = match ctx.mode {
+        WalkMode::Live { .. } => return HiddenState::Visible,
         WalkMode::Snapshot {
             hidden_fields,
             show_hidden,
             ..
-        } => {
-            if !hidden_fields.contains(&key) {
-                HiddenState::Visible
-            } else if *show_hidden {
-                HiddenState::Placeholder
-            } else {
-                HiddenState::Skip
-            }
         }
+        | WalkMode::Derived {
+            hidden_fields,
+            show_hidden,
+            ..
+        } => (hidden_fields, show_hidden),
+    };
+    if !hidden_fields.contains(&key) {
+        HiddenState::Visible
+    } else if *show_hidden {
+        HiddenState::Placeholder
+    } else {
+        HiddenState::Skip
     }
 }
 
@@ -729,7 +763,7 @@ fn walk_static_rows<'a>(
     sctx: StaticCtx,
 ) {
     // Snapshots omit the `[static fields]` section entirely (favorites parity).
-    if ctx.is_snapshot() {
+    if ctx.omit_static_section() {
         return;
     }
     let Some(static_fields) = ctx.data.object_static_fields.get(&object_id) else {
@@ -860,7 +894,8 @@ fn walk_collection_inner<'a>(
     }
     for (offset, limit) in compute_chunk_ranges(cc.total_count) {
         // Snapshots omit unloaded chunk sections entirely (favorites parity).
-        if ctx.is_snapshot() && !matches!(cc.chunk_pages.get(&offset), Some(ChunkState::Loaded(_)))
+        if ctx.omit_unloaded_chunks()
+            && !matches!(cc.chunk_pages.get(&offset), Some(ChunkState::Loaded(_)))
         {
             continue;
         }
@@ -926,8 +961,6 @@ mod cursor_collector;
 pub(crate) use cursor_collector::CursorCollector;
 
 mod item_renderer;
-// Wired into `StackState::build_items_with_object_ids` in Task 3.2.
-#[allow(unused_imports)]
 pub(crate) use item_renderer::ItemRenderer;
 
 #[cfg(test)]

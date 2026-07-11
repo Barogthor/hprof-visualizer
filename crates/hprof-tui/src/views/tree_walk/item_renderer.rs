@@ -9,21 +9,17 @@
 //! wired onto the unified walker (TUI-04/05), after
 //! [`CursorCollector`](super::CursorCollector).
 //!
-//! Scope: Live (`TreeRoot::Frame`) and Snapshot (`TreeRoot::Frame` /
+//! Scope: Live (`TreeRoot::Frame`) and Snapshot / Derived (`TreeRoot::Frame` /
 //! `TreeRoot::Subtree`) modes. Task 3.2a closed the `NodeKind::Cyclic` payload
 //! gap (the node now carries the referencing field + parent object id, so the
 //! exact `↻` marker is rendered without re-derivation) and added the Subtree
-//! synthetic-root indent offset plus the `▪ [hidden: …]` overlay. Two things
-//! remain deferred to Task 3.2b (the render-flip): `NodeKind::Frame`'s label
-//! text (needs `FrameInfo`, which `render_variable_tree` never renders for a
-//! `TreeRoot::Frame` either) and the Snapshot-only `unavailable` (`?`) row —
-//! an object ref with no captured data. All this task's Snapshot oracle
-//! fixtures capture every referenced object, so no `?` row arises.
-
-// `ItemRenderer` has no production caller yet — `StackState::build_items_with_
-// object_ids` keeps calling `render_variable_tree` until Task 3.2 rewires it
-// onto this visitor. Exercised today only by this module's own oracle tests.
-#![allow(dead_code)]
+//! synthetic-root indent offset plus the `▪ [hidden: …]` overlay. Task 3.2b
+//! made `render_variable_tree` an adapter over this visitor and ported the
+//! Snapshot-only `unavailable` (`?`) row — an object ref with no captured data,
+//! resolved via [`TreeData::object_phases`] exactly as the old
+//! `object_ref_state` did. The `NodeKind::Frame` header row it emits is dropped
+//! by the adapter (the stack widget renders that header itself), so its
+//! placeholder label text is outside the byte-identical oracle scope.
 
 use ratatui::{
     style::Style,
@@ -97,6 +93,24 @@ impl<'a> ItemRenderer<'a> {
         let base = node.depth.saturating_sub(1 + self.depth_offset);
         "  ".repeat(base + bump)
     }
+
+    /// Whether an object-ref renders as `unavailable` (`?`): a Snapshot-mode
+    /// ref whose target has no captured data. Ports `object_ref_state`
+    /// (`tree_render::helpers`) verbatim — empty collections and loaded
+    /// collections are never unavailable, and `object_phases` participates in
+    /// the `has_snapshot_data` test exactly as the legacy predicate did.
+    fn is_unavailable(&self, id: u64, entry_count: Option<u64>) -> bool {
+        if !self.opts.snapshot_mode || entry_count == Some(0) {
+            return false;
+        }
+        if entry_count.is_some() && self.data.collection_chunks.contains_key(&id) {
+            return false;
+        }
+        let has_snapshot_data = self.data.object_fields.contains_key(&id)
+            || self.data.object_static_fields.contains_key(&id)
+            || self.data.object_phases.contains_key(&id);
+        !has_snapshot_data
+    }
 }
 
 /// Whether `path` descends from an expanded `[static fields]` section: every
@@ -126,9 +140,8 @@ fn own_bump(kind: &NodeKind<'_>) -> usize {
 }
 
 /// Suppresses the toggle for empty collections (`entry_count == Some(0)`),
-/// mirroring `object_ref_state`'s early return. `unavailable` (Snapshot-only
-/// `?` rows) is not modelled — always `false` on the Live path this task
-/// covers.
+/// mirroring `object_ref_state`'s early return. The Snapshot-only `?`
+/// (`unavailable`) row is handled ahead of this by [`ItemRenderer::is_unavailable`].
 fn effective_phase(entry_count: Option<u64>, phase: &ExpansionPhase) -> Option<ExpansionPhase> {
     if entry_count == Some(0) {
         None
@@ -225,6 +238,22 @@ impl ItemRenderer<'_> {
             );
             return;
         };
+        if self.is_unavailable(*id, *entry_count) {
+            let label = format_object_ref_collapsed(
+                class_name,
+                *entry_count,
+                self.opts.show_object_ids,
+                *id,
+            );
+            push_field_row(
+                &mut self.items,
+                indent,
+                "? ",
+                format!("[{idx}] local variable: {label}"),
+                THEME.null_value,
+            );
+            return;
+        }
         let eff = effective_phase(*entry_count, phase);
         let toggle = expand_toggle(&eff);
         // Failed uses the bare failed label (no "local variable: " prefix);
@@ -258,13 +287,26 @@ impl ItemRenderer<'_> {
         push_field_row(&mut self.items, indent, toggle, label, style);
     }
 
-    /// Ports `render_single_field`'s formatting core (Live mode: `unavailable`
-    /// is always `false`, so the Snapshot-only `?` branch is not modelled).
+    /// Ports `render_single_field`'s formatting core. The Snapshot-only `?`
+    /// (`unavailable`) row is drawn ahead of this by the `is_unavailable` guard.
     fn visit_field_row(&mut self, field: &FieldInfo, phase: &ExpansionPhase, indent: &str) {
         let entry_count = match &field.value {
             FieldValue::ObjectRef { entry_count, .. } => Some(*entry_count),
             _ => None,
         };
+        if let FieldValue::ObjectRef { id, .. } = &field.value
+            && self.is_unavailable(*id, entry_count.flatten())
+        {
+            let val = format_field_value_display(&field.value, None, self.opts.show_object_ids);
+            push_field_row(
+                &mut self.items,
+                indent,
+                "? ",
+                format!("{}: {val}", field.name),
+                THEME.null_value,
+            );
+            return;
+        }
         let eff = entry_count.and_then(|ec| effective_phase(ec, phase));
         let toggle = expand_toggle(&eff);
         let style = match &eff {
@@ -310,9 +352,18 @@ impl ItemRenderer<'_> {
         ))));
     }
 
-    /// Ports `append_collection_entry_item`'s Live-mode branches (`unavailable`
-    /// is always `false` here, so the Snapshot-only `?` branch is skipped).
+    /// Ports `append_collection_entry_item`'s Loaded / Failed branches; the
+    /// Snapshot-only `?` (`unavailable`) entry is delegated to
+    /// [`ItemRenderer::push_unavailable_entry`] ahead of this.
     fn visit_entry(&mut self, entry: &EntryInfo, phase: &ExpansionPhase, indent: &str) {
+        if let FieldValue::ObjectRef {
+            id, entry_count, ..
+        } = &entry.value
+            && self.is_unavailable(*id, *entry_count)
+        {
+            self.push_unavailable_entry(entry, indent);
+            return;
+        }
         let eff = match &entry.value {
             FieldValue::ObjectRef { entry_count, .. } => effective_phase(*entry_count, phase),
             _ => None,
@@ -350,6 +401,23 @@ impl ItemRenderer<'_> {
         };
         self.items
             .push(ListItem::new(Line::from(Span::styled(text, row_style))));
+    }
+
+    /// Ports `append_collection_entry_item`'s `value_unavailable` branch: the
+    /// `? [i] …` row for a Snapshot entry whose object has no captured data.
+    fn push_unavailable_entry(&mut self, entry: &EntryInfo, indent: &str) {
+        let val = format_entry_value_text(&entry.value, self.opts.show_object_ids);
+        let text = match &entry.key {
+            Some(key) => {
+                let k = format_entry_value_text(key, false);
+                format!("{indent}? [{}] {k} => {val}", entry.index)
+            }
+            None => format!("{indent}? [{}] {val}", entry.index),
+        };
+        self.items.push(ListItem::new(Line::from(Span::styled(
+            text,
+            THEME.null_value,
+        ))));
     }
 
     /// Ports `append_collection_items_inner`'s chunk-section toggle line.
@@ -522,11 +590,13 @@ mod tests {
     /// the remainder is byte-identical (content + style) to
     /// `render_variable_tree`'s current output for the same live state.
     fn assert_matches_legacy_render(state: &StackState, vars: &[VariableInfo], frame_id: u64) {
+        let derived = state.expansion.derive_object_phases();
         let data = TreeData {
             object_fields: &state.expansion.object_fields,
             object_static_fields: &state.expansion.object_static_fields,
             collection_chunks: &state.expansion.collection_chunks,
             object_errors: &state.expansion.object_errors,
+            object_phases: &derived,
         };
         let mode = super::super::WalkMode::Live {
             expansion_phases: &state.expansion.expansion_phases,
@@ -551,7 +621,6 @@ mod tests {
         );
         walked.remove(0); // drop the Frame row — render_variable_tree never emits it.
 
-        let derived = state.expansion.derive_object_phases();
         let legacy = render_variable_tree(
             TreeRoot::Frame { vars, frame_id },
             &state.expansion.object_fields,
@@ -959,6 +1028,7 @@ mod tests {
             object_static_fields: &static_fields,
             collection_chunks,
             object_errors: &errors,
+            object_phases: &phases,
         };
         let mode = super::super::WalkMode::Snapshot {
             local_collapsed: &collapsed,
@@ -1057,5 +1127,125 @@ mod tests {
         });
         assert_subtree_matches_snapshot(10, &object_fields, &HashMap::new(), &hidden, false);
         assert_subtree_matches_snapshot(10, &object_fields, &HashMap::new(), &hidden, true);
+    }
+
+    /// Renders a `TreeRoot::Subtree` in Snapshot mode through the flipped
+    /// `render_variable_tree` adapter and returns one plain-text row per item.
+    fn snapshot_subtree_text(
+        root_id: u64,
+        object_fields: &HashMap<u64, Vec<FieldInfo>>,
+        collection_chunks: &HashMap<u64, CollectionChunks>,
+    ) -> Vec<String> {
+        let static_fields = HashMap::new();
+        let errors = HashMap::new();
+        let phases = HashMap::new();
+        let hidden: HashSet<HideKey> = HashSet::new();
+        let collapsed: HashSet<NavigationPath> = HashSet::new();
+        let items = render_variable_tree(
+            TreeRoot::Subtree { root_id },
+            object_fields,
+            &static_fields,
+            collection_chunks,
+            &phases,
+            &errors,
+            RenderOptions {
+                show_object_ids: false,
+                snapshot_mode: true,
+                show_hidden: false,
+            },
+            Some(&hidden),
+            None,
+            Some(&collapsed),
+            None,
+        );
+        let width = 120u16;
+        let height = items.len().max(1) as u16;
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                let area = ratatui::layout::Rect::new(0, 0, width, height);
+                f.render_widget(List::new(items), area);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// New (3.2b) fixture: a Snapshot object-ref whose target has no captured
+    /// data must render the `?` unavailable marker (not `+`), exactly as the
+    /// legacy `object_ref_state` did. The oracle also proves the adapter and
+    /// the walker+`ItemRenderer` agree byte-for-byte on the row.
+    #[test]
+    fn subtree_snapshot_unavailable_ref_renders_question_marker() {
+        let mut object_fields = HashMap::new();
+        object_fields.insert(10u64, vec![ref_field("ghost", 99)]);
+        assert_subtree_matches_snapshot(
+            10,
+            &object_fields,
+            &HashMap::new(),
+            &HashSet::new(),
+            false,
+        );
+        let rows = snapshot_subtree_text(10, &object_fields, &HashMap::new());
+        assert!(
+            rows.iter().any(|r| r.contains("? ghost")),
+            "expected `?` unavailable marker, got: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.contains("+ ghost")),
+            "must not render `+` for an unavailable ref, got: {rows:?}"
+        );
+    }
+
+    /// New (3.2b) fixture: a Snapshot collection whose entry is an object ref
+    /// exercises the `CollEntryObj` expansion path and the hidden overlay
+    /// inside a collection entry. Byte-identical across `hidden × show_hidden`.
+    #[test]
+    fn subtree_snapshot_collection_object_entry_matches_legacy() {
+        let mut object_fields = HashMap::new();
+        object_fields.insert(
+            600u64,
+            vec![int_field("secret", 1), int_field("visible", 2)],
+        );
+        let mut chunks = HashMap::new();
+        chunks.insert(
+            500u64,
+            CollectionChunks {
+                total_count: 1,
+                eager_page: Some(hprof_engine::CollectionPage {
+                    entries: vec![hprof_engine::EntryInfo {
+                        index: 0,
+                        key: None,
+                        value: FieldValue::ObjectRef {
+                            id: 600,
+                            class_name: "com.acme.Node".to_string(),
+                            entry_count: None,
+                            inline_value: None,
+                        },
+                    }],
+                    total_count: 1,
+                    offset: 0,
+                    has_more: false,
+                }),
+                chunk_pages: HashMap::new(),
+            },
+        );
+        let mut hidden = HashSet::new();
+        hidden.insert(HideKey::Field {
+            parent_id: 600,
+            field_idx: 0,
+        });
+        assert_subtree_matches_snapshot(500, &object_fields, &chunks, &HashSet::new(), false);
+        assert_subtree_matches_snapshot(500, &object_fields, &chunks, &hidden, false);
+        assert_subtree_matches_snapshot(500, &object_fields, &chunks, &hidden, true);
     }
 }
