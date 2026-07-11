@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 
 use super::*;
-use crate::app::spawner::{JobHandle, JobPriority};
+use crate::app::spawner::{JobHandle, JobPriority, ManualSpawner};
 use crate::keymap::Keymap;
 
 fn cursor_ends_with_collection_entry(cursor: &RenderCursor) -> bool {
@@ -440,22 +440,34 @@ fn make_favorite_item_with_tid(
     }
 }
 
-fn poll_all_expansions_top(app: &mut App<StubEngine>) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-        app.poll_expansions();
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+use std::sync::Arc;
+
+/// Builds an app whose background work is driven manually. Returns the app
+/// and the spawner so a test can `release_all()` then `poll_*` with no sleep.
+fn app_with_manual_spawner(engine: StubEngine) -> (App<StubEngine>, Arc<ManualSpawner>) {
+    let spawner = Arc::new(ManualSpawner::new());
+    let app = App::with_spawner(
+        engine,
+        "test.hprof".to_string(),
+        Keymap::default(),
+        spawner.clone(),
+    );
+    (app, spawner)
 }
 
-/// Drives the full async navigation loop until `pending_navigation` is None.
-///
-/// Mirrors the `run_loop` poll sequence: expansions → pages → Continue resume.
-fn poll_navigation_to_completion(app: &mut App<StubEngine>) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while app.pending_navigation.is_some() && std::time::Instant::now() < deadline {
-        app.poll_expansions();
+/// Deterministically drains all queued jobs and grafts every result,
+/// mirroring the `run_loop` poll sequence: release everything, poll pages
+/// and expansions, resume a `Continue`-suspended navigation, repeat until
+/// everything settles. Bounded by an iteration counter so a fixed-point
+/// bug fails loudly instead of hanging (R1, R4).
+fn drain(app: &mut App<StubEngine>, spawner: &ManualSpawner) {
+    for _ in 0..1000 {
+        spawner.release_all();
         app.poll_pages();
+        app.poll_expansions();
+        // Mirror run_loop phase 3: a walk suspended at the 10-step cap
+        // (`AwaitedResource::Continue`) has no queued job and no pending
+        // entry — it must be resumed explicitly or it never advances.
         if app
             .pending_navigation
             .as_ref()
@@ -464,8 +476,18 @@ fn poll_navigation_to_completion(app: &mut App<StubEngine>) {
         {
             app.resume_pending_navigation(pending);
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        if spawner.queued_len() == 0
+            && app.pending_pages.is_empty()
+            && app.pending_expansions.is_empty()
+            && !app
+                .pending_navigation
+                .as_ref()
+                .is_some_and(|p| p.awaited == AwaitedResource::Continue)
+        {
+            return;
+        }
     }
+    panic!("drain: no fixed point after 1000 iterations — a job keeps enqueuing work");
 }
 
 fn make_field_favorite_item(
@@ -964,16 +986,12 @@ mod object_expansion {
         let frames = vec![make_frame(10)];
         let vars = vec![make_obj_var(0, 42)];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.handle_input(InputEvent::Enter); // → StackFrames
         app.handle_input(InputEvent::Enter); // expand frame 10
         app.handle_input(InputEvent::Down); // → OnVar{0,0}
-        app.handle_input(InputEvent::Enter); // start expansion; poll until worker finishes.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_expansions();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        app.handle_input(InputEvent::Enter); // start expansion; drain until worker finishes.
+        drain(&mut app, &spawner);
         let p = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
         assert_eq!(
             app.stack_state
@@ -990,16 +1008,12 @@ mod object_expansion {
         let frames = vec![make_frame(10)];
         let vars = vec![make_obj_var(0, 42)];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.handle_input(InputEvent::Enter); // → StackFrames
         app.handle_input(InputEvent::Enter); // expand frame 10
         app.handle_input(InputEvent::Down); // → OnVar{0,0}
-        app.handle_input(InputEvent::Enter); // start expansion of object 42, then poll until complete
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_expansions();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        app.handle_input(InputEvent::Enter); // start expansion of object 42; drain until complete
+        drain(&mut app, &spawner);
         // Object 42 expanded, has "child" field (ObjectRef 999) at index 1
         let p42 = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
         assert_eq!(
@@ -1037,16 +1051,12 @@ mod object_expansion {
         let frames = vec![make_frame(10)];
         let vars = vec![make_obj_var(0, 42)];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.handle_input(InputEvent::Enter); // → StackFrames
         app.handle_input(InputEvent::Enter); // expand frame 10
         app.handle_input(InputEvent::Down); // → OnVar{0,0}
         app.handle_input(InputEvent::Enter); // start expansion
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_expansions();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        drain(&mut app, &spawner);
         // Now collapse via Enter on OnVar (expanded state)
         app.handle_input(InputEvent::Enter); // CollapseObj(42)
         let p = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
@@ -1065,25 +1075,17 @@ mod object_expansion {
         let frames = vec![make_frame(10)];
         let vars = vec![make_obj_var(0, 42)];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.handle_input(InputEvent::Enter); // → StackFrames
         app.handle_input(InputEvent::Enter); // expand frame 10
         app.handle_input(InputEvent::Down); // → OnVar{0,0}
         app.handle_input(InputEvent::Enter); // start expansion of object 42
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_expansions();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        drain(&mut app, &spawner);
         // Navigate to "child" field at path [1] (ObjectRef 999)
         app.handle_input(InputEvent::Down); // → OnObjectField{0,0,[0]} ("x")
         app.handle_input(InputEvent::Down); // → OnObjectField{0,0,[1]} ("child" = 999)
         app.handle_input(InputEvent::Enter); // start nested expansion of 999
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_expansions();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        drain(&mut app, &spawner);
         let p999 = NavigationPathBuilder::new(FrameId(10), VarIdx(0))
             .field(FieldIdx(1))
             .build();
@@ -1138,18 +1140,14 @@ mod object_expansion {
                     value: FieldValue::Int(9),
                 }]),
             );
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
 
         app.handle_input(InputEvent::Enter); // -> StackFrames
         app.handle_input(InputEvent::Enter); // expand frame 10
         app.handle_input(InputEvent::Down); // -> OnVar{0,0}
         app.handle_input(InputEvent::Enter); // expand object 42
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_expansions();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        drain(&mut app, &spawner);
 
         // OnObjectField([0]) then toggle static section via Enter.
         app.handle_input(InputEvent::Down); // → field[0]
@@ -1170,11 +1168,7 @@ mod object_expansion {
             "pending expansion for static object 777 must be registered"
         );
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_expansions();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        drain(&mut app, &spawner);
 
         let p777 = NavigationPathBuilder::new(FrameId(10), VarIdx(0))
             .static_field(StaticFieldIdx(0))
@@ -1380,7 +1374,7 @@ mod collection_paging {
     //! indicator, Esc, Left/Right in collection entries, ObjectRef expansion, and nested collections.
     use super::*;
 
-    fn make_var_collection_app(ec: u64) -> App<StubEngine> {
+    fn make_var_collection_app(ec: u64) -> (App<StubEngine>, Arc<ManualSpawner>) {
         let frames = vec![{
             let mut f = make_frame(10);
             f.has_variables = true;
@@ -1395,10 +1389,10 @@ mod collection_paging {
             },
         }];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        App::new(engine, "test.hprof".to_string(), Keymap::default())
+        app_with_manual_spawner(engine)
     }
 
-    fn make_collection_app(ec: u64) -> App<StubEngine> {
+    fn make_collection_app(ec: u64) -> (App<StubEngine>, Arc<ManualSpawner>) {
         let frames = vec![{
             let mut f = make_frame(10);
             f.has_variables = true;
@@ -1417,35 +1411,19 @@ mod collection_paging {
         let engine = StubEngine::with_threads_and_frames(&["main"], frames)
             .with_vars(10, vars)
             .with_expand(42, expand_fields);
-        App::new(engine, "test.hprof".to_string(), Keymap::default())
+        app_with_manual_spawner(engine)
     }
 
-    fn nav_to_collection_field(app: &mut App<StubEngine>) {
+    fn nav_to_collection_field(app: &mut App<StubEngine>, spawner: &ManualSpawner) {
         app.handle_input(InputEvent::Enter); // StackFrames
         app.handle_input(InputEvent::Enter); // expand frame
         app.handle_input(InputEvent::Down); // → OnVar
         app.handle_input(InputEvent::Enter); // expand obj 42
-        poll_all_expansions(app);
+        drain(app, spawner);
         app.handle_input(InputEvent::Down); // → items field
     }
 
-    fn poll_all_pages(app: &mut App<StubEngine>) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !app.pending_pages.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_pages();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-
-    fn poll_all_expansions(app: &mut App<StubEngine>) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_expansions();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-
-    fn make_obj_entry_collection_app() -> App<StubEngine> {
+    fn make_obj_entry_collection_app() -> (App<StubEngine>, Arc<ManualSpawner>) {
         let frames = vec![{
             let mut f = make_frame(10);
             f.has_variables = true;
@@ -1464,10 +1442,10 @@ mod collection_paging {
         let engine = StubEngine::with_threads_and_frames(&["main"], frames)
             .with_vars(10, vars)
             .with_expand(42, expand_fields);
-        App::new(engine, "test.hprof".to_string(), Keymap::default())
+        app_with_manual_spawner(engine)
     }
 
-    fn make_obj_entry_array_field_collection_app() -> App<StubEngine> {
+    fn make_obj_entry_array_field_collection_app() -> (App<StubEngine>, Arc<ManualSpawner>) {
         let frames = vec![{
             let mut f = make_frame(10);
             f.has_variables = true;
@@ -1496,10 +1474,11 @@ mod collection_paging {
             .with_vars(10, vars)
             .with_expand(42, expand_fields)
             .with_expand(700, entry_obj_fields);
-        App::new(engine, "test.hprof".to_string(), Keymap::default())
+        app_with_manual_spawner(engine)
     }
 
-    fn make_collection_with_nested_collection_entries_app() -> App<StubEngine> {
+    fn make_collection_with_nested_collection_entries_app() -> (App<StubEngine>, Arc<ManualSpawner>)
+    {
         let frames = vec![{
             let mut f = make_frame(10);
             f.has_variables = true;
@@ -1518,13 +1497,13 @@ mod collection_paging {
         let engine = StubEngine::with_threads_and_frames(&["main"], frames)
             .with_vars(10, vars)
             .with_expand(42, expand_fields);
-        App::new(engine, "test.hprof".to_string(), Keymap::default())
+        app_with_manual_spawner(engine)
     }
 
     #[test]
     fn collection_enter_triggers_get_page_not_expand() {
-        let mut app = make_collection_app(250);
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_app(250);
+        nav_to_collection_field(&mut app, &spawner);
         // Enter on collection field → StartCollection
         app.handle_input(InputEvent::Enter);
         // Should have pending_pages, not pending_expansions
@@ -1543,10 +1522,10 @@ mod collection_paging {
 
     #[test]
     fn collection_small_no_chunk_sections() {
-        let mut app = make_collection_app(50);
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_app(50);
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter);
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         let ss = app.stack_state.as_ref().unwrap();
         let cc = ss.expansion.collection_chunks.get(&888).unwrap();
         assert!(cc.eager_page.is_some());
@@ -1559,10 +1538,10 @@ mod collection_paging {
 
     #[test]
     fn collection_250_chunk_layout() {
-        let mut app = make_collection_app(250);
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_app(250);
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter);
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         let ss = app.stack_state.as_ref().unwrap();
         let cc = ss.expansion.collection_chunks.get(&888).unwrap();
         // Eager page: 100 entries.
@@ -1601,10 +1580,10 @@ mod collection_paging {
 
     #[test]
     fn chunk_section_enter_loads_correct_range() {
-        let mut app = make_collection_app(250);
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_app(250);
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter);
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         // Navigate down past eager entries to first chunk
         // section: 100 entries + 1 to pass them.
         for _ in 0..101 {
@@ -1624,7 +1603,7 @@ mod collection_paging {
             app.pending_pages.contains_key(&(888, 100)),
             "chunk load should be pending"
         );
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         let ss = app.stack_state.as_ref().unwrap();
         let cc = ss.expansion.collection_chunks.get(&888).unwrap();
         assert!(matches!(
@@ -1635,10 +1614,10 @@ mod collection_paging {
 
     #[test]
     fn chunk_loading_indicator() {
-        let mut app = make_collection_app(250);
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_app(250);
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter);
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         // Navigate to first chunk.
         for _ in 0..101 {
             app.handle_input(InputEvent::Down);
@@ -1669,8 +1648,8 @@ mod collection_paging {
 
     #[test]
     fn first_collection_page_shows_loading_indicator_after_threshold() {
-        let mut app = make_collection_app(250);
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_app(250);
+        nav_to_collection_field(&mut app, &spawner);
         // Manually inject a PendingPage with an unsent channel so try_recv()
         // returns Empty (no real thread spawned that would return immediately).
         let (_tx, rx) = mpsc::channel::<Option<CollectionPage>>();
@@ -1702,10 +1681,10 @@ mod collection_paging {
 
     #[test]
     fn escape_from_collection_returns_to_thread_list() {
-        let mut app = make_collection_app(250);
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_app(250);
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter);
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         app.handle_input(InputEvent::Down);
         let ss = app.stack_state.as_ref().unwrap();
         assert!(
@@ -1723,12 +1702,12 @@ mod collection_paging {
 
     #[test]
     fn escape_from_var_collection_returns_to_thread_list() {
-        let mut app = make_var_collection_app(250);
+        let (mut app, spawner) = make_var_collection_app(250);
         app.handle_input(InputEvent::Enter); // StackFrames
         app.handle_input(InputEvent::Enter); // expand frame
         app.handle_input(InputEvent::Down); // → OnVar{0,0}
         app.handle_input(InputEvent::Enter); // open coll
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         app.handle_input(InputEvent::Down); // → first entry
 
         app.handle_input(InputEvent::Escape);
@@ -1737,12 +1716,12 @@ mod collection_paging {
 
     #[test]
     fn collapsing_a_collection_cancels_its_walker() {
-        let mut app = make_var_collection_app(250);
+        let (mut app, spawner) = make_var_collection_app(250);
         app.handle_input(InputEvent::Enter); // StackFrames
         app.handle_input(InputEvent::Enter); // expand frame
         app.handle_input(InputEvent::Down); // → OnVar{0,0}
         app.handle_input(InputEvent::Enter); // open coll, spawns walker(888)
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
 
         app.handle_input(InputEvent::Left); // collapse → LeftCmd::CollapseCollection(888)
 
@@ -1770,13 +1749,13 @@ mod collection_paging {
         }];
         let engine =
             StubEngine::with_threads_and_frames(&["main", "worker"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
 
         app.handle_input(InputEvent::Enter); // enter thread 1 (main), StackFrames
         app.handle_input(InputEvent::Enter); // expand frame
         app.handle_input(InputEvent::Down); // → OnVar{0,0}
         app.handle_input(InputEvent::Enter); // open coll, spawns walker(888)
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
 
         app.handle_input(InputEvent::Escape); // back to ThreadList
         app.handle_input(InputEvent::Down); // select thread 2 (worker)
@@ -1807,7 +1786,7 @@ mod collection_paging {
             },
         }];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.handle_input(InputEvent::Enter); // → StackFrames
         app.handle_input(InputEvent::Enter); // expand frame
         app.handle_input(InputEvent::Down); // → OnVar{0,0}
@@ -1822,7 +1801,7 @@ mod collection_paging {
                 .any(|pe| pe.object_id == 888),
             "prim array var must not call expand_object"
         );
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         let ss = app.stack_state.as_ref().unwrap();
         assert!(
             ss.expansion.collection_chunks.contains_key(&888),
@@ -1832,10 +1811,10 @@ mod collection_paging {
 
     #[test]
     fn escape_from_chunk_section_returns_to_thread_list() {
-        let mut app = make_collection_app(250);
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_app(250);
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter);
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         for _ in 0..101 {
             app.handle_input(InputEvent::Down);
         }
@@ -1871,19 +1850,12 @@ mod collection_paging {
         let engine = StubEngine::with_threads_and_frames(&["main"], frames)
             .with_vars(10, vars)
             .with_expand(42, expand_fields);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = app_with_manual_spawner(engine);
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter);
         // poll_pages will get None and fall back to
         // expand_object.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while (!app.pending_pages.is_empty() || !app.pending_expansions.is_empty())
-            && std::time::Instant::now() < deadline
-        {
-            app.poll_pages();
-            app.poll_expansions();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        drain(&mut app, &spawner);
         let ss = app.stack_state.as_ref().unwrap();
         // Collection chunks should be gone.
         assert!(!ss.expansion.collection_chunks.contains_key(&777));
@@ -1897,16 +1869,16 @@ mod collection_paging {
 
     #[test]
     fn re_enter_on_loaded_chunk_toggles_collapse() {
-        let mut app = make_collection_app(250);
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_app(250);
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter);
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         // Navigate to first chunk, load it.
         for _ in 0..101 {
             app.handle_input(InputEvent::Down);
         }
         app.handle_input(InputEvent::Enter);
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         // Chunk is now Loaded.
         let ss = app.stack_state.as_ref().unwrap();
         assert!(matches!(
@@ -1993,7 +1965,7 @@ mod collection_paging {
 
     #[test]
     fn collection_entry_objectref_shows_plus_prefix() {
-        let mut app = make_obj_entry_collection_app();
+        let (mut app, spawner) = make_obj_entry_collection_app();
         // Navigate to collection field "items" (collection 889).
         let frames = vec![{
             let mut f = make_frame(10);
@@ -2001,9 +1973,9 @@ mod collection_paging {
             f
         }];
         let _ = frames; // already built in app
-        nav_to_collection_field(&mut app);
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter); // start collection load
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         // Navigate down to first entry (index 0).
         app.handle_input(InputEvent::Down);
         let ss = app.stack_state.as_ref().unwrap();
@@ -2026,18 +1998,14 @@ mod collection_paging {
 
     #[test]
     fn collection_entry_objectref_expanded_fields_appear_in_tree() {
-        let mut app = make_obj_entry_collection_app();
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_obj_entry_collection_app();
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter);
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         // Navigate to entry 0 and expand it.
         app.handle_input(InputEvent::Down);
-        app.handle_input(InputEvent::Enter); // start expand of id=700, then poll until done.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_expansions();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        app.handle_input(InputEvent::Enter); // start expand of id=700, then drain until done.
+        drain(&mut app, &spawner);
         // Navigate down — should enter OnCollectionEntryObjField.
         app.handle_input(InputEvent::Down);
         let ss = app.stack_state.as_ref().unwrap();
@@ -2051,14 +2019,14 @@ mod collection_paging {
 
     #[test]
     fn collection_entry_object_field_collection_opens_without_failed_resolve() {
-        let mut app = make_obj_entry_array_field_collection_app();
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_obj_entry_array_field_collection_app();
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter); // open collection 889
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
 
         app.handle_input(InputEvent::Down); // -> OnCollectionEntry{collection_id:889, entry_index:0}
         app.handle_input(InputEvent::Enter); // expand entry object id=700
-        poll_all_expansions(&mut app);
+        drain(&mut app, &spawner);
 
         app.handle_input(InputEvent::Down); // -> OnCollectionEntryObjField (arr)
         {
@@ -2082,7 +2050,7 @@ mod collection_paging {
             "nested collection field must not call expand_object on collection id"
         );
 
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         app.handle_input(InputEvent::Down); // -> first nested collection entry
         {
             let ss = app.stack_state.as_ref().unwrap();
@@ -2099,10 +2067,10 @@ mod collection_paging {
 
     #[test]
     fn nested_collection_entry_object_array_opens_and_renders_children() {
-        let mut app = make_collection_with_nested_collection_entries_app();
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_with_nested_collection_entries_app();
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter); // open collection 890
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
 
         app.handle_input(InputEvent::Down); // -> entry 0 of collection 890 (value is Object[] id=888)
         {
@@ -2126,7 +2094,7 @@ mod collection_paging {
             "nested collection entry must not call expand_object on collection id"
         );
 
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
         app.handle_input(InputEvent::Down); // -> first entry of nested collection 888
         {
             let ss = app.stack_state.as_ref().unwrap();
@@ -2143,10 +2111,10 @@ mod collection_paging {
 
     #[test]
     fn right_on_nested_collection_entry_starts_collection_paging() {
-        let mut app = make_collection_with_nested_collection_entries_app();
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_with_nested_collection_entries_app();
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter); // open collection 890
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
 
         app.handle_input(InputEvent::Down); // -> entry 0 of collection 890 (value Object[] id=888)
         app.handle_input(InputEvent::Right); // must mirror Enter and StartCollection(888)
@@ -2165,14 +2133,14 @@ mod collection_paging {
 
     #[test]
     fn right_on_collection_entry_object_field_collection_starts_collection_paging() {
-        let mut app = make_obj_entry_array_field_collection_app();
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_obj_entry_array_field_collection_app();
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter); // open collection 889
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
 
         app.handle_input(InputEvent::Down); // -> OnCollectionEntry{collection_id:889, entry_index:0}
         app.handle_input(InputEvent::Enter); // expand entry object id=700
-        poll_all_expansions(&mut app);
+        drain(&mut app, &spawner);
 
         app.handle_input(InputEvent::Down); // -> OnCollectionEntryObjField (arr)
         app.handle_input(InputEvent::Right); // must mirror Enter and StartCollection(888)
@@ -2191,12 +2159,12 @@ mod collection_paging {
 
     #[test]
     fn left_on_primitive_collection_entry_navigates_to_parent_var() {
-        let mut app = make_var_collection_app(250);
+        let (mut app, spawner) = make_var_collection_app(250);
         app.handle_input(InputEvent::Enter); // StackFrames
         app.handle_input(InputEvent::Enter); // expand frame
         app.handle_input(InputEvent::Down); // -> OnVar{0,0}
         app.handle_input(InputEvent::Enter); // open collection 888 from var
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
 
         app.handle_input(InputEvent::Down); // -> first collection entry (primitive Int)
         {
@@ -2219,14 +2187,14 @@ mod collection_paging {
 
     #[test]
     fn left_on_primitive_collection_entry_object_field_navigates_to_parent_entry() {
-        let mut app = make_obj_entry_collection_app();
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_obj_entry_collection_app();
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter); // open collection 889
-        poll_all_pages(&mut app);
+        drain(&mut app, &spawner);
 
         app.handle_input(InputEvent::Down); // -> entry 0 (ObjectRef id=700)
         app.handle_input(InputEvent::Enter); // expand 700
-        poll_all_expansions(&mut app);
+        drain(&mut app, &spawner);
 
         app.handle_input(InputEvent::Down); // -> first entry object field (x:Int)
         {
@@ -2249,7 +2217,7 @@ mod collection_paging {
 
     #[test]
     fn enter_on_empty_collection_var_is_noop() {
-        let mut app = make_var_collection_app(0);
+        let (mut app, _spawner) = make_var_collection_app(0);
         app.handle_input(InputEvent::Enter); // → StackFrames
         app.handle_input(InputEvent::Enter); // expand frame
         app.handle_input(InputEvent::Down); // → var row (Object[0])
@@ -2267,7 +2235,7 @@ mod collection_paging {
 
     #[test]
     fn right_on_empty_collection_var_is_noop() {
-        let mut app = make_var_collection_app(0);
+        let (mut app, _spawner) = make_var_collection_app(0);
         app.handle_input(InputEvent::Enter); // → StackFrames
         app.handle_input(InputEvent::Enter); // expand frame
         app.handle_input(InputEvent::Down); // → var row (Object[0])
@@ -2285,8 +2253,8 @@ mod collection_paging {
 
     #[test]
     fn enter_on_empty_collection_field_is_noop() {
-        let mut app = make_collection_app(0);
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_app(0);
+        nav_to_collection_field(&mut app, &spawner);
         app.handle_input(InputEvent::Enter); // should be no-op
 
         assert!(
@@ -2299,7 +2267,7 @@ mod collection_paging {
         );
     }
 
-    fn make_static_empty_collection_app() -> App<StubEngine> {
+    fn make_static_empty_collection_app() -> (App<StubEngine>, Arc<ManualSpawner>) {
         let frames = vec![{
             let mut f = make_frame(10);
             f.has_variables = true;
@@ -2328,15 +2296,15 @@ mod collection_paging {
                     },
                 }],
             );
-        App::new(engine, "test.hprof".to_string(), Keymap::default())
+        app_with_manual_spawner(engine)
     }
 
-    fn nav_to_static_empty_collection(app: &mut App<StubEngine>) {
+    fn nav_to_static_empty_collection(app: &mut App<StubEngine>, spawner: &ManualSpawner) {
         app.handle_input(InputEvent::Enter); // → StackFrames
         app.handle_input(InputEvent::Enter); // expand frame
         app.handle_input(InputEvent::Down); // → OnVar
         app.handle_input(InputEvent::Enter); // expand object 42
-        poll_all_expansions(app);
+        drain(app, spawner);
         app.handle_input(InputEvent::Down); // → x field
         app.handle_input(InputEvent::Down); // → SectionHeader
         app.handle_input(InputEvent::Enter); // toggle static section open
@@ -2345,8 +2313,8 @@ mod collection_paging {
 
     #[test]
     fn enter_on_empty_collection_static_field_is_noop() {
-        let mut app = make_static_empty_collection_app();
-        nav_to_static_empty_collection(&mut app);
+        let (mut app, spawner) = make_static_empty_collection_app();
+        nav_to_static_empty_collection(&mut app, &spawner);
         assert!(
             cursor_ends_with_static_field(app.stack_state.as_ref().unwrap().cursor()),
             "expected static field cursor, got {:?}",
@@ -2366,8 +2334,8 @@ mod collection_paging {
 
     #[test]
     fn right_on_empty_collection_static_field_is_noop() {
-        let mut app = make_static_empty_collection_app();
-        nav_to_static_empty_collection(&mut app);
+        let (mut app, spawner) = make_static_empty_collection_app();
+        nav_to_static_empty_collection(&mut app, &spawner);
         app.handle_input(InputEvent::Right); // should be no-op
 
         assert!(
@@ -2380,7 +2348,7 @@ mod collection_paging {
         );
     }
 
-    fn make_empty_entry_collection_app() -> App<StubEngine> {
+    fn make_empty_entry_collection_app() -> (App<StubEngine>, Arc<ManualSpawner>) {
         let frames = vec![{
             let mut f = make_frame(10);
             f.has_variables = true;
@@ -2400,25 +2368,25 @@ mod collection_paging {
         let engine = StubEngine::with_threads_and_frames(&["main"], frames)
             .with_vars(10, vars)
             .with_expand(42, expand_fields);
-        App::new(engine, "test.hprof".to_string(), Keymap::default())
+        app_with_manual_spawner(engine)
     }
 
-    fn nav_to_empty_collection_entry(app: &mut App<StubEngine>) {
+    fn nav_to_empty_collection_entry(app: &mut App<StubEngine>, spawner: &ManualSpawner) {
         app.handle_input(InputEvent::Enter); // → StackFrames
         app.handle_input(InputEvent::Enter); // expand frame
         app.handle_input(InputEvent::Down); // → OnVar
         app.handle_input(InputEvent::Enter); // expand object 42
-        poll_all_expansions(app);
+        drain(app, spawner);
         app.handle_input(InputEvent::Down); // → items field
         app.handle_input(InputEvent::Enter); // open collection 891
-        poll_all_pages(app);
+        drain(app, spawner);
         app.handle_input(InputEvent::Down); // → entry [0] (empty ObjectRef)
     }
 
     #[test]
     fn enter_on_empty_collection_entry_is_noop() {
-        let mut app = make_empty_entry_collection_app();
-        nav_to_empty_collection_entry(&mut app);
+        let (mut app, spawner) = make_empty_entry_collection_app();
+        nav_to_empty_collection_entry(&mut app, &spawner);
         app.handle_input(InputEvent::Enter); // should be no-op
 
         assert!(
@@ -2433,8 +2401,8 @@ mod collection_paging {
 
     #[test]
     fn right_on_empty_collection_entry_is_noop() {
-        let mut app = make_empty_entry_collection_app();
-        nav_to_empty_collection_entry(&mut app);
+        let (mut app, spawner) = make_empty_entry_collection_app();
+        nav_to_empty_collection_entry(&mut app, &spawner);
         app.handle_input(InputEvent::Right); // should be no-op
 
         assert!(
@@ -2451,8 +2419,8 @@ mod collection_paging {
     fn poll_pages_fallback_grafts_to_collection_parent_path_not_moved_cursor() {
         // Arrange: a stack with two distinct navigable paths — collection_path
         // (where the failed page belongs) and cursor_path (where the user moved).
-        let mut app = make_collection_app(3);
-        nav_to_collection_field(&mut app);
+        let (mut app, spawner) = make_collection_app(3);
+        nav_to_collection_field(&mut app, &spawner);
         let collection_path = match app.stack_state.as_ref().unwrap().cursor() {
             RenderCursor::At(p) => p.clone(),
             other => panic!("expected cursor on collection field, got {other:?}"),
@@ -2687,17 +2655,12 @@ mod loading_and_warnings {
         let frames = vec![make_frame(10)];
         let vars = vec![make_obj_var(0, 42)];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.handle_input(InputEvent::Enter);
         app.handle_input(InputEvent::Enter);
         app.handle_input(InputEvent::Down);
         app.handle_input(InputEvent::Enter); // start_object_expansion(42) — completes fast.
-        // Poll once without sleeping — StubEngine responds immediately.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_expansions();
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        drain(&mut app, &spawner);
         // Expansion completed without ever setting Loading state.
         let p = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
         assert_eq!(
@@ -2718,16 +2681,12 @@ mod loading_and_warnings {
         let engine = StubEngine::with_threads_and_frames(&["main"], frames)
             .with_vars(10, vars)
             .with_expand(55, None); // force None → unresolvable
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.handle_input(InputEvent::Enter);
         app.handle_input(InputEvent::Enter);
         app.handle_input(InputEvent::Down);
-        app.handle_input(InputEvent::Enter); // start expansion of 55, then poll for result.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_expansions();
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        app.handle_input(InputEvent::Enter); // start expansion of 55, then drain for result.
+        drain(&mut app, &spawner);
         assert_eq!(app.warnings.count(), 1);
         assert!(
             app.warnings.last().unwrap_or("").contains("0x37"),
@@ -3037,14 +2996,14 @@ mod favorites {
         let frames = vec![make_frame(10)];
         let vars = vec![make_obj_var(0, 42)];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.pinned
             .push(make_field_favorite_item("main", 10, 0, vec![1]));
         app.sync_favorites_selection();
         app.focus = Focus::Favorites;
 
         app.handle_input(InputEvent::NavigateToSource);
-        poll_navigation_to_completion(&mut app);
+        drain(&mut app, &spawner);
 
         assert_eq!(app.focus, Focus::StackFrames);
         assert_eq!(
@@ -3077,7 +3036,7 @@ mod favorites {
                     },
                 }]),
             );
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.pinned.push(PinnedItem {
             thread_name: "main".to_string(),
             frame_label: "Thread.run()".to_string(),
@@ -3094,7 +3053,7 @@ mod favorites {
         app.focus = Focus::Favorites;
 
         app.handle_input(InputEvent::NavigateToSource);
-        poll_navigation_to_completion(&mut app);
+        drain(&mut app, &spawner);
 
         assert_eq!(app.focus, Focus::StackFrames);
         assert_eq!(
@@ -3128,7 +3087,7 @@ mod favorites {
                     },
                 }]),
             );
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.pinned.push(PinnedItem {
             thread_name: "main".to_string(),
             frame_label: "Thread.run()".to_string(),
@@ -3145,7 +3104,7 @@ mod favorites {
         app.focus = Focus::Favorites;
 
         app.handle_input(InputEvent::NavigateToSource);
-        poll_navigation_to_completion(&mut app);
+        drain(&mut app, &spawner);
 
         assert_eq!(app.focus, Focus::StackFrames);
         assert_eq!(
@@ -3174,7 +3133,7 @@ mod favorites {
             },
         }];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.pinned.push(PinnedItem {
             thread_name: "main".to_string(),
             frame_label: "Thread.run()".to_string(),
@@ -3192,7 +3151,7 @@ mod favorites {
         app.focus = Focus::Favorites;
 
         app.handle_input(InputEvent::NavigateToSource);
-        poll_navigation_to_completion(&mut app);
+        drain(&mut app, &spawner);
 
         assert_eq!(app.focus, Focus::StackFrames);
         assert_eq!(
@@ -3232,7 +3191,7 @@ mod favorites {
                     },
                 }]),
             );
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.pinned.push(PinnedItem {
             thread_name: "main".to_string(),
             frame_label: "Thread.run()".to_string(),
@@ -3258,7 +3217,7 @@ mod favorites {
         app.focus = Focus::Favorites;
 
         app.handle_input(InputEvent::NavigateToSource);
-        poll_navigation_to_completion(&mut app);
+        drain(&mut app, &spawner);
 
         assert_eq!(app.focus, Focus::StackFrames);
         assert_eq!(
@@ -3789,10 +3748,6 @@ mod async_navigation {
     //! Task 5 tests (5.1–5.12) for story 9-11: async go-to-pin and scroll-to-target.
     use super::*;
 
-    fn poll_all_expansions(app: &mut App<StubEngine>) {
-        poll_all_expansions_top(app);
-    }
-
     // -------------------------------------------------------------------------
     // 5.1 — navigate_to_path defers (non-blocking) when expansion is required.
     // -------------------------------------------------------------------------
@@ -3836,14 +3791,14 @@ mod async_navigation {
         let frames = vec![make_frame(10)];
         let vars = vec![make_obj_var(0, 42)];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.pinned
             .push(make_field_favorite_item("main", 10, 0, vec![1]));
         app.sync_favorites_selection();
         app.focus = Focus::Favorites;
 
         app.handle_input(InputEvent::NavigateToSource);
-        poll_navigation_to_completion(&mut app);
+        drain(&mut app, &spawner);
 
         let ss = app.stack_state.as_ref().unwrap();
         let target = RenderCursor::At(
@@ -3869,7 +3824,7 @@ mod async_navigation {
         let frames = vec![make_frame(10)];
         let vars = vec![make_obj_var(0, 42)];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         // Open the stack first from ThreadList focus so stack_state is Some.
         app.handle_input(InputEvent::Enter); // ThreadList → opens stack
         // Set visible height before navigation (persists since stack won't be recreated).
@@ -3883,7 +3838,7 @@ mod async_navigation {
         app.focus = Focus::Favorites;
 
         app.handle_input(InputEvent::NavigateToSource);
-        poll_navigation_to_completion(&mut app);
+        drain(&mut app, &spawner);
 
         // After navigation, scroll offset must be consistent with upper-third rule.
         // With visible_height=3, upper_third=1. Offset = target_idx - 1 (clamped).
@@ -3968,14 +3923,14 @@ mod async_navigation {
         let frames = vec![make_frame(10)];
         let vars = vec![make_obj_var(0, 42)];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
 
         // Navigate to StackFrames to open stack, then pre-expand object 42.
         app.handle_input(InputEvent::Enter);
         app.handle_input(InputEvent::Enter); // expand frame
         let exp_path_42 = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
         app.start_object_expansion(42, exp_path_42, JobPriority::Interactive);
-        poll_all_expansions(&mut app);
+        drain(&mut app, &spawner);
 
         // Object 42 is now Expanded — walk should complete without deferral.
         app.pinned
@@ -4017,19 +3972,19 @@ mod async_navigation {
         // StubEngine default: any object → [x:Int, child:ObjectRef(999)].
         // object 999 → field 1 = ObjectRef(999) again (self-referential via default).
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
 
         // Open stack + pre-expand 42 and 999 so all Field hops are cached.
         app.handle_input(InputEvent::Enter);
         app.handle_input(InputEvent::Enter); // expand frame 10
         let exp_path_42 = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
         app.start_object_expansion(42, exp_path_42, JobPriority::Interactive);
-        poll_all_expansions(&mut app);
+        drain(&mut app, &spawner);
         let exp_path_999 = NavigationPathBuilder::new(FrameId(10), VarIdx(0))
             .field(FieldIdx(1))
             .build();
         app.start_object_expansion(999, exp_path_999, JobPriority::Interactive);
-        poll_all_expansions(&mut app);
+        drain(&mut app, &spawner);
         // Path-based expansion: 999 must be marked Expanded
         // at each intermediate depth so the walk can proceed
         // without deferring for async expansion.
@@ -4101,7 +4056,7 @@ mod async_navigation {
         let vars = vec![make_obj_var(0, 42)];
         // Default engine: 42→[x,child:999], 999→[x,child:999]
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
 
         // Pin: Frame(10) → Var(0) → Field(1) → Field(0)
         // Field(1) on 42 = child(999); Field(0) on 999 = x(Int)
@@ -4140,14 +4095,10 @@ mod async_navigation {
 
         // Step 2: 42 expands → resume → processes Field(1), prereq_expanded=[42],
         // then hits Field(0) on 999 → defers waiting for ObjectExpansion(999).
-        // Poll only until 42's expansion completes (not 999).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while app.pending_expansions.values().any(|pe| pe.object_id == 42)
-            && std::time::Instant::now() < deadline
-        {
-            app.poll_expansions();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // Release and poll only once — 42's expansion resolves and resume
+        // immediately re-defers on 999, which must NOT be released yet.
+        spawner.release_all();
+        app.poll_expansions();
 
         assert!(
             matches!(
@@ -4172,7 +4123,7 @@ mod async_navigation {
         app.stack_state.as_mut().unwrap().collapse_object(&p42);
 
         // Step 4: 999 expands → resume detects 42 is no longer Expanded → stale.
-        poll_all_expansions(&mut app);
+        drain(&mut app, &spawner);
 
         assert_eq!(
             app.ui_status.as_deref(),
@@ -4191,7 +4142,7 @@ mod async_navigation {
         let engine = StubEngine::with_threads_and_frames(&["main"], frames)
             .with_vars(10, vars)
             .with_expand(42, None); // force expansion failure
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.pinned
             .push(make_field_favorite_item("main", 10, 0, vec![1]));
         app.sync_favorites_selection();
@@ -4200,7 +4151,7 @@ mod async_navigation {
         app.handle_input(InputEvent::NavigateToSource);
         assert!(app.pending_navigation.is_some(), "must defer before poll");
 
-        poll_all_expansions(&mut app);
+        drain(&mut app, &spawner);
 
         assert!(
             app.pending_navigation.is_none(),
@@ -4311,7 +4262,7 @@ mod async_navigation {
             },
         }];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
 
         let pin_key = crate::favorites::PinKey {
             thread_id: ThreadId(1),
@@ -4356,7 +4307,7 @@ mod async_navigation {
         );
 
         // Poll until the page loads and walk resumes.
-        poll_navigation_to_completion(&mut app);
+        drain(&mut app, &spawner);
 
         assert!(
             app.pending_navigation.is_none(),
@@ -4388,7 +4339,7 @@ mod async_navigation {
         .with_vars(10, vec![make_obj_var(0, 42)])
         .with_vars(20, vec![make_obj_var(0, 55)]);
 
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
         app.pinned.push(crate::favorites::PinnedItem {
             thread_name: "main".to_string(),
             frame_label: "Thread.run()".to_string(),
@@ -4426,7 +4377,7 @@ mod async_navigation {
         assert_eq!(app.thread_list.selected_serial(), Some(2));
 
         // Poll: expansion of 42 completes; resume must navigate to main's stack.
-        poll_navigation_to_completion(&mut app);
+        drain(&mut app, &spawner);
 
         assert!(
             app.pending_navigation.is_none(),
@@ -4448,7 +4399,7 @@ mod async_navigation {
         let frames = vec![make_frame(10)];
         let vars = vec![make_obj_var(0, 42)];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
-        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+        let (mut app, spawner) = app_with_manual_spawner(engine);
 
         // Set small visible height so scroll offset is non-trivial.
         app.handle_input(InputEvent::Enter);
@@ -4463,7 +4414,7 @@ mod async_navigation {
         app.sync_favorites_selection();
 
         app.handle_input(InputEvent::NavigateToSource);
-        poll_navigation_to_completion(&mut app);
+        drain(&mut app, &spawner);
 
         let ss = app.stack_state.as_ref().unwrap();
         let target = RenderCursor::At(
@@ -5097,7 +5048,7 @@ mod spinner_state_tests {
 mod static_section_toggle_tests {
     use super::*;
 
-    fn make_static_toggle_app() -> App<StubEngine> {
+    fn make_static_toggle_app() -> (App<StubEngine>, Arc<ManualSpawner>) {
         let frames = vec![{
             let mut f = make_frame(10);
             f.has_variables = true;
@@ -5127,31 +5078,23 @@ mod static_section_toggle_tests {
                     },
                 ],
             );
-        App::new(engine, "test.hprof".to_string(), Keymap::default())
+        app_with_manual_spawner(engine)
     }
 
-    fn poll_all_expansions(app: &mut App<StubEngine>) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !app.pending_expansions.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_expansions();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-
-    fn nav_to_section_header(app: &mut App<StubEngine>) {
+    fn nav_to_section_header(app: &mut App<StubEngine>, spawner: &ManualSpawner) {
         app.handle_input(InputEvent::Enter); // → StackFrames
         app.handle_input(InputEvent::Enter); // expand frame
         app.handle_input(InputEvent::Down); // → OnVar
         app.handle_input(InputEvent::Enter); // expand object 42
-        poll_all_expansions(app);
+        drain(app, spawner);
         app.handle_input(InputEvent::Down); // → field x
         app.handle_input(InputEvent::Down); // → SectionHeader
     }
 
     #[test]
     fn enter_toggles_static_section() {
-        let mut app = make_static_toggle_app();
-        nav_to_section_header(&mut app);
+        let (mut app, spawner) = make_static_toggle_app();
+        nav_to_section_header(&mut app, &spawner);
         assert!(
             matches!(
                 app.stack_state.as_ref().unwrap().cursor(),
@@ -5182,8 +5125,8 @@ mod static_section_toggle_tests {
 
     #[test]
     fn left_on_expanded_collapses_without_parent_nav() {
-        let mut app = make_static_toggle_app();
-        nav_to_section_header(&mut app);
+        let (mut app, spawner) = make_static_toggle_app();
+        nav_to_section_header(&mut app, &spawner);
         app.handle_input(InputEvent::Enter); // expand
         // Cursor stays on SectionHeader after toggle
         assert!(
@@ -5215,8 +5158,8 @@ mod static_section_toggle_tests {
 
     #[test]
     fn left_on_collapsed_navigates_to_parent() {
-        let mut app = make_static_toggle_app();
-        nav_to_section_header(&mut app);
+        let (mut app, spawner) = make_static_toggle_app();
+        nav_to_section_header(&mut app, &spawner);
         // Section is collapsed by default
         app.handle_input(InputEvent::Left);
         // Should navigate to the object row (depth-2 path), not the frame (depth-1)
@@ -5230,8 +5173,8 @@ mod static_section_toggle_tests {
 
     #[test]
     fn right_on_collapsed_section_expands() {
-        let mut app = make_static_toggle_app();
-        nav_to_section_header(&mut app);
+        let (mut app, spawner) = make_static_toggle_app();
+        nav_to_section_header(&mut app, &spawner);
         app.handle_input(InputEvent::Right);
         let parent_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
         assert!(
@@ -5245,8 +5188,8 @@ mod static_section_toggle_tests {
 
     #[test]
     fn right_on_expanded_section_is_noop() {
-        let mut app = make_static_toggle_app();
-        nav_to_section_header(&mut app);
+        let (mut app, spawner) = make_static_toggle_app();
+        nav_to_section_header(&mut app, &spawner);
         app.handle_input(InputEvent::Enter); // expand
         app.handle_input(InputEvent::Right); // no-op
         let parent_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
@@ -5269,8 +5212,8 @@ mod static_section_toggle_tests {
 
     #[test]
     fn flat_and_display_alignment_after_toggle() {
-        let mut app = make_static_toggle_app();
-        nav_to_section_header(&mut app);
+        let (mut app, spawner) = make_static_toggle_app();
+        nav_to_section_header(&mut app, &spawner);
         // Before toggle (collapsed)
         let s = app.stack_state.as_ref().unwrap();
         assert_eq!(
