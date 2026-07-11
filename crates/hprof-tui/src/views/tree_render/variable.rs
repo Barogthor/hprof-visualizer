@@ -102,7 +102,7 @@ pub(super) fn append_var(
             Some(ExpansionPhase::Expanded | ExpansionPhase::Loading)
         ) && let Some(cc) = ctx.collection_chunks.get(id)
         {
-            append_collection_items(*id, cc, &format!("{indent}  "), 0, ctx, items, path);
+            append_collection_items(*id, cc, &format!("{indent}  "), ctx, items, path);
         }
         return;
     }
@@ -110,7 +110,6 @@ pub(super) fn append_var(
     append_fields_expanded(
         *id,
         &format!("{indent}  "),
-        0,
         ctx,
         &mut visited,
         items,

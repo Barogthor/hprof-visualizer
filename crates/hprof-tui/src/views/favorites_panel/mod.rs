@@ -21,7 +21,7 @@ use crate::{
             ChunkState, CollectionChunks, CollectionId, EntryIdx, ExpansionPhase, FieldIdx,
             FrameId, NavigationPath, NavigationPathBuilder, VarIdx, compute_chunk_ranges,
         },
-        tree_render::{RenderOptions, TreeRoot, render_variable_tree},
+        tree_render::{MAX_PATH_SEGMENTS, RenderOptions, TreeRoot, render_variable_tree},
     },
 };
 
@@ -353,12 +353,7 @@ impl<'a> MetadataCollector<'a> {
             || self.collection_chunks.contains_key(&object_id)
     }
 
-    fn collect_static_rows(
-        &mut self,
-        _object_id: u64,
-        _parent_path: &NavigationPath,
-        _depth: usize,
-    ) {
+    fn collect_static_rows(&mut self, _object_id: u64, _parent_path: &NavigationPath) {
         // Static fields are not shown in snapshots — skip entirely.
     }
 
@@ -415,17 +410,21 @@ impl<'a> MetadataCollector<'a> {
         }
 
         let mut visited = HashSet::new();
-        self.collect_object_children_rows(id, &path, &mut visited, 0);
+        self.collect_object_children_rows(id, &path, &mut visited);
     }
 
+    /// Collects rows for `object_id`'s instance fields at `path`.
+    ///
+    /// Truncates once `path`'s segment count reaches
+    /// [`MAX_PATH_SEGMENTS`], matching the render and cursor
+    /// traversals.
     fn collect_object_children_rows(
         &mut self,
         object_id: u64,
         path: &NavigationPath,
         visited: &mut HashSet<u64>,
-        depth: usize,
     ) {
-        if depth >= 16 {
+        if path.segments().len() >= MAX_PATH_SEGMENTS {
             return;
         }
         match self.phase_for_path(object_id, path) {
@@ -504,11 +503,11 @@ impl<'a> MetadataCollector<'a> {
                         }
 
                         if toggleable && let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.collect_object_children_rows(id, &child_path, visited, depth + 1);
+                            self.collect_object_children_rows(id, &child_path, visited);
                         }
                     }
                 }
-                self.collect_static_rows(object_id, path, depth);
+                self.collect_static_rows(object_id, path);
                 visited.remove(&object_id);
             }
         }
@@ -578,20 +577,27 @@ impl<'a> MetadataCollector<'a> {
             }
 
             let mut visited = HashSet::new();
-            self.collect_collection_entry_obj_rows(*id, &entry_path, &mut visited, 0);
+            self.collect_collection_entry_obj_rows(*id, &entry_path, &mut visited);
         } else {
             self.push_row(None);
         }
     }
 
+    /// Collects rows for `obj_id`'s instance fields at `path`,
+    /// where `obj_id` was reached through a collection entry.
+    ///
+    /// Truncates once `path`'s segment count reaches
+    /// [`MAX_PATH_SEGMENTS`]. `path` already carries the full walk
+    /// (including every collection-entry hop), so — unlike the old
+    /// per-call `depth: usize` counter this replaces — it is never
+    /// reset when entering a collection.
     fn collect_collection_entry_obj_rows(
         &mut self,
         obj_id: u64,
         path: &NavigationPath,
         visited: &mut HashSet<u64>,
-        depth: usize,
     ) {
-        if depth >= 16 {
+        if path.segments().len() >= MAX_PATH_SEGMENTS {
             return;
         }
         match self.phase_for_path(obj_id, path) {
@@ -656,17 +662,12 @@ impl<'a> MetadataCollector<'a> {
                         }
 
                         if toggleable && let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.collect_collection_entry_obj_rows(
-                                id,
-                                &child_path,
-                                visited,
-                                depth + 1,
-                            );
+                            self.collect_collection_entry_obj_rows(id, &child_path, visited);
                         }
                     }
                     visited.remove(&obj_id);
                 }
-                self.collect_static_rows(obj_id, path, depth);
+                self.collect_static_rows(obj_id, path);
             }
         }
     }
@@ -788,7 +789,7 @@ fn collect_row_metadata(item: &PinnedItem) -> RowMetadata {
                 collector.collect_collection_rows(*root_id, root_chunks, &root_path);
             } else {
                 let mut visited = HashSet::new();
-                collector.collect_object_children_rows(*root_id, &root_path, &mut visited, 0);
+                collector.collect_object_children_rows(*root_id, &root_path, &mut visited);
             }
             let (rc, km, sm, fm, mut pm) = collector.into_parts();
             let mut aligned = vec![None; start_count];

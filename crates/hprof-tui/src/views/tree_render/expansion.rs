@@ -16,6 +16,7 @@ use super::super::stack_view::{
     ExpansionPhase, FieldIdx, NavigationPath, NavigationPathBuilder, STATIC_FIELDS_RENDER_LIMIT,
     StaticFieldIdx, field_value_style, format_field_value_display,
 };
+use super::MAX_PATH_SEGMENTS;
 use super::RenderCtx;
 use super::collection::append_collection_items;
 use super::helpers::{format_failed_label, object_ref_state, push_field_row};
@@ -94,21 +95,24 @@ pub(super) fn render_single_field(
 /// Appends items for `object_id`'s instance fields and
 /// (optionally) static fields at the given `indent`.
 ///
-/// `depth` is used only for the recursion guard (max 16 levels).
-/// `parent_path` is the path of the parent node for path-based
-/// phase lookup (`None` in snapshot mode).
+/// `parent_path` is the path of the parent node, used both for
+/// path-based phase lookup (`None` in snapshot mode) and for the
+/// recursion guard: truncates once its segment count reaches
+/// [`MAX_PATH_SEGMENTS`], matching the cursor traversal.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_fields_expanded(
     object_id: u64,
     indent: &str,
-    depth: usize,
     ctx: &RenderCtx<'_>,
     visited: &mut HashSet<u64>,
     items: &mut Vec<ListItem<'static>>,
     static_ctx: bool,
     parent_path: Option<NavigationPath>,
 ) {
-    if depth >= 16 {
+    if parent_path
+        .as_ref()
+        .is_some_and(|p| p.segments().len() >= MAX_PATH_SEGMENTS)
+    {
         return;
     }
     match ctx.phase_for(object_id, parent_path.as_ref()) {
@@ -206,7 +210,6 @@ pub(super) fn append_fields_expanded(
                                     id,
                                     cc,
                                     &format!("{indent}  "),
-                                    depth,
                                     ctx,
                                     items,
                                     child_path,
@@ -216,7 +219,6 @@ pub(super) fn append_fields_expanded(
                             append_fields_expanded(
                                 id,
                                 &format!("{indent}  "),
-                                depth + 1,
                                 ctx,
                                 visited,
                                 items,
@@ -228,7 +230,7 @@ pub(super) fn append_fields_expanded(
                 }
             }
             if !static_ctx {
-                append_static_items(object_id, indent, depth, ctx, items, parent_path.as_ref());
+                append_static_items(object_id, indent, ctx, items, parent_path.as_ref());
             }
             visited.remove(&object_id);
         }
@@ -242,7 +244,6 @@ pub(super) fn append_fields_expanded(
 pub(super) fn append_static_items(
     object_id: u64,
     indent: &str,
-    depth: usize,
     ctx: &RenderCtx<'_>,
     items: &mut Vec<ListItem<'static>>,
     parent_path: Option<&NavigationPath>,
@@ -304,7 +305,7 @@ pub(super) fn append_static_items(
                 child_phase,
                 Some(ExpansionPhase::Expanded | ExpansionPhase::Loading)
             ) {
-                append_collection_items(id, cc, &child_indent, depth, ctx, items, static_path);
+                append_collection_items(id, cc, &child_indent, ctx, items, static_path);
             }
             continue;
         }
@@ -313,7 +314,6 @@ pub(super) fn append_static_items(
             append_fields_expanded(
                 id,
                 &child_indent,
-                depth,
                 ctx,
                 &mut visited,
                 items,

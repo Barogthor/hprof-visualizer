@@ -1053,6 +1053,81 @@ mod flat_items_tests {
                 "(f) nested Failed"
             );
         }
+        {
+            // (g) TUI-19: a chain alternating a plain object (one field
+            // pointing at a one-entry collection) and that collection's
+            // entry (pointing at the next round's object), deep enough
+            // to exceed 18 path segments. Before the depth-guard fix,
+            // `append_fields_expanded`/`append_collection_items_inner`
+            // counted only object-field hops in a `depth: usize`
+            // counter that never incremented while crossing a
+            // collection, so the render traversal kept recursing well
+            // past where the cursor traversal's
+            // `segments().len() >= 18` guard truncates it.
+            let frames = vec![make_frame(10)];
+            let mut state = StackState::new(frames);
+            let root_id = 1000u64;
+            state.toggle_expand(10, vec![make_var_object_ref(0, root_id)]);
+
+            let rounds = 12;
+            let mut obj_id = root_id;
+            let mut anchor_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
+            for i in 0..rounds {
+                let coll_id = 2000 + i as u64 * 2;
+                let next_obj_id = 2001 + i as u64 * 2;
+                state.set_expansion_done_at_path(
+                    &anchor_path,
+                    obj_id,
+                    vec![FieldInfo {
+                        name: "items".to_string(),
+                        value: FieldValue::ObjectRef {
+                            id: coll_id,
+                            class_name: "java.util.ArrayList".to_string(),
+                            entry_count: Some(1),
+                            inline_value: None,
+                        },
+                    }],
+                );
+                let field_path = NavigationPathBuilder::extend(anchor_path.clone())
+                    .field(FieldIdx(0))
+                    .build();
+                state
+                    .expansion
+                    .expansion_phases
+                    .insert(field_path.clone(), ExpansionPhase::Expanded);
+                state.expansion.collection_chunks.insert(
+                    coll_id,
+                    CollectionChunks {
+                        total_count: 1,
+                        eager_page: Some(CollectionPage {
+                            entries: vec![hprof_engine::EntryInfo {
+                                index: 0,
+                                key: None,
+                                value: FieldValue::ObjectRef {
+                                    id: next_obj_id,
+                                    class_name: "Node".to_string(),
+                                    entry_count: None,
+                                    inline_value: None,
+                                },
+                            }],
+                            total_count: 1,
+                            offset: 0,
+                            has_more: false,
+                        }),
+                        chunk_pages: std::collections::HashMap::new(),
+                    },
+                );
+                anchor_path = NavigationPathBuilder::extend(field_path)
+                    .collection_entry(CollectionId(coll_id), EntryIdx(0))
+                    .build();
+                obj_id = next_obj_id;
+            }
+            assert_eq!(
+                state.flat_items().len(),
+                state.build_items().len(),
+                "(g) deep nested collection/object chain must truncate identically"
+            );
+        }
     }
 }
 

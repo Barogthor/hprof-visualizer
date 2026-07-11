@@ -29,6 +29,12 @@ use collection::append_collection_items;
 use expansion::append_fields_expanded;
 use variable::append_var;
 
+/// Maximum `NavigationPath` segment count before a traversal
+/// truncates. Shared by all three tree walkers (cursor in
+/// `stack_view::state`, render here, and favorites metadata in
+/// `favorites_panel`) so their row counts agree on deep trees.
+pub(crate) const MAX_PATH_SEGMENTS: usize = 18;
+
 /// Root of a variable tree to render.
 pub(crate) enum TreeRoot<'a> {
     /// Render all variables of a stack frame.
@@ -205,13 +211,12 @@ pub(crate) fn render_variable_tree(
                 None
             };
             if let Some(chunks) = ctx.collection_chunks.get(&root_id) {
-                append_collection_items(root_id, chunks, "  ", 0, &ctx, &mut items, subtree_path);
+                append_collection_items(root_id, chunks, "  ", &ctx, &mut items, subtree_path);
             } else {
                 let mut visited = HashSet::new();
                 append_fields_expanded(
                     root_id,
                     "  ",
-                    0,
                     &ctx,
                     &mut visited,
                     &mut items,

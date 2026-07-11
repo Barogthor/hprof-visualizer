@@ -16,16 +16,20 @@ use super::super::stack_view::{
     NavigationPathBuilder, StackState, compute_chunk_ranges, field_value_style,
     format_entry_value_text,
 };
+use super::MAX_PATH_SEGMENTS;
 use super::RenderCtx;
 use super::expansion::append_fields_expanded;
 use super::helpers::{format_failed_label, object_ref_state};
 
 /// Appends items for collection entries and chunk placeholders.
+///
+/// `parent_path` is the path of the field/var/entry that owns this
+/// collection. Truncates once its segment count reaches
+/// [`MAX_PATH_SEGMENTS`], matching the cursor traversal.
 pub(super) fn append_collection_items(
     collection_id: u64,
     cc: &CollectionChunks,
     indent: &str,
-    depth: usize,
     ctx: &RenderCtx<'_>,
     items: &mut Vec<ListItem<'static>>,
     parent_path: Option<NavigationPath>,
@@ -35,7 +39,6 @@ pub(super) fn append_collection_items(
         collection_id,
         cc,
         indent,
-        depth,
         ctx,
         items,
         &mut visited_collections,
@@ -48,13 +51,15 @@ fn append_collection_items_inner(
     collection_id: u64,
     cc: &CollectionChunks,
     indent: &str,
-    depth: usize,
     ctx: &RenderCtx<'_>,
     items: &mut Vec<ListItem<'static>>,
     visited_collections: &mut HashSet<u64>,
     parent_path: Option<NavigationPath>,
 ) {
-    if depth >= 16 {
+    if parent_path
+        .as_ref()
+        .is_some_and(|p| p.segments().len() >= MAX_PATH_SEGMENTS)
+    {
         return;
     }
     if !visited_collections.insert(collection_id) {
@@ -72,7 +77,6 @@ fn append_collection_items_inner(
                 collection_id,
                 entry,
                 indent,
-                depth,
                 ctx,
                 items,
                 visited_collections,
@@ -113,7 +117,6 @@ fn append_collection_items_inner(
                     collection_id,
                     entry,
                     indent,
-                    depth,
                     ctx,
                     items,
                     visited_collections,
@@ -126,12 +129,10 @@ fn append_collection_items_inner(
     visited_collections.remove(&collection_id);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn append_collection_entry_item(
     collection_id: u64,
     entry: &EntryInfo,
     indent: &str,
-    depth: usize,
     ctx: &RenderCtx<'_>,
     items: &mut Vec<ListItem<'static>>,
     visited_collections: &mut HashSet<u64>,
@@ -197,7 +198,6 @@ fn append_collection_entry_item(
                 *id,
                 nested,
                 &format!("{indent}  "),
-                depth,
                 ctx,
                 items,
                 visited_collections,
@@ -212,7 +212,6 @@ fn append_collection_entry_item(
         append_fields_expanded(
             *id,
             &format!("{indent}  "),
-            depth,
             ctx,
             &mut visited,
             items,
