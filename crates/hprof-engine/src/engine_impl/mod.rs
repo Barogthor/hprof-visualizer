@@ -87,7 +87,7 @@ impl Engine {
         )?);
         let mut notifier = ProgressNotifier::new(&mut null_obs);
         let thread_cache = Self::build_thread_cache(&hfile, &mut notifier);
-        let budget = config.effective_budget();
+        let (budget, detect_warn) = config.effective_budget();
         let counter = Arc::new(crate::cache::MemoryCounter::new(budget));
         let skeleton = Self::seed_counter(&counter, &hfile, &thread_cache);
         let engine = Self {
@@ -102,6 +102,9 @@ impl Engine {
             degraded: crate::runtime_warning::DegradedRegistry::default(),
         };
         engine.warn_if_budget_below_skeleton(budget, skeleton);
+        if let Some(w) = detect_warn {
+            engine.runtime_warnings.push(w);
+        }
         Ok(engine)
     }
 
@@ -126,7 +129,7 @@ impl Engine {
         )?);
         let mut notifier = ProgressNotifier::new(observer);
         let thread_cache = Self::build_thread_cache(&hfile, &mut notifier);
-        let budget = config.effective_budget();
+        let (budget, detect_warn) = config.effective_budget();
         let counter = Arc::new(crate::cache::MemoryCounter::new(budget));
         let skeleton = Self::seed_counter(&counter, &hfile, &thread_cache);
         let engine = Self {
@@ -141,6 +144,9 @@ impl Engine {
             degraded: crate::runtime_warning::DegradedRegistry::default(),
         };
         engine.warn_if_budget_below_skeleton(budget, skeleton);
+        if let Some(w) = detect_warn {
+            engine.runtime_warnings.push(w);
+        }
         Ok(engine)
     }
 

@@ -2769,6 +2769,70 @@ mod walker_integration {
         );
     }
 
+    /// ENG-15: a handle whose channel disconnects without a `Complete`
+    /// message (walker panicked or dropped its sender early) makes
+    /// `drain_walker` emit a `WalkerTerminatedUnexpectedly` warning instead
+    /// of the old `eprintln!`.
+    #[test]
+    fn drain_walker_emits_warning_on_disconnect_without_complete() {
+        let engine = engine_from_bytes(&build_hashmap_bytes(50));
+        let collection_id = 0x999u64;
+
+        // Same disconnected-handle construction as `spawn_walker_cap`: drop
+        // the sender before it ever sends `Complete`, so `try_drain` reports
+        // `disconnected == true` with no `Complete` in the drained messages.
+        {
+            let mut walkers = engine.walkers.lock().unwrap_or_else(|e| e.into_inner());
+            let (tx, rx) = std::sync::mpsc::channel();
+            drop(tx);
+            let handle = crate::pagination::WalkerHandle::new(
+                rx,
+                std::thread::spawn(|| {}),
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            walkers.insert(collection_id, handle);
+        }
+
+        engine.drain_walkers();
+
+        let warnings = engine.runtime_warnings();
+        assert!(
+            warnings.iter().any(|w| matches!(
+                w,
+                crate::RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id: id }
+                    if *id == collection_id
+            )),
+            "expected WalkerTerminatedUnexpectedly({collection_id:#x}), got {warnings:?}"
+        );
+    }
+
+    /// Invariant complement: a walker that completes cleanly (sends
+    /// `Complete` before disconnecting) must NOT emit
+    /// `WalkerTerminatedUnexpectedly`.
+    #[test]
+    fn drain_walker_clean_complete_emits_no_termination_warning() {
+        let engine = engine_from_bytes(&build_hashmap_bytes(50));
+        engine.spawn_walker(0x100);
+
+        for _ in 0..1000 {
+            engine.drain_walkers();
+            if engine.walker_progress(0x100).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let warnings = engine.runtime_warnings();
+        assert!(
+            !warnings.iter().any(|w| matches!(
+                w,
+                crate::RuntimeWarning::WalkerTerminatedUnexpectedly { .. }
+            )),
+            "clean Complete drain must not emit WalkerTerminatedUnexpectedly, got {warnings:?}"
+        );
+    }
+
     #[test]
     fn cancel_walker_removes_handle() {
         let engine = engine_from_bytes(&build_hashmap_bytes(50));

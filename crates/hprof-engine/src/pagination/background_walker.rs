@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use crate::cache::MemoryCounter;
+use crate::cache::lru::EVICTION_TRIGGER;
 use crate::engine::FieldInfo;
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::decode_fields;
@@ -46,7 +47,8 @@ enum CheckpointStyle {
 }
 
 /// D4.3: `true` when live usage — `counter.current()` plus the accessor's live,
-/// non-evictable offset-cache footprint — exceeds `counter.budget()`.
+/// non-evictable offset-cache footprint — exceeds `EVICTION_TRIGGER * counter.budget()`
+/// (ENG-15: aligned with the object-cache eviction threshold, not 100%).
 ///
 /// `budget == 0` means unlimited (D7) — always returns `false` in that case.
 fn budget_exceeded(accessor: &dyn HprofAccessor, counter: &MemoryCounter) -> bool {
@@ -56,7 +58,7 @@ fn budget_exceeded(accessor: &dyn HprofAccessor, counter: &MemoryCounter) -> boo
     }
     let used = counter.current()
         + hprof_api::fxhashmap_memory_size::<u64, u64>(accessor.offset_capacity());
-    used as f64 > budget as f64
+    used as f64 > budget as f64 * EVICTION_TRIGGER
 }
 
 /// [`ChainSink`] for the background pre-walk: counts entries, drops a checkpoint
@@ -450,6 +452,15 @@ mod tests {
     }
 
     // -- Task 1 tests --
+
+    #[test]
+    fn budget_exceeded_trips_at_eviction_trigger_not_full_budget() {
+        // budget 1000, EVICTION_TRIGGER 0.80 -> trips at used > 800.
+        let hfile = hfile_from_bytes(&build_linked_list(0));
+        let counter = MemoryCounter::new(1000);
+        counter.add(850); // 85% -- above trigger, below 100%
+        assert!(budget_exceeded(&*hfile, &counter));
+    }
 
     #[test]
     fn walker_handle_try_drain_returns_pending() {

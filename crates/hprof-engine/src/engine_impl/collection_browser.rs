@@ -46,11 +46,10 @@ impl Engine {
                 .any(|m| matches!(m, crate::pagination::WalkMessage::Complete));
             if !has_complete {
                 if let Some(mut handle) = removed {
-                    eprintln!(
-                        "Walker for collection \
-                         0x{:X} terminated \
-                         unexpectedly",
-                        collection_id,
+                    self.runtime_warnings.push(
+                        crate::runtime_warning::RuntimeWarning::WalkerTerminatedUnexpectedly {
+                            collection_id,
+                        },
                     );
                     if let Some(jh) = handle.join_handle.take() {
                         let _ = jh.join();

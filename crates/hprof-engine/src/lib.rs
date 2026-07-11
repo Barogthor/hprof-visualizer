@@ -70,19 +70,22 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
-    /// Resolves the effective memory budget.
+    /// Resolves the effective memory budget and any detection warning.
     ///
-    /// Returns `budget_bytes` if set, otherwise
-    /// auto-calculates from system RAM (50% of total).
-    pub fn effective_budget(&self) -> u64 {
-        self.budget_bytes
-            .unwrap_or_else(cache::system_memory::auto_budget)
+    /// Returns `budget_bytes` (no warning) if set, otherwise auto-calculates
+    /// from system RAM. The optional [`RuntimeWarning`] is surfaced by the
+    /// constructor once the warning store exists.
+    pub fn effective_budget(&self) -> (u64, Option<crate::runtime_warning::RuntimeWarning>) {
+        match self.budget_bytes {
+            Some(b) => (b, None),
+            None => cache::system_memory::auto_budget(),
+        }
     }
 
     /// Returns the resolved [`MemoryBudget`] for the
     /// parser's chunked extraction.
     pub fn memory_budget(&self) -> hprof_api::MemoryBudget {
-        hprof_api::MemoryBudget::Bytes(self.effective_budget())
+        hprof_api::MemoryBudget::Bytes(self.effective_budget().0)
     }
 }
 
@@ -308,7 +311,7 @@ mod tests {
     #[test]
     fn engine_config_effective_budget_auto_calculates() {
         let cfg = EngineConfig::default();
-        let budget = cfg.effective_budget();
+        let (budget, _) = cfg.effective_budget();
         assert!(budget > 0);
     }
 
@@ -317,6 +320,6 @@ mod tests {
         let cfg = EngineConfig {
             budget_bytes: Some(1_000_000),
         };
-        assert_eq!(cfg.effective_budget(), 1_000_000);
+        assert_eq!(cfg.effective_budget(), (1_000_000, None));
     }
 }

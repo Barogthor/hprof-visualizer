@@ -379,6 +379,6 @@ mod tests {
             .transpose()
             .unwrap();
         let config = hprof_engine::EngineConfig { budget_bytes };
-        assert_eq!(config.effective_budget(), 8 * 1024 * 1024 * 1024);
+        assert_eq!(config.effective_budget().0, 8 * 1024 * 1024 * 1024);
     }
 }

@@ -40,6 +40,18 @@ pub enum RuntimeWarning {
         /// Skeleton size in bytes at construction.
         skeleton: usize,
     },
+    /// A background walker's channel disconnected without a `Complete` message
+    /// (the walker thread panicked or dropped its sender early).
+    WalkerTerminatedUnexpectedly {
+        /// Object id of the collection whose walker died.
+        collection_id: u64,
+    },
+    /// Total physical memory detection returned 0 (containers, broken cgroups);
+    /// the engine fell back to a fixed budget.
+    MemoryDetectionFailed {
+        /// The fallback budget in bytes that was used instead.
+        fallback_bytes: u64,
+    },
 }
 
 impl RuntimeWarning {
@@ -50,6 +62,8 @@ impl RuntimeWarning {
             RuntimeWarning::ChainShorterThanSize { collection_id, .. } => (0, *collection_id),
             RuntimeWarning::DegradedCollection { collection_id } => (1, *collection_id),
             RuntimeWarning::BudgetBelowSkeleton { .. } => (2, 0),
+            RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id } => (3, *collection_id),
+            RuntimeWarning::MemoryDetectionFailed { .. } => (4, 0),
         }
     }
 }
@@ -75,6 +89,16 @@ impl std::fmt::Display for RuntimeWarning {
                 f,
                 "memory budget ({budget} B) below skeleton floor ({skeleton} B); \
                  object cache churn expected"
+            ),
+            RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id } => write!(
+                f,
+                "collection {collection_id:#x}: background walker terminated \
+                 unexpectedly (no completion signal)"
+            ),
+            RuntimeWarning::MemoryDetectionFailed { fallback_bytes } => write!(
+                f,
+                "system memory detection failed; using fallback budget \
+                 ({fallback_bytes} B)"
             ),
         }
     }
@@ -267,6 +291,27 @@ mod tests {
 
         assert_eq!(log.suppressed(), 0);
         assert_eq!(log.snapshot().len(), MAX_RUNTIME_WARNINGS);
+    }
+
+    #[test]
+    fn walker_terminated_and_memory_detection_variants_display_and_dedup() {
+        let w = RuntimeWarning::WalkerTerminatedUnexpectedly {
+            collection_id: 0x2a,
+        };
+        assert!(w.to_string().contains("0x2a"));
+        assert!(w.to_string().contains("terminated"));
+
+        let m = RuntimeWarning::MemoryDetectionFailed {
+            fallback_bytes: 512,
+        };
+        assert!(m.to_string().contains("512"));
+
+        // distinct discriminants from existing variants and from each other
+        let deg = RuntimeWarning::DegradedCollection {
+            collection_id: 0x2a,
+        };
+        assert_ne!(w.dedup_key(), deg.dedup_key());
+        assert_ne!(w.dedup_key(), m.dedup_key());
     }
 
     #[test]
