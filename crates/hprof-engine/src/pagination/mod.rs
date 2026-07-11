@@ -192,4 +192,4 @@ fn match_extractor(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

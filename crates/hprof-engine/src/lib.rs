@@ -12,6 +12,15 @@
 //! - [`open_hprof_file`] — full indexing without a progress callback.
 //! - [`open_hprof_file_with_progress`] — full indexing with a byte-offset
 //!   callback, suitable for driving a progress bar.
+//!
+//! ## Memory accounting (D7)
+//!
+//! The parser's `instance_offsets` cache grows from two disjoint call sites, both
+//! crediting the same `Arc<MemoryCounter>` by capacity delta (`counting_accessor`):
+//! foreground page reads via the `Engine`'s own `HprofAccessor` impl, and the
+//! background walker via `CountingAccessor` (Task 3). Crediting only the delta — not
+//! the full capacity — avoids double-counting the initial capacity already charged in
+//! the construction skeleton.
 
 use std::path::Path;
 
@@ -34,6 +43,7 @@ macro_rules! dbg_log {
 
 pub mod cache;
 mod collection_registry;
+mod counting_accessor;
 mod engine;
 mod engine_impl;
 pub(crate) mod hprof_accessor;

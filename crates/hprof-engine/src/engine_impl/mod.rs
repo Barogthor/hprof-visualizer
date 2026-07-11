@@ -301,7 +301,11 @@ impl HprofAccessor for Engine {
     }
 
     fn read_instance(&self, obj_id: u64) -> Option<RawInstance> {
-        Self::read_instance(&self.hfile, obj_id)
+        crate::counting_accessor::credit_offset_delta(
+            &self.hfile.index,
+            &self.memory_counter,
+            || Self::read_instance(&self.hfile, obj_id),
+        )
     }
 
     fn find_object_array(&self, id: u64) -> Option<(u64, Vec<u64>)> {
@@ -333,7 +337,11 @@ impl HprofAccessor for Engine {
     }
 
     fn insert_offset_batch(&self, offsets: &rustc_hash::FxHashMap<u64, u64>) {
-        self.hfile.index.insert_offset_batch(offsets)
+        crate::counting_accessor::credit_offset_delta(
+            &self.hfile.index,
+            &self.memory_counter,
+            || self.hfile.index.insert_offset_batch(offsets),
+        )
     }
 
     fn id_size(&self) -> IdSize {

@@ -256,6 +256,15 @@ impl PreciseIndex {
     pub fn offset_count(&self) -> usize {
         self.instance_offsets.len()
     }
+
+    /// Returns the **capacity** (not length) of the instance-offset map.
+    ///
+    /// Used by the engine's memory accounting to credit the `MemoryCounter` by the
+    /// map's capacity growth (`fxhashmap_memory_size(capacity)`), which is what
+    /// [`PreciseIndex::memory_size`] already charges for this map.
+    pub fn offset_capacity(&self) -> usize {
+        self.instance_offsets.capacity()
+    }
 }
 
 impl MemorySize for PreciseIndex {
@@ -342,6 +351,17 @@ mod tests {
 
         assert_eq!(cache.get(0xAA), Some(42));
         assert_eq!(cache.get(0xBB), None);
+    }
+
+    #[test]
+    fn offset_capacity_grows_with_inserts_and_is_ge_len() {
+        let idx = PreciseIndex::default();
+        let cap0 = idx.offset_capacity();
+        for id in 0..1000u64 {
+            idx.insert_offset(id, id * 8);
+        }
+        assert!(idx.offset_capacity() >= idx.offset_count());
+        assert!(idx.offset_capacity() >= cap0);
     }
 
     // ── Task 2.5: concurrent access safety ──

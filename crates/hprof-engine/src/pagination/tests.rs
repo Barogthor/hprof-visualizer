@@ -1129,7 +1129,7 @@ mod object_array_pagination {
 
 /// Story 11.5: Skip-index integration tests for
 /// variable-size collection pagination.
-mod skip_index_integration {
+pub(crate) mod skip_index_integration {
     use super::*;
     use crate::pagination::skip_index::SkipIndex;
 
@@ -1207,7 +1207,7 @@ mod skip_index_integration {
     /// Builds a HashMap with `n` entries, each in its own
     /// slot (no chaining). `pct_empty` controls the
     /// percentage of empty slots (0.0 = none, 0.5 = 50%).
-    pub(super) fn build_hashmap_n(n: usize, pct_empty: f64) -> Vec<u8> {
+    pub(crate) fn build_hashmap_n(n: usize, pct_empty: f64) -> Vec<u8> {
         let id_size: u32 = 8;
         let str_size = 10u64;
         let str_table = 11u64;

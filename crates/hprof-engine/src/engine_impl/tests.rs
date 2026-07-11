@@ -47,6 +47,36 @@ fn memory_used_equals_precise_index_static_size_for_empty_file() {
     );
 }
 
+/// D4.1 foreground: reading a deep collection page grows the offset cache, and
+/// `memory_used()` must grow with it, keeping `memory_used() >= skeleton_bytes()`.
+#[test]
+fn foreground_page_read_credits_offset_cache_growth() {
+    use crate::engine::{CollectionBrowser, EngineMetrics};
+    use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+
+    let bytes = build_hashmap_n(2000, 0.0);
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&bytes).unwrap();
+    tmp.flush().unwrap();
+    let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+
+    let before = engine.memory_used();
+    // A deep page forces resolving/inserting many node offsets.
+    let _ = engine.get_page(0x100, 1500, 100).unwrap();
+    let after = engine.memory_used();
+
+    assert!(
+        after > before,
+        "offset-cache growth must credit the counter"
+    );
+    assert!(
+        engine.memory_used() >= engine.skeleton_bytes(),
+        "memory_used {} must be >= skeleton_bytes {}",
+        engine.memory_used(),
+        engine.skeleton_bytes()
+    );
+}
+
 #[test]
 fn runtime_warnings_empty_after_construction() {
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -2687,7 +2717,8 @@ mod walker_integration {
 ///   strings are themselves shaped like the bypass, so scanning this file
 ///   would flag the guard's own definition every run.
 /// - `Engine`'s `impl HprofAccessor for Engine::read_instance` body — the
-///   single line `Self::read_instance(&self.hfile, obj_id)` — is skipped: it
+///   single line `|| Self::read_instance(&self.hfile, obj_id),` (the
+///   `credit_offset_delta` closure L3a Task 2 wraps it in) — is skipped: it
 ///   IS the shared read implementation, syntactically identical to the
 ///   caller-bypass shape this test hunts, and is deliberately kept (see
 ///   task-1 brief) as the seam L3a Task 2 wraps with credit. Any other
@@ -2695,7 +2726,7 @@ mod walker_integration {
 ///   caught.
 #[test]
 fn no_bare_file_accessor_bypass_in_engine_impl() {
-    const SHARED_READ_IMPL_BODY: &str = "Self::read_instance(&self.hfile, obj_id)";
+    const SHARED_READ_IMPL_BODY: &str = "|| Self::read_instance(&self.hfile, obj_id),";
 
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine_impl");
     let mut offenders = Vec::new();
