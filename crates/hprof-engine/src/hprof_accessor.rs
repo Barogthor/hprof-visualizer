@@ -17,7 +17,6 @@ use rustc_hash::FxHashMap;
 /// [`HprofFile`](hprof_parser::HprofFile)
 /// (direct access). Pagination and resolver modules
 /// depend only on this trait.
-#[allow(dead_code)] // remaining methods migrated in subsequent tasks
 pub(crate) trait HprofAccessor {
     // --- Class & field metadata ---
 

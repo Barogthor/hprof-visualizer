@@ -443,6 +443,70 @@ fn select_thread_returns_none_for_missing_serial() {
     assert!(engine.select_thread(999).is_none());
 }
 
+/// ENG-14: `Drop` must join walkers even after the `walkers` mutex was
+/// poisoned by an earlier walker-thread panic. The OLD body
+/// (`if let Ok(mut walkers) = self.walkers.lock() { .. }`) silently skipped
+/// draining/canceling on poison; `lock_or_recover` must still recover the
+/// guard and drain the map. We observe the drain indirectly: the fake
+/// walker's `cancel` flag is shared via `Arc`, and only `Drop`'s drain loop
+/// calls `handle.cancel()`, so the flag stays `false` under the old,
+/// poison-skipping code and becomes `true` under the fixed code.
+#[test]
+fn drop_after_poison_still_drains_and_cancels_walkers() {
+    use std::panic::{self, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&minimal_hprof_bytes()).unwrap();
+    tmp.flush().unwrap();
+    let config = EngineConfig::default();
+    let engine = Engine::from_file(tmp.path(), &config).unwrap();
+
+    // Insert a fake walker handle directly so `Drop` has something to
+    // drain. Its `cancel` flag is shared with this test via `Arc`.
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let (_tx, rx) = mpsc::channel();
+    let handle = crate::pagination::WalkerHandle::new(
+        rx,
+        std::thread::spawn(|| {}),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::clone(&cancel_flag),
+    );
+    engine.walkers.lock().unwrap().insert(0xDEAD, handle);
+
+    // Poison the walkers mutex: a scoped thread panics while holding the
+    // lock (pattern reused from mutex_ext.rs's poison test).
+    let poisoned = panic::catch_unwind(AssertUnwindSafe(|| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = engine.walkers.lock().unwrap();
+                panic!("intentional panic to poison the walkers mutex");
+            });
+        });
+    }));
+    assert!(poisoned.is_err(), "scoped thread must have panicked");
+    assert!(
+        engine.walkers.lock().is_err(),
+        "walkers mutex must be poisoned before drop"
+    );
+
+    // Old code (`if let Ok(...) = self.walkers.lock()`) would silently
+    // skip here; new code (`lock_or_recover`) must not panic and must
+    // still drain+cancel the walker.
+    let dropped = panic::catch_unwind(AssertUnwindSafe(|| {
+        drop(engine);
+    }));
+    assert!(
+        dropped.is_ok(),
+        "Drop must not panic on a poisoned walkers mutex"
+    );
+    assert!(
+        cancel_flag.load(Ordering::Relaxed),
+        "Drop must still cancel/drain walkers after poison recovery"
+    );
+}
+
 mod stack_frame_tests {
     use std::io::Write as IoWrite;
 

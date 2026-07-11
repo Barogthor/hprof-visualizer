@@ -211,12 +211,11 @@ impl CollectionBrowser for Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Ok(mut walkers) = self.walkers.lock() {
-            for (_, mut handle) in walkers.drain() {
-                handle.cancel();
-                if let Some(jh) = handle.join_handle.take() {
-                    let _ = jh.join();
-                }
+        let mut walkers = self.walkers.lock_or_recover();
+        for (_, mut handle) in walkers.drain() {
+            handle.cancel();
+            if let Some(jh) = handle.join_handle.take() {
+                let _ = jh.join();
             }
         }
     }
