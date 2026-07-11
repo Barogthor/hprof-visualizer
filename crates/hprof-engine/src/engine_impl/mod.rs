@@ -210,15 +210,19 @@ impl Engine {
     /// `resolve_hprof_string()`; subsequent calls return
     /// the cached `Arc<str>`.
     fn cached_resolve_string(&self, sref: &hprof_parser::HprofStringRef) -> Arc<str> {
-        let mut cache = self.string_cache.lock_or_recover();
-        if let Some(cached) = cache.get(&sref.id) {
+        if let Some(cached) = self.string_cache.lock_or_recover().get(&sref.id) {
             return Arc::clone(cached);
         }
         let resolved: Arc<str> = self.hfile.resolve_string(sref).into();
-        self.memory_counter
-            .add(std::mem::size_of::<u64>() + resolved.len());
-        cache.insert(sref.id, Arc::clone(&resolved));
-        resolved
+        let mut cache = self.string_cache.lock_or_recover();
+        match cache.entry(sref.id) {
+            std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                self.memory_counter
+                    .add(std::mem::size_of::<u64>() + resolved.len());
+                Arc::clone(e.insert(Arc::clone(&resolved)))
+            }
+        }
     }
 
     pub(super) fn resolve_name(&self, name_string_id: u64) -> String {

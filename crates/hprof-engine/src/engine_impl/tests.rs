@@ -1121,6 +1121,38 @@ mod resolve_string_tests {
         assert_eq!(&*a, "hello");
         assert!(Arc::ptr_eq(&a, &b), "second call should return cached Arc");
     }
+
+    #[test]
+    fn concurrent_cached_resolve_string_same_id_credits_once() {
+        // ENG-24b/c regression guard: resolving the same string id from N
+        // threads racing `cached_resolve_string` must yield exactly one
+        // cache entry and a single memory_counter credit, even though the
+        // (now out-of-lock) resolution itself may run redundantly on more
+        // than one thread.
+        let engine = make_engine_with_string(42, "hello");
+        let sref = engine.hfile.index.strings.get(&42).unwrap();
+        let baseline = engine.memory_counter.current();
+
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    engine.cached_resolve_string(sref);
+                });
+            }
+        });
+
+        assert_eq!(
+            engine.string_cache.lock().unwrap().len(),
+            1,
+            "8 concurrent resolves of the same id must produce exactly one cache entry"
+        );
+        let expected_credit = std::mem::size_of::<u64>() + "hello".len();
+        assert_eq!(
+            engine.memory_counter.current() - baseline,
+            expected_credit,
+            "memory_counter must be credited exactly once, not once per racing thread"
+        );
+    }
 }
 
 mod collection_tests {
