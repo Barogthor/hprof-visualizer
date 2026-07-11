@@ -1478,7 +1478,10 @@ mod collection_tests {
     }
 
     #[test]
-    fn collection_detection_is_case_insensitive() {
+    fn collection_detection_is_case_sensitive() {
+        // `java.util.hashmap` (lowercased) is not the JDK `java.util.HashMap`;
+        // it must not advertise an entry_count, else it would (like a user
+        // collision) paginate to nothing under the case-sensitive dispatch.
         let mut acc = make_int_accessor(300, 0, "size", 10);
         acc.index
             .class_names_by_id
@@ -1487,7 +1490,7 @@ mod collection_tests {
             class_object_id: 300,
             data: 3i32.to_be_bytes().to_vec(),
         };
-        assert_eq!(collection_entry_count(&raw, &acc), Some(3));
+        assert_eq!(collection_entry_count(&raw, &acc), None);
     }
 
     #[test]
