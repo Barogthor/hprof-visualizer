@@ -1283,26 +1283,37 @@ impl<E: NavigationEngine> App<E> {
                     }
                     return AppAction::Continue;
                 }
-                // If cursor is on a loading node, cancel.
-                let loading_info = self.stack_state.as_ref().and_then(|s| {
-                    let oid = s.selected_loading_object_id()?;
+                // Cancel any in-flight expansion of the node under the cursor,
+                // even sub-threshold (still `At`, no phase set yet). Dropping the
+                // pending entry cancels the job; consume the event so focus stays.
+                let cancel = self.stack_state.as_ref().and_then(|s| {
                     let path = match s.cursor() {
-                        RenderCursor::LoadingNode(p) | RenderCursor::FailedNode(p) => p.clone(),
+                        RenderCursor::At(p)
+                        | RenderCursor::LoadingNode(p)
+                        | RenderCursor::FailedNode(p) => p.clone(),
                         _ => return None,
                     };
-                    Some((oid, path))
+                    let oid = s.selected_loading_object_id();
+                    let pending = self.pending_expansions.contains_key(&path)
+                        || oid.is_some_and(|id| {
+                            self.pending_expansions
+                                .values()
+                                .any(|pe| pe.object_id == id)
+                        });
+                    pending.then_some((path, oid))
                 });
-                if let Some((oid, path)) = loading_info {
-                    self.pending_expansions.retain(|_, pe| pe.object_id != oid);
+                if let Some((path, oid)) = cancel {
+                    self.pending_expansions
+                        .retain(|p, pe| p != &path && oid != Some(pe.object_id));
                     if let Some(s) = &mut self.stack_state {
                         s.cancel_expansion(&path);
                     }
-                } else {
-                    // Keep stack_state so re-entering the same
-                    // thread preserves expansion state.
-                    self.focus = Focus::ThreadList;
-                    self.refresh_preview_stack();
+                    return AppAction::Continue;
                 }
+                // Keep stack_state so re-entering the same
+                // thread preserves expansion state.
+                self.focus = Focus::ThreadList;
+                self.refresh_preview_stack();
             }
             InputEvent::Up => {
                 if let Some(s) = &mut self.stack_state {
@@ -1648,8 +1659,8 @@ impl<E: NavigationEngine> App<E> {
                             s.toggle_expand(fid, vec![]);
                         }
                     }
-                    Some(LeftCmd::CollapseObj(oid, path)) => {
-                        self.pending_expansions.retain(|_, pe| pe.object_id != oid);
+                    Some(LeftCmd::CollapseObj(_oid, path)) => {
+                        self.pending_expansions.retain(|p, _| !p.starts_with(&path));
                         if let Some(s) = &mut self.stack_state {
                             s.collapse_object_recursive(&path);
                         }
@@ -1668,8 +1679,8 @@ impl<E: NavigationEngine> App<E> {
                         }
                         self.pending_pages.retain(|&(id, _), _| id != cid);
                     }
-                    Some(LeftCmd::CollapseEntryObj(oid, path)) => {
-                        self.pending_expansions.retain(|_, pe| pe.object_id != oid);
+                    Some(LeftCmd::CollapseEntryObj(_oid, path)) => {
+                        self.pending_expansions.retain(|p, _| !p.starts_with(&path));
                         if let Some(s) = &mut self.stack_state {
                             s.collapse_object_recursive(&path);
                         }
@@ -1873,8 +1884,8 @@ impl<E: NavigationEngine> App<E> {
                     Some(Cmd::StartObj(oid, path)) => {
                         self.start_object_expansion(oid, path, JobPriority::Interactive);
                     }
-                    Some(Cmd::CollapseObj(oid, path)) => {
-                        self.pending_expansions.retain(|_, pe| pe.object_id != oid);
+                    Some(Cmd::CollapseObj(_oid, path)) => {
+                        self.pending_expansions.retain(|p, _| !p.starts_with(&path));
                         if let Some(s) = &mut self.stack_state {
                             s.collapse_object_recursive(&path);
                         }
@@ -1938,8 +1949,8 @@ impl<E: NavigationEngine> App<E> {
                     Some(Cmd::StartEntryObj(oid, path)) => {
                         self.start_object_expansion(oid, path, JobPriority::Interactive);
                     }
-                    Some(Cmd::CollapseEntryObj(oid, path)) => {
-                        self.pending_expansions.retain(|_, pe| pe.object_id != oid);
+                    Some(Cmd::CollapseEntryObj(_oid, path)) => {
+                        self.pending_expansions.retain(|p, _| !p.starts_with(&path));
                         if let Some(s) = &mut self.stack_state {
                             s.collapse_object_recursive(&path);
                         }
@@ -2388,25 +2399,16 @@ impl<E: NavigationEngine> App<E> {
                             fields.len()
                         ),
                     }
-                    // Guard: if the Loading indicator was shown
-                    // but the phase was since cancelled
-                    // (reverted to Collapsed), discard the
-                    // result to avoid reinserting an orphaned
-                    // Expanded phase.
-                    let cancelled = pe.loading_shown
-                        && self.stack_state.as_ref().is_some_and(|s| {
-                            s.expansion_state_for_path(path) != ExpansionPhase::Loading
-                        });
-                    if !cancelled {
-                        if let Some(s) = &mut self.stack_state {
-                            s.set_expansion_done_at_path(path, object_id, fields);
-                            s.set_static_fields(object_id, static_fields);
-                        }
-                        if self.pending_navigation.as_ref().is_some_and(|p| {
-                            p.awaited == AwaitedResource::ObjectExpansion(object_id)
-                        }) {
-                            nav_resume_oid = Some(object_id);
-                        }
+                    if let Some(s) = &mut self.stack_state {
+                        s.set_expansion_done_at_path(path, object_id, fields);
+                        s.set_static_fields(object_id, static_fields);
+                    }
+                    if self
+                        .pending_navigation
+                        .as_ref()
+                        .is_some_and(|p| p.awaited == AwaitedResource::ObjectExpansion(object_id))
+                    {
+                        nav_resume_oid = Some(object_id);
                     }
                     done.push(path.clone());
                 }

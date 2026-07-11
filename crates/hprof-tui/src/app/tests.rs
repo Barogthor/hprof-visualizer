@@ -1241,10 +1241,11 @@ mod object_expansion {
     fn poll_expansions_after_collapse_does_not_reinsert_expanded() {
         // Scenario: user expands object, phase goes to
         // Loading, then user collapses via Left before the
-        // background thread finishes. collapse_at_path
-        // removes the phase but pending_expansions still
-        // holds the receiver.  When poll_expansions picks
-        // up the result it must NOT re-insert Expanded.
+        // background thread finishes. The real collapse arm
+        // reverts the phase AND purges the pending entry by
+        // path prefix (dropping its receiver), so a result
+        // already queued in the channel is discarded with it.
+        // poll_expansions must NOT re-insert Expanded.
         let frames = vec![make_frame(10)];
         let vars = vec![make_obj_var(0, 42)];
         let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
@@ -1278,12 +1279,23 @@ mod object_expansion {
             ExpansionPhase::Loading,
         );
 
+        // Background thread delivers its result right as the
+        // user collapses — the message is queued in the
+        // channel before the receiver is torn down below.
+        tx.send(Some(vec![])).unwrap();
+
         // Collapse via collapse_at_path (simulates Left key
-        // on the var node while Loading). This removes the
-        // phase but does NOT remove pending_expansions.
+        // on the var node while Loading). This mirrors the
+        // real collapse arm: it reverts the phase AND purges
+        // the pending entry by path prefix, mimicking
+        // `pending_expansions.retain(|p, _| !p.starts_with(&path))`.
+        // Dropping the entry drops its `rx`, so the already
+        // queued message above is discarded with it.
         if let Some(s) = &mut app.stack_state {
             s.expansion.collapse_at_path(&exp_path);
         }
+        app.pending_expansions
+            .retain(|p, _| !p.starts_with(&exp_path));
         assert_eq!(
             app.stack_state
                 .as_ref()
@@ -1293,8 +1305,6 @@ mod object_expansion {
             "phase must be Collapsed after manual collapse"
         );
 
-        // Background thread delivers the result.
-        tx.send(Some(vec![])).unwrap();
         app.poll_expansions();
 
         // The expansion must NOT be re-inserted.
@@ -1365,6 +1375,92 @@ mod object_expansion {
             app.pending_expansions.is_empty(),
             "switching threads must flush pending_expansions \
              from the previous thread"
+        );
+    }
+
+    #[test]
+    fn escape_before_threshold_cancels_expansion_effectively() {
+        let frames = vec![make_frame(10)];
+        let vars = vec![make_obj_var(0, 42)];
+        let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
+        let (mut app, spawner) = app_with_manual_spawner(engine);
+        app.handle_input(InputEvent::Enter); // → StackFrames
+        app.handle_input(InputEvent::Enter); // expand frame 10
+        app.handle_input(InputEvent::Down); // → OnVar{0,0}, cursor At(path)
+        let oid = 42u64;
+        let path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
+        app.start_object_expansion(oid, path.clone(), JobPriority::Interactive);
+        assert!(app.pending_expansions.contains_key(&path));
+
+        // User escapes before the 200ms spinner threshold — the job is still
+        // queued and the node is still RenderCursor::At (loading_shown == false).
+        app.handle_input(InputEvent::Escape);
+
+        // Now release the still-queued (or already-cancelled) job and poll.
+        spawner.release_all();
+        app.poll_expansions();
+
+        assert!(
+            !app.pending_expansions.contains_key(&path),
+            "the pending entry is gone after Escape"
+        );
+        let expanded = app
+            .stack_state
+            .as_ref()
+            .map(|s| s.expansion_state_for_path(&path))
+            .unwrap();
+        assert_ne!(
+            expanded,
+            ExpansionPhase::Expanded,
+            "a cancelled sub-threshold expansion must not graft"
+        );
+    }
+
+    #[test]
+    fn parent_collapse_discards_in_flight_child_expansion() {
+        let frames = vec![make_frame(10)];
+        let vars = vec![make_obj_var(0, 42)];
+        let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
+        let (mut app, spawner) = app_with_manual_spawner(engine);
+        app.handle_input(InputEvent::Enter); // → StackFrames
+        app.handle_input(InputEvent::Enter); // expand frame 10
+        app.handle_input(InputEvent::Down); // → OnVar{0,0}
+        app.handle_input(InputEvent::Enter); // start expansion of parent object 42
+        drain(&mut app, &spawner);
+
+        // Navigate to the "child" field (ObjectRef 999) at [1] and start it —
+        // do NOT drain, so the child expansion stays in flight.
+        app.handle_input(InputEvent::Down); // → field[0] "x"
+        app.handle_input(InputEvent::Down); // → field[1] "child" = 999
+        let child_oid = 999u64;
+        let child_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0))
+            .field(FieldIdx(1))
+            .build();
+        app.start_object_expansion(child_oid, child_path.clone(), JobPriority::Interactive);
+        assert!(app.pending_expansions.contains_key(&child_path));
+
+        // Cursor back on the parent, then recursively collapse it.
+        app.handle_input(InputEvent::Up); // → field[0]
+        app.handle_input(InputEvent::Up); // → parent var node (prefix of child_path)
+        app.handle_input(InputEvent::Left); // recursive collapse of the parent
+
+        assert!(
+            !app.pending_expansions.contains_key(&child_path),
+            "collapsing an ancestor purges descendant in-flight expansions"
+        );
+
+        // A late result must not graft an orphaned Expanded phase.
+        spawner.release_all();
+        app.poll_expansions();
+        let phase = app
+            .stack_state
+            .as_ref()
+            .map(|s| s.expansion_state_for_path(&child_path))
+            .unwrap();
+        assert_ne!(
+            phase,
+            ExpansionPhase::Expanded,
+            "no orphaned Expanded phase under a collapsed parent"
         );
     }
 }
