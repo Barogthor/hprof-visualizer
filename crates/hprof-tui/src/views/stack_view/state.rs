@@ -1555,9 +1555,10 @@ impl StackState {
                 let fields = self.expansion.object_fields.get(&object_id);
                 let field_count = fields.map(|f| f.len()).unwrap_or(0);
                 if field_count == 0 {
-                    // Object is Expanded but has no fields —
-                    // skip emitting any child cursor.  The
-                    // renderer shows "(no fields)" inline.
+                    let no_fields = NavigationPathBuilder::extend(parent_path.clone())
+                        .field(FieldIdx(0))
+                        .build();
+                    out.push(RenderCursor::InfoRow(no_fields));
                 } else {
                     let field_list = fields.unwrap();
                     for (idx, field) in field_list.iter().enumerate() {
@@ -1653,7 +1654,12 @@ impl StackState {
                 None => {
                     out.push(RenderCursor::LoadingNode(static_field_path.clone()));
                 }
-                Some(field_list) if field_list.is_empty() => {}
+                Some(field_list) if field_list.is_empty() => {
+                    let no_fields = NavigationPathBuilder::extend(static_field_path.clone())
+                        .field(FieldIdx(0))
+                        .build();
+                    out.push(RenderCursor::InfoRow(no_fields));
+                }
                 Some(field_list) => {
                     visited.insert(obj_id);
                     for (idx, field) in field_list.iter().enumerate() {
@@ -1796,7 +1802,12 @@ impl StackState {
                     None => {
                         out.push(RenderCursor::LoadingNode(entry_path.clone()));
                     }
-                    Some(field_list) if field_list.is_empty() => {}
+                    Some(field_list) if field_list.is_empty() => {
+                        let no_fields = NavigationPathBuilder::extend(entry_path.clone())
+                            .field(FieldIdx(0))
+                            .build();
+                        out.push(RenderCursor::InfoRow(no_fields));
+                    }
                     Some(field_list) => {
                         visited.insert(obj_id);
                         for (idx, field) in field_list.iter().enumerate() {

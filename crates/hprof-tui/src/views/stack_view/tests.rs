@@ -603,8 +603,9 @@ mod flat_items_tests {
     }
 
     #[test]
-    fn flat_items_expanded_with_zero_fields_has_no_loading_node() {
-        let frames = vec![make_frame(10), make_frame(20)];
+    fn flat_items_expanded_zero_field_object_emits_info_row() {
+        // Frame(10) with one ObjectRef var expanded to a resolved 0-field object.
+        let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
         state.toggle_expand(10, vars);
@@ -618,14 +619,21 @@ mod flat_items_tests {
             "Expanded object with 0 fields must NOT emit \
              LoadingNode: {flat:?}"
         );
-        // Cursor should be able to move past var to next
-        // frame without getting stuck.
-        state.move_down(); // Frame(10) → Var(10,0)
-        state.move_down(); // Var(10,0) → Frame(20)
+        // Alignment: one cursor per rendered line, including "(no fields)".
+        assert_eq!(state.flat_items().len(), state.build_items().len());
+        state.move_down(); // Frame(10) -> Var(10,0)
+        state.move_down(); // Var(10,0) -> InfoRow "(no fields)"
+        assert!(matches!(state.cursor(), RenderCursor::InfoRow(_)));
+
+        // R3: the ONLY test that drives classify_cursor(InfoRow) -> Inert end-to-end.
+        // Inert-but-navigable: Expand/Toggle no-op, Collapse -> parent (Left).
+        use crate::app::cursor_command::{Intent, NodeCommand, classify_cursor, command_for};
+        let node = classify_cursor(&state);
+        assert_eq!(command_for(node.clone(), Intent::Expand), None);
+        assert_eq!(command_for(node.clone(), Intent::Toggle), None);
         assert_eq!(
-            state.cursor(),
-            &rc_frame(20),
-            "must skip past empty-field object to next frame"
+            command_for(node, Intent::Collapse),
+            Some(NodeCommand::NavigateToParent)
         );
     }
 
