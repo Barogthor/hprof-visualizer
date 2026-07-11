@@ -1642,6 +1642,58 @@ mod degraded_collection {
         assert!(!reg.mark(7), "second mark of same id is not the first");
         assert!(reg.contains(7));
     }
+
+    /// L2 final review Critical: a HEALTHY HashMap (declared == real node count)
+    /// resumed to its true last entry must NOT be flagged degraded.
+    /// `MapPageSink::on_node` used to break unconditionally on `seen >=
+    /// max_entries`, setting `reached_bound = true` even when the current node is
+    /// the map's natural last entry (`next == 0`) — tripping the D3 resume-degrade
+    /// guard (`checkpoint_index > 0 && reached_bound`) on a perfectly intact map.
+    /// The fix mirrors `ListPageSink`'s peek: a bound/window hit on a
+    /// bucket-ending node (`next == 0`) lets `walk_chain` report `Ended` so
+    /// `walk_slots` can tell a true map-end from a corrupt-metadata overrun.
+    #[test]
+    fn hash_map_healthy_resume_to_end_does_not_degrade() {
+        let bytes = build_hash_map_fixture_sized(30, 30);
+        let hfile = hfile_from_bytes(&bytes);
+        let mut si = SkipIndex::new(10);
+        let log = RuntimeWarningLog::default();
+        let degraded = DegradedRegistry::default();
+
+        // Prime checkpoints 0, 10, 20.
+        let _ = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(0, 25, Some(&mut si))
+                .with_warnings(&log)
+                .with_degraded(&degraded),
+        );
+
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 30, None)).unwrap();
+
+        let resumed = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(20, 10, Some(&mut si))
+                .with_warnings(&log)
+                .with_degraded(&degraded),
+        )
+        .unwrap();
+
+        assert_eq!(resumed.entries.len(), 10);
+        for (i, e) in resumed.entries.iter().enumerate() {
+            assert_eq!(e.value, full.entries[20 + i].value, "value at {}", 20 + i);
+            assert_eq!(e.key, full.entries[20 + i].key, "key at {}", 20 + i);
+        }
+        assert!(
+            !degraded.contains(0x100),
+            "a healthy resume-to-end must not be flagged degraded"
+        );
+        assert!(
+            log.snapshot().is_empty(),
+            "a healthy resume-to-end must not warn"
+        );
+    }
 }
 
 // ── Story 11.6: Batch pre-resolution tests ──
@@ -2023,6 +2075,39 @@ mod truthful_pagination {
                 observed: 6,
             }],
             "the warning must carry the set's id, not the backing map's 0x300"
+        );
+    }
+
+    /// L2 final review Important twin of the resume-degrade Critical: from-head,
+    /// a HashMap whose real chain is shorter than declared, paginated so the
+    /// window fills exactly at the true end, must cap `total_count`, clear
+    /// `has_more`, and warn `ChainShorterThanSize` — mirroring
+    /// `linked_list_shorter_than_size_terminates_and_caps_total`. Before the
+    /// `MapPageSink` peek fix the unconditional break at the bound reported
+    /// `Halted` (not exhausted) even at the true last node, leaving
+    /// `total_count` uncapped, `has_more` true, and no warning.
+    #[test]
+    fn hash_map_exact_fit_page_caps_total_and_warns() {
+        let bytes = build_hash_map_fixture_sized(10, 8);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 8, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 8);
+        assert_eq!(
+            page.total_count, 8,
+            "declared 10 must be capped to the 8 observed"
+        );
+        assert!(!page.has_more, "the map ended: pagination must terminate");
+        assert_eq!(
+            log.snapshot(),
+            vec![RuntimeWarning::ChainShorterThanSize {
+                collection_id: 0x100,
+                declared: 10,
+                observed: 8,
+            }]
         );
     }
 

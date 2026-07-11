@@ -62,6 +62,10 @@ struct MapPageSink<'a> {
     checkpoint_base: usize,
     val_field_name: &'a str,
     current_slot: usize,
+    /// Absolute index of the table's last non-empty slot, precomputed once by
+    /// `walk_slots`. `None` only if the table holds no data (unreachable here,
+    /// since `on_node` only runs for a non-empty slot's chain).
+    last_nonempty_slot: Option<usize>,
     skip_index: Option<&'a mut SkipIndex>,
     entries: Vec<KvEntry>,
     seen: usize,
@@ -97,8 +101,23 @@ impl ChainSink for MapPageSink<'_> {
         self.seen += 1;
         let bound_hit = self.seen >= self.max_entries;
         if self.seen >= self.window_start + self.limit || bound_hit {
-            self.reached_bound = bound_hit;
-            return ControlFlow::Break(());
+            // A HashMap's "next" only chains nodes *within* one bucket, unlike
+            // LinkedList's single `next` chain spanning the whole structure. So
+            // the natural-end peek this mirrors from `ListPageSink` needs a second
+            // condition: this bucket ending (`next == 0`) only means the *table*
+            // has ended if no later slot still holds data. Without that check, an
+            // ordinary windowed page that happens to fill on a single-node bucket
+            // (the common case) would read on into every later bucket looking for
+            // a natural end, silently turning a partial page into a full walk and
+            // flipping `has_more` to false.
+            let bucket_ends_here = extract_obj_ref_id(fields, "next").unwrap_or(0) == 0;
+            let table_ends_here = self
+                .last_nonempty_slot
+                .is_none_or(|last| self.current_slot >= last);
+            if !(bucket_ends_here && table_ends_here) {
+                self.reached_bound = bound_hit;
+                return ControlFlow::Break(());
+            }
         }
         ControlFlow::Continue(())
     }
@@ -265,6 +284,7 @@ fn walk_slots(
     skip_index: Option<&mut SkipIndex>,
 ) -> Option<SlotWalk> {
     let max_entries = (walk.total as usize).saturating_sub(checkpoint_base);
+    let last_nonempty_slot = table_elements.iter().rposition(|&id| id != 0);
     let mut sink = MapPageSink {
         window_start,
         limit: walk.limit,
@@ -272,6 +292,7 @@ fn walk_slots(
         checkpoint_base,
         val_field_name: walk.val_field_name,
         current_slot: start_slot,
+        last_nonempty_slot,
         skip_index,
         entries: Vec::new(),
         seen: 0,
