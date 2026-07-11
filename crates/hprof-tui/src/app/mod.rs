@@ -821,7 +821,7 @@ impl<E: NavigationEngine> App<E> {
             if let Some(s) = &mut self.stack_state {
                 s.expansion.collection_chunks.insert(collection_id, chunks);
             }
-            self.start_collection_page_load(collection_id, 0, 100, JobPriority::Interactive);
+            self.start_collection_page_load(collection_id, 0, 100, None, JobPriority::Interactive);
             self.engine.spawn_walker(collection_id);
             return;
         }
@@ -841,7 +841,13 @@ impl<E: NavigationEngine> App<E> {
                 .find(|(offset, limit)| entry_index >= *offset && entry_index < *offset + *limit)
         });
         if let Some((offset, limit)) = chunk_info {
-            self.start_collection_page_load(collection_id, offset, limit, JobPriority::Interactive);
+            self.start_collection_page_load(
+                collection_id,
+                offset,
+                limit,
+                None,
+                JobPriority::Interactive,
+            );
         }
     }
 
@@ -1491,34 +1497,13 @@ impl<E: NavigationEngine> App<E> {
                         self.start_object_expansion(oid, path, JobPriority::Interactive);
                     }
                     Some(RightCmd::StartCollection(cid, ec)) => {
-                        let limit = (ec as usize).min(100);
-                        let chunks = CollectionChunks {
-                            total_count: ec,
-                            eager_page: None,
-                            chunk_pages: compute_chunk_ranges(ec)
-                                .into_iter()
-                                .map(|(o, _)| (o, ChunkState::Collapsed))
-                                .collect(),
-                        };
                         let cursor_path =
                             self.stack_state.as_ref().and_then(|s| match s.cursor() {
                                 RenderCursor::At(p) => Some(p.clone()),
                                 _ => None,
                             });
-                        if let Some(s) = &mut self.stack_state {
-                            s.expansion.collection_chunks.insert(cid, chunks);
-                            if let Some(ref path) = cursor_path {
-                                s.expansion
-                                    .expansion_phases
-                                    .insert(path.clone(), ExpansionPhase::Expanded);
-                            }
-                        }
-                        self.start_collection_page_load(cid, 0, limit, JobPriority::Interactive);
-                        self.engine.spawn_walker(cid);
-                        if let Some(path) = cursor_path
-                            && let Some(pp) = self.pending_pages.get_mut(&(cid, 0))
-                        {
-                            pp.parent_path = Some(path);
+                        if let Some(path) = cursor_path {
+                            self.start_collection(cid, ec, path, JobPriority::Interactive);
                         }
                     }
                     Some(RightCmd::StartEntryObj(oid, path)) => {
@@ -1529,6 +1514,7 @@ impl<E: NavigationEngine> App<E> {
                             cid,
                             offset,
                             limit,
+                            None,
                             JobPriority::Interactive,
                         );
                     }
@@ -1901,35 +1887,13 @@ impl<E: NavigationEngine> App<E> {
                         }
                     }
                     Some(Cmd::StartCollection(cid, ec)) => {
-                        dbg_log!("StartCollection cid=0x{:X} ec={}", cid, ec);
-                        let limit = (ec as usize).min(100);
-                        let chunks = CollectionChunks {
-                            total_count: ec,
-                            eager_page: None,
-                            chunk_pages: compute_chunk_ranges(ec)
-                                .into_iter()
-                                .map(|(o, _)| (o, ChunkState::Collapsed))
-                                .collect(),
-                        };
                         let cursor_path =
                             self.stack_state.as_ref().and_then(|s| match s.cursor() {
                                 RenderCursor::At(p) => Some(p.clone()),
                                 _ => None,
                             });
-                        if let Some(s) = &mut self.stack_state {
-                            s.expansion.collection_chunks.insert(cid, chunks);
-                            if let Some(ref path) = cursor_path {
-                                s.expansion
-                                    .expansion_phases
-                                    .insert(path.clone(), ExpansionPhase::Expanded);
-                            }
-                        }
-                        self.start_collection_page_load(cid, 0, limit, JobPriority::Interactive);
-                        self.engine.spawn_walker(cid);
-                        if let Some(path) = cursor_path
-                            && let Some(pp) = self.pending_pages.get_mut(&(cid, 0))
-                        {
-                            pp.parent_path = Some(path);
+                        if let Some(path) = cursor_path {
+                            self.start_collection(cid, ec, path, JobPriority::Interactive);
                         }
                     }
                     Some(Cmd::LoadChunk(cid, offset, limit)) => {
@@ -1937,6 +1901,7 @@ impl<E: NavigationEngine> App<E> {
                             cid,
                             offset,
                             limit,
+                            None,
                             JobPriority::Interactive,
                         );
                     }
@@ -2022,31 +1987,7 @@ impl<E: NavigationEngine> App<E> {
                                         continue;
                                     }
                                     seen_oids.insert(cid);
-                                    let limit = (ec as usize).min(100);
-                                    let chunks = CollectionChunks {
-                                        total_count: ec,
-                                        eager_page: None,
-                                        chunk_pages: compute_chunk_ranges(ec)
-                                            .into_iter()
-                                            .map(|(o, _)| (o, ChunkState::Collapsed))
-                                            .collect(),
-                                    };
-                                    if let Some(s) = &mut self.stack_state {
-                                        s.expansion.collection_chunks.insert(cid, chunks);
-                                        s.expansion
-                                            .expansion_phases
-                                            .insert(path.clone(), ExpansionPhase::Expanded);
-                                    }
-                                    self.start_collection_page_load(
-                                        cid,
-                                        0,
-                                        limit,
-                                        JobPriority::Batch,
-                                    );
-                                    self.engine.spawn_walker(cid);
-                                    if let Some(pp) = self.pending_pages.get_mut(&(cid, 0)) {
-                                        pp.parent_path = Some(path);
-                                    }
+                                    self.start_collection(cid, ec, path, JobPriority::Batch);
                                     needs_sync = true;
                                 }
                             }
@@ -2134,6 +2075,7 @@ impl<E: NavigationEngine> App<E> {
         collection_id: u64,
         offset: usize,
         limit: usize,
+        parent_path: Option<NavigationPath>,
         priority: JobPriority,
     ) where
         E: Send + Sync + 'static,
@@ -2156,11 +2098,44 @@ impl<E: NavigationEngine> App<E> {
                 rx,
                 started: Instant::now(),
                 loading_shown: false,
-                parent_path: None,
+                parent_path,
                 handle,
                 priority,
             },
         );
+    }
+
+    /// Begins an async expansion of collection `cid` (`entry_count` entries)
+    /// rooted at `parent_path`: seeds the chunk map, marks the parent node
+    /// `Expanded`, enqueues page 0 (carrying `parent_path`), and spawns the
+    /// entry walker. Single source of truth for the three interactive/batch
+    /// collection-expand sites.
+    fn start_collection(
+        &mut self,
+        cid: u64,
+        entry_count: u64,
+        parent_path: NavigationPath,
+        priority: JobPriority,
+    ) where
+        E: Send + Sync + 'static,
+    {
+        let limit = (entry_count as usize).min(100);
+        let chunks = CollectionChunks {
+            total_count: entry_count,
+            eager_page: None,
+            chunk_pages: compute_chunk_ranges(entry_count)
+                .into_iter()
+                .map(|(o, _)| (o, ChunkState::Collapsed))
+                .collect(),
+        };
+        if let Some(s) = &mut self.stack_state {
+            s.expansion.collection_chunks.insert(cid, chunks);
+            s.expansion
+                .expansion_phases
+                .insert(parent_path.clone(), ExpansionPhase::Expanded);
+        }
+        self.start_collection_page_load(cid, 0, limit, Some(parent_path), priority);
+        self.engine.spawn_walker(cid);
     }
 
     /// Polls in-flight collection page receivers.

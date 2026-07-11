@@ -142,6 +142,7 @@ struct StubEngine {
     class_by_object: HashMap<u64, u64>,
     static_by_class: HashMap<u64, Vec<FieldInfo>>,
     cancel_walker_calls: std::sync::Mutex<Vec<u64>>,
+    spawn_walker_calls: std::sync::Mutex<Vec<u64>>,
     get_stack_frames_call_count: std::sync::Mutex<usize>,
 }
 
@@ -164,6 +165,7 @@ impl StubEngine {
             class_by_object: HashMap::new(),
             static_by_class: HashMap::new(),
             cancel_walker_calls: std::sync::Mutex::new(Vec::new()),
+            spawn_walker_calls: std::sync::Mutex::new(Vec::new()),
             get_stack_frames_call_count: std::sync::Mutex::new(0),
         }
     }
@@ -206,6 +208,11 @@ impl StubEngine {
     /// Collection ids passed to `cancel_walker`, in call order.
     fn cancel_walker_calls(&self) -> Vec<u64> {
         self.cancel_walker_calls.lock().unwrap().clone()
+    }
+
+    /// Collection ids passed to `spawn_walker`, in call order.
+    fn spawn_walker_calls(&self) -> Vec<u64> {
+        self.spawn_walker_calls.lock().unwrap().clone()
     }
 
     /// Number of times `get_stack_frames` has been called (TUI-17).
@@ -362,6 +369,10 @@ impl CollectionBrowser for StubEngine {
             }
             _ => None,
         }
+    }
+
+    fn spawn_walker(&self, collection_id: u64) {
+        self.spawn_walker_calls.lock().unwrap().push(collection_id);
     }
 
     fn cancel_walker(&self, collection_id: u64) {
@@ -1872,6 +1883,29 @@ mod collection_paging {
 
         app.handle_input(InputEvent::Escape);
         assert_eq!(app.focus, Focus::ThreadList);
+    }
+
+    #[test]
+    fn start_collection_spawns_one_walker_and_stamps_parent_path() {
+        let (mut app, _spawner) = make_var_collection_app(5);
+        app.handle_input(InputEvent::Enter); // StackFrames
+        app.handle_input(InputEvent::Enter); // expand frame
+        app.handle_input(InputEvent::Down); // → OnVar{0,0}
+
+        let cursor_path = match app.stack_state.as_ref().unwrap().cursor() {
+            RenderCursor::At(p) => p.clone(),
+            other => panic!("expected At cursor, got {other:?}"),
+        };
+
+        app.handle_input(InputEvent::Right); // triggers RightCmd::StartCollection
+
+        assert_eq!(
+            app.engine.spawn_walker_calls().len(),
+            1,
+            "exactly one walker spawned"
+        );
+        let pending = app.pending_pages.get(&(888, 0)).expect("page 0 pending");
+        assert_eq!(pending.parent_path.as_ref(), Some(&cursor_path));
     }
 
     #[test]
