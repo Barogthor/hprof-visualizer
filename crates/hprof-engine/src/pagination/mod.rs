@@ -94,22 +94,28 @@ fn extract_concurrent_map(
     hashmap::extract_hash_map(accessor, raw, MapKind::Concurrent, ctx)
 }
 
-/// Maps collection short names to their page extractor.
+/// Maps collection package-qualified class names to their page extractor.
 ///
 /// Extractors here are a subset of types recognised by
 /// `collection_registry::is_collection`.
 /// Types recognised by the registry but absent here are
 /// detected for entry-count display but not yet paginated.
 const COLLECTION_EXTRACTORS: &[(&str, ExtractorFn)] = &[
-    ("ArrayList", extract_array_list_with_si),
-    ("CopyOnWriteArrayList", extract_array_list_with_si),
-    ("Vector", extract_array_list_with_si),
-    ("HashMap", extract_standard_map),
-    ("LinkedHashMap", extract_standard_map),
-    ("ConcurrentHashMap", extract_concurrent_map),
-    ("HashSet", hashset::extract_hash_set),
-    ("LinkedHashSet", hashset::extract_hash_set),
-    ("LinkedList", linkedlist::extract_linked_list),
+    ("java.util.ArrayList", extract_array_list_with_si),
+    (
+        "java.util.concurrent.CopyOnWriteArrayList",
+        extract_array_list_with_si,
+    ),
+    ("java.util.Vector", extract_array_list_with_si),
+    ("java.util.HashMap", extract_standard_map),
+    ("java.util.LinkedHashMap", extract_standard_map),
+    (
+        "java.util.concurrent.ConcurrentHashMap",
+        extract_concurrent_map,
+    ),
+    ("java.util.HashSet", hashset::extract_hash_set),
+    ("java.util.LinkedHashSet", hashset::extract_hash_set),
+    ("java.util.LinkedList", linkedlist::extract_linked_list),
 ];
 
 /// Returns a page from the collection identified by
@@ -172,19 +178,17 @@ pub(crate) fn get_page(
             return None;
         }
     };
-    let short = class_name.rsplit('.').next().unwrap_or(class_name);
-
-    match_extractor(short, accessor, &raw, ctx)
+    match_extractor(class_name, accessor, &raw, ctx)
 }
 
 fn match_extractor(
-    short_name: &str,
+    class_name: &str,
     accessor: &dyn HprofAccessor,
     raw: &RawInstance,
     ctx: PaginationContext<'_>,
 ) -> Option<CollectionPage> {
     for &(name, extractor) in COLLECTION_EXTRACTORS {
-        if short_name.eq_ignore_ascii_case(name) {
+        if class_name == name {
             return extractor(accessor, raw, ctx);
         }
     }

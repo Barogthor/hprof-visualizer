@@ -1,5 +1,8 @@
-//! HashMap, LinkedHashMap, TreeMap, ConcurrentHashMap,
-//! and Hashtable pagination extractors.
+//! `java.util.HashMap`, `java.util.LinkedHashMap`, and
+//! `java.util.concurrent.ConcurrentHashMap` pagination extractors.
+//!
+//! Dispatched to by fully package-qualified class name; a homonymous
+//! user class (e.g. `com.acme.HashMap`) is never routed here.
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;

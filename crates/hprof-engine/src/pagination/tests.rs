@@ -142,6 +142,16 @@ fn build_linked_list_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> 
 /// Classes: HashMap(id=3000), Node(id=4000). Instance 0x100 is the map, its
 /// `table` is the Object[] 0x900; bucket `i` lives at `0x400 + i * 0x100`.
 fn build_hash_map_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> {
+    build_hash_map_fixture_sized_named(declared, node_count, "java/util/HashMap")
+}
+
+/// Like [`build_hash_map_fixture_sized`], but the map's class name is
+/// configurable — used to test dispatch against homonymous non-JDK classes.
+fn build_hash_map_fixture_sized_named(
+    declared: i32,
+    node_count: usize,
+    class_name: &str,
+) -> Vec<u8> {
     let id_size: u32 = 8;
     let (str_size, str_table) = (20u64, 21u64);
     let (str_key, str_value, str_next) = (22u64, 23u64, 24u64);
@@ -153,6 +163,7 @@ fn build_hash_map_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> {
     map_data.extend_from_slice(&0x900u64.to_be_bytes());
 
     let table: Vec<u64> = (0..node_count).map(node_id).collect();
+    let node_cn = format!("{class_name}$Node");
 
     let mut builder = HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
         .add_string(str_size, "size")
@@ -160,8 +171,8 @@ fn build_hash_map_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> {
         .add_string(str_key, "key")
         .add_string(str_value, "value")
         .add_string(str_next, "next")
-        .add_string(str_cn, "java/util/HashMap")
-        .add_string(str_node_cn, "java/util/HashMap$Node")
+        .add_string(str_cn, class_name)
+        .add_string(str_node_cn, &node_cn)
         .add_class(1, 3000, 0, str_cn)
         .add_class(2, 4000, 0, str_node_cn)
         .add_class_dump(3000, 0, 4 + id_size, &[(str_size, 10), (str_table, 2)])
@@ -635,6 +646,16 @@ mod dispatch {
             .add_instance(0x100, 0, 1000, &[])
             .build();
 
+        let hfile = hfile_from_bytes(&bytes);
+        assert!(get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).is_none());
+    }
+
+    /// A user class named `HashMap` outside `java.util` must not be mistaken
+    /// for `java.util.HashMap` (ENG-18): dispatch matches the fully
+    /// package-qualified name, not the short name.
+    #[test]
+    fn homonymous_class_outside_java_util_is_not_paginated() {
+        let bytes = build_hash_map_fixture_sized_named(1, 1, "com/acme/HashMap");
         let hfile = hfile_from_bytes(&bytes);
         assert!(get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).is_none());
     }
@@ -1902,8 +1923,9 @@ mod batch_pre_resolution {
 #[test]
 fn collection_extractors_are_registered_collections() {
     for &(name, _) in COLLECTION_EXTRACTORS {
+        let short = name.rsplit('.').next().unwrap_or(name);
         assert!(
-            crate::collection_registry::is_collection(name),
+            crate::collection_registry::is_collection(short),
             "Extractor {name} missing from collection_registry"
         );
     }
