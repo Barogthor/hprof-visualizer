@@ -128,10 +128,10 @@ impl SkipIndexCache {
         *credited = new;
     }
 
-    /// Subtracts `bytes` from the counter, clamped so it never underflows.
+    /// Subtracts `bytes` from the counter. `MemoryCounter::subtract` saturates
+    /// at 0 internally, so this never underflows even under concurrent debits.
     fn debit(&self, bytes: usize) {
-        let current = self.counter.current();
-        self.counter.subtract(bytes.min(current));
+        self.counter.subtract(bytes);
     }
 }
 

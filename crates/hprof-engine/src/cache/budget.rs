@@ -52,9 +52,17 @@ impl MemoryCounter {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Atomically decrements the counter by `bytes`.
+    /// Atomically decrements the counter by `bytes`, saturating at 0.
+    ///
+    /// Uses `fetch_update` so concurrent subtracts (e.g. object-cache
+    /// eviction and skip-index eviction on the same shared counter) can
+    /// never race past zero and wrap to a huge `usize`.
     pub fn subtract(&self, bytes: usize) {
-        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        let _ = self
+            .bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                Some(c.saturating_sub(bytes))
+            });
     }
 
     /// Returns the current value of the counter.
@@ -104,6 +112,14 @@ mod tests {
     }
 
     #[test]
+    fn subtract_saturates_at_zero_no_wrap() {
+        let c = MemoryCounter::new(1000);
+        c.add(50);
+        c.subtract(200); // more than current
+        assert_eq!(c.current(), 0); // saturates, does NOT wrap to usize::MAX
+    }
+
+    #[test]
     fn reset_sets_to_zero_but_keeps_budget() {
         let c = MemoryCounter::new(1_000_000);
         c.add(999);
@@ -117,6 +133,13 @@ mod tests {
         let counter = Arc::new(MemoryCounter::new(u64::MAX));
         let n = 1000;
         let increment = 10;
+        // Seed a cushion bigger than the worst-case transient deficit
+        // (2 threads subtracting before their matching adds land: 2*n*increment
+        // = 20_000) so `subtract`'s saturation never actually clamps here. That
+        // isolates this test to the "normal deltas" case; the zero-floor edge
+        // has its own dedicated test.
+        let cushion = 100_000;
+        counter.add(cushion);
 
         let handles: Vec<_> = (0..4)
             .map(|i| {
@@ -137,8 +160,8 @@ mod tests {
             h.join().unwrap();
         }
 
-        // 2 threads add, 2 subtract: net = 0
-        assert_eq!(counter.current(), 0);
+        // 2 threads add, 2 subtract: net = 0, so current returns to the cushion.
+        assert_eq!(counter.current(), cushion);
     }
 
     #[test]

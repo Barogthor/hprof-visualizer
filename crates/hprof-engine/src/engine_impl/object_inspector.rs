@@ -31,8 +31,7 @@ impl ObjectInspector for Engine {
         // Evict LRU entries: trigger at 80%, target 60%
         while self.memory_usage_ratio() >= EVICTION_TRIGGER {
             if let Some(freed) = self.object_cache.evict_lru() {
-                let current = self.memory_counter.current();
-                self.memory_counter.subtract(freed.min(current));
+                self.memory_counter.subtract(freed);
                 if self.memory_usage_ratio() < EVICTION_TARGET {
                     break;
                 }
