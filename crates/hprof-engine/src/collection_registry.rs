@@ -1,9 +1,10 @@
 //! Single source of truth for supported Java collection
 //! types.
 //!
-//! Both entry-count detection (`object_metadata`) and
-//! pagination dispatch (`pagination`) reference this
-//! registry instead of maintaining separate lists.
+//! Entry-count detection (`object_metadata`) keys off this
+//! registry by short name. Pagination dispatch matches
+//! package-qualified names in `pagination::COLLECTION_EXTRACTORS`
+//! (a subset), cross-checked against this registry by test.
 
 /// Returns `true` if `short_name` (the part after the
 /// last `.` in a fully qualified class name) matches a
