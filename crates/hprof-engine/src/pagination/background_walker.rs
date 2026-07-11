@@ -796,6 +796,72 @@ mod tests {
         );
     }
 
+    /// D4.3 (Task 3 review gap): the HashMap self-cancel test
+    /// (`walker_self_cancels_when_budget_exceeded` in `engine_impl::tests`) uses a
+    /// flat depth-1 map that's fully covered by `walk_hash_map`'s bulk pre-resolve —
+    /// it self-cancels in the chunk-check *before* `BackgroundSink::on_node` ever
+    /// runs, so that guard branch is never exercised. `walk_linked_list` has no
+    /// bulk pre-resolve at all: `BackgroundSink::on_node`'s budget check is its
+    /// ONLY guard. This test targets that path directly.
+    #[test]
+    fn walk_linked_list_self_cancels_when_budget_exceeded() {
+        let n = 5_000;
+        let hfile = hfile_from_bytes(&build_linked_list(n));
+
+        let (tx, rx) = mpsc::channel();
+        let progress = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hfile_arc: Arc<dyn HprofAccessor + Send + Sync> =
+            Arc::clone(&hfile) as Arc<dyn HprofAccessor + Send + Sync>;
+
+        // The offset cache starts empty (lazily filled by `read_instance` as
+        // each node is walked, ~24 bytes/entry per `fxhashmap_memory_size`).
+        // A tiny nonzero budget guarantees the live-usage check trips well
+        // before all 5,000 nodes are walked — the first BATCH_SEND_INTERVAL
+        // (1,000) nodes alone push the offset-cache capacity's footprint
+        // past a few KB.
+        let counter = Arc::new(MemoryCounter::new(4096));
+
+        walk_collection_background(
+            hfile_arc,
+            0x100,
+            tx,
+            Arc::clone(&progress),
+            Arc::clone(&cancel),
+            counter,
+        );
+
+        let mut msgs = Vec::new();
+        while let Ok(msg) = rx.recv() {
+            msgs.push(msg);
+        }
+
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "BackgroundSink::on_node's budget guard must set the shared cancel flag"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(m, WalkMessage::Complete)),
+            "a self-cancelled walk must not send Complete"
+        );
+        let final_progress = progress.load(Ordering::Relaxed);
+        assert!(
+            final_progress < n,
+            "walk should stop short of all {n} entries, got {final_progress}"
+        );
+        // The sink only checks the budget at a BATCH_SEND_INTERVAL boundary —
+        // confirms the trip came from `on_node`'s guard, not some other stop.
+        assert!(
+            final_progress > 0 && final_progress.is_multiple_of(BATCH_SEND_INTERVAL),
+            "expected the guard to trip at a batch boundary, got {final_progress}"
+        );
+
+        // Control (see `walk_linked_list_30_entries` above): under the default
+        // u64::MAX budget used everywhere else in this module, the same builder
+        // runs to completion with cancel left false — proving this test's tiny
+        // budget, not the fixture, is what triggers the self-cancel.
+    }
+
     #[test]
     fn walk_hashmap_depth2_chains() {
         // 50 entries in 25 chains of depth 2.
