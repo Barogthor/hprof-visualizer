@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 
 use super::*;
+use crate::app::spawner::{JobHandle, JobPriority};
 use crate::keymap::Keymap;
 
 fn cursor_ends_with_collection_entry(cursor: &RenderCursor) -> bool {
@@ -485,6 +486,44 @@ fn make_field_favorite_item(
         show_hidden: false,
         key: make_pin_key_field(1, thread_name, frame_id, var_idx, &field_path),
     }
+}
+
+#[test]
+fn manual_spawner_gates_object_expansion_until_released() {
+    use crate::app::spawner::ManualSpawner;
+    use std::sync::Arc;
+    let spawner = Arc::new(ManualSpawner::new());
+    let frames = vec![make_frame(10)];
+    let vars = vec![make_obj_var(0, 42)];
+    let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
+    let mut app = App::with_spawner(
+        engine,
+        "t.hprof".to_string(),
+        Keymap::default(),
+        spawner.clone(),
+    );
+    // Reuse the object_expansion module's setup: enter the stack, expand
+    // frame 10, and move the cursor onto the ObjectRef var (object 42) —
+    // without pressing Enter, which would already start the expansion.
+    app.handle_input(InputEvent::Enter); // → StackFrames
+    app.handle_input(InputEvent::Enter); // expand frame 10
+    app.handle_input(InputEvent::Down); // → OnVar{0,0} (ObjectRef 42)
+    let oid = 42u64;
+    let path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
+
+    app.start_object_expansion(oid, path.clone(), JobPriority::Interactive);
+    app.poll_expansions();
+    assert!(
+        app.pending_expansions.contains_key(&path),
+        "expansion stays pending until the manual spawner releases it"
+    );
+
+    assert!(spawner.release_next(), "one job was queued");
+    app.poll_expansions();
+    assert!(
+        !app.pending_expansions.contains_key(&path),
+        "expansion completes after release + poll"
+    );
 }
 
 mod construction {
@@ -1178,6 +1217,7 @@ mod object_expansion {
                 path: exp_path,
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: false,
+                handle: JobHandle::detached(),
             },
         );
         // Poll once — this triggers the Loading state deterministically.
@@ -1231,6 +1271,7 @@ mod object_expansion {
                 path: exp_path.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: false,
+                handle: JobHandle::detached(),
             },
         );
         // Show Loading phase after threshold.
@@ -1311,6 +1352,7 @@ mod object_expansion {
                 path: exp_path,
                 started: Instant::now(),
                 loading_shown: false,
+                handle: JobHandle::detached(),
             },
         );
         assert_eq!(app.pending_expansions.len(), 1);
@@ -1639,6 +1681,8 @@ mod collection_paging {
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: false,
                 parent_path: None,
+                handle: JobHandle::detached(),
+                priority: JobPriority::Interactive,
             },
         );
         // Before polling: loading_shown must be false.
@@ -2437,6 +2481,8 @@ mod collection_paging {
                 started: Instant::now(),
                 loading_shown: false,
                 parent_path: Some(collection_path.clone()),
+                handle: JobHandle::detached(),
+                priority: JobPriority::Interactive,
             },
         );
 
@@ -2708,6 +2754,7 @@ mod loading_and_warnings {
                 path: exp_path,
                 started: Instant::now(),
                 loading_shown: false,
+                handle: JobHandle::detached(),
             },
         );
         app.poll_expansions();
@@ -2757,6 +2804,7 @@ mod loading_and_warnings {
                 path: exp_path.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: false,
+                handle: JobHandle::detached(),
             },
         );
         // Poll once — threshold exceeded, loading_shown transitions to true.
@@ -3368,6 +3416,8 @@ mod favorites {
                 started: Instant::now(),
                 loading_shown: false,
                 parent_path: None,
+                handle: JobHandle::detached(),
+                priority: JobPriority::Interactive,
             },
         );
 
@@ -3924,7 +3974,7 @@ mod async_navigation {
         app.handle_input(InputEvent::Enter);
         app.handle_input(InputEvent::Enter); // expand frame
         let exp_path_42 = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
-        app.start_object_expansion(42, exp_path_42);
+        app.start_object_expansion(42, exp_path_42, JobPriority::Interactive);
         poll_all_expansions(&mut app);
 
         // Object 42 is now Expanded — walk should complete without deferral.
@@ -3973,12 +4023,12 @@ mod async_navigation {
         app.handle_input(InputEvent::Enter);
         app.handle_input(InputEvent::Enter); // expand frame 10
         let exp_path_42 = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
-        app.start_object_expansion(42, exp_path_42);
+        app.start_object_expansion(42, exp_path_42, JobPriority::Interactive);
         poll_all_expansions(&mut app);
         let exp_path_999 = NavigationPathBuilder::new(FrameId(10), VarIdx(0))
             .field(FieldIdx(1))
             .build();
-        app.start_object_expansion(999, exp_path_999);
+        app.start_object_expansion(999, exp_path_999, JobPriority::Interactive);
         poll_all_expansions(&mut app);
         // Path-based expansion: 999 must be marked Expanded
         // at each intermediate depth so the walk can proceed
@@ -4464,6 +4514,7 @@ mod spinner_state_tests {
                 path: path.clone(),
                 started: Instant::now(),
                 loading_shown: false,
+                handle: JobHandle::detached(),
             },
         );
         // Immediately resolve — under 200ms.
@@ -4490,6 +4541,7 @@ mod spinner_state_tests {
                 path: path.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: false,
+                handle: JobHandle::detached(),
             },
         );
         app.poll_expansions();
@@ -4517,6 +4569,7 @@ mod spinner_state_tests {
                 path: path1.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
+                handle: JobHandle::detached(),
             },
         );
 
@@ -4530,6 +4583,7 @@ mod spinner_state_tests {
                 path: path2.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
+                handle: JobHandle::detached(),
             },
         );
 
@@ -4588,6 +4642,7 @@ mod spinner_state_tests {
                 path: path.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
+                handle: JobHandle::detached(),
             },
         );
 
@@ -4680,6 +4735,7 @@ mod spinner_state_tests {
                 path: path1.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
+                handle: JobHandle::detached(),
             },
         );
 
@@ -4720,6 +4776,7 @@ mod spinner_state_tests {
                 path: path1.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
+                handle: JobHandle::detached(),
             },
         );
 
@@ -4734,6 +4791,7 @@ mod spinner_state_tests {
                 path: path2.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
+                handle: JobHandle::detached(),
             },
         );
 
@@ -4820,6 +4878,7 @@ mod spinner_state_tests {
                 path: path.clone(),
                 started: Instant::now(),
                 loading_shown: false,
+                handle: JobHandle::detached(),
             },
         );
         // Resolve immediately.
@@ -4856,6 +4915,7 @@ mod spinner_state_tests {
                 path: path.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
+                handle: JobHandle::detached(),
             },
         );
 
@@ -4929,6 +4989,7 @@ mod spinner_state_tests {
                 path: path.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
+                handle: JobHandle::detached(),
             },
         );
         app.spinner_state = SpinnerState::Idle;

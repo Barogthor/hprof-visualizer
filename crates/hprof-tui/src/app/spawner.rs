@@ -57,6 +57,7 @@ impl JobHandle {
 
     /// A standalone handle not tied to any spawner, for hand-built pending
     /// entries in tests. Never cancelled unless explicitly dropped/cancelled.
+    #[cfg(test)]
     pub(crate) fn detached() -> JobHandle {
         JobHandle {
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -125,6 +126,7 @@ impl PoolQueue {
         self.batch_running -= 1;
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.interactive.len() + self.batch.len()
     }
@@ -133,10 +135,14 @@ impl PoolQueue {
 /// Test double: jobs are queued, then run inline one at a time on
 /// [`ManualSpawner::release_next`], interactive before batch. Cancelled jobs
 /// are consumed without running. No threads, no timing — deterministic.
+/// Test-only: never constructed by production code (`App::new` always builds
+/// a [`ThreadPoolSpawner`]); only `App::with_spawner` in unit tests uses it.
+#[cfg(test)]
 pub struct ManualSpawner {
     queue: Mutex<PoolQueue>,
 }
 
+#[cfg(test)]
 impl ManualSpawner {
     /// Creates an empty manual spawner.
     pub fn new() -> Self {
@@ -174,12 +180,14 @@ impl ManualSpawner {
     }
 }
 
+#[cfg(test)]
 impl Default for ManualSpawner {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl TaskSpawner for ManualSpawner {
     fn spawn(&self, job: Job, priority: JobPriority) -> JobHandle {
         let cancelled = Arc::new(AtomicBool::new(false));

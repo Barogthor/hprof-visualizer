@@ -3,8 +3,6 @@
 //! `App` owns the navigation engine and all UI state. `run_tui` sets up
 //! the terminal and drives the 16ms event loop (60 fps target, NFR4).
 
-// Consumers land in later tasks of the L2 lot (TUI-07 socle).
-#[allow(dead_code)]
 mod spawner;
 
 use std::{
@@ -24,6 +22,7 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Layout},
 };
+use spawner::{JobHandle, JobPriority, TaskSpawner, ThreadPoolSpawner};
 
 use crate::{
     favorites::{PinnedItem, PinnedSnapshot, snapshot_from_cursor},
@@ -79,6 +78,11 @@ struct PendingExpansion {
     path: NavigationPath,
     pub(super) started: Instant,
     loading_shown: bool,
+    /// Cancels the spawned job when this entry is dropped (removed from the
+    /// pending map on completion or teardown). Never read directly — its
+    /// effect is entirely through `Drop`.
+    #[allow(dead_code)]
+    handle: JobHandle,
 }
 
 struct PendingPage {
@@ -88,6 +92,13 @@ struct PendingPage {
     /// Path of the collection node (set for offset-0 eager loads
     /// so the node can be marked Loading after threshold).
     parent_path: Option<NavigationPath>,
+    /// Cancels the spawned job when this entry is dropped. Never read
+    /// directly — its effect is entirely through `Drop`.
+    #[allow(dead_code)]
+    handle: JobHandle,
+    /// Priority the page was submitted at; the `poll_pages` fallback
+    /// resubmission inherits it (a batch retry must not jump its own batch).
+    priority: JobPriority,
 }
 
 /// Minimum terminal width to show the favorites panel.
@@ -207,11 +218,31 @@ pub struct App<E: NavigationEngine> {
     preview_dirty_since: Option<Instant>,
     /// Active keyboard layout mapping for configurable key bindings.
     keymap: Keymap,
+    /// Spawns background expansion/page jobs (pool in prod, manual in tests).
+    spawner: Arc<dyn TaskSpawner>,
 }
 
 impl<E: NavigationEngine> App<E> {
     /// Constructs the app from a ready engine. Loads thread list immediately.
+    /// Uses the production [`ThreadPoolSpawner`].
     pub fn new(engine: E, filename: String, keymap: Keymap) -> Self {
+        Self::with_spawner(engine, filename, keymap, Arc::new(ThreadPoolSpawner::new()))
+    }
+
+    /// Like [`App::new`] but with an injected spawner. Async tests pass a
+    /// [`spawner::ManualSpawner`] to drive background work deterministically.
+    ///
+    /// # Parameters
+    /// * `engine: E` — the ready navigation engine.
+    /// * `filename: String` — dump filename, shown in the status bar.
+    /// * `keymap: Keymap` — key bindings.
+    /// * `spawner: Arc<dyn TaskSpawner>` — background-job spawner.
+    pub fn with_spawner(
+        engine: E,
+        filename: String,
+        keymap: Keymap,
+        spawner: Arc<dyn TaskSpawner>,
+    ) -> Self {
         let engine = Arc::new(engine);
         let threads = engine.list_threads();
         let thread_count = threads.len();
@@ -253,6 +284,7 @@ impl<E: NavigationEngine> App<E> {
             loading_until: None,
             preview_dirty_since: None,
             keymap,
+            spawner,
         }
     }
 
@@ -555,7 +587,7 @@ impl<E: NavigationEngine> App<E> {
                     });
                     if !expanded {
                         let exp_path = NavigationPath::from_segments(materialised.clone());
-                        self.start_object_expansion(oid, exp_path);
+                        self.start_object_expansion(oid, exp_path, JobPriority::Interactive);
                         let new_remaining = remaining[i..].to_vec();
                         let partial = NavigationPath::from_segments(materialised.clone());
                         self.pending_navigation = Some(PendingNavigation {
@@ -585,7 +617,7 @@ impl<E: NavigationEngine> App<E> {
                     });
                     if !expanded {
                         let exp_path = NavigationPath::from_segments(materialised.clone());
-                        self.start_object_expansion(oid, exp_path);
+                        self.start_object_expansion(oid, exp_path, JobPriority::Interactive);
                         let new_remaining = remaining[i..].to_vec();
                         let partial = NavigationPath::from_segments(materialised.clone());
                         self.pending_navigation = Some(PendingNavigation {
@@ -788,7 +820,7 @@ impl<E: NavigationEngine> App<E> {
             if let Some(s) = &mut self.stack_state {
                 s.expansion.collection_chunks.insert(collection_id, chunks);
             }
-            self.start_collection_page_load(collection_id, 0, 100);
+            self.start_collection_page_load(collection_id, 0, 100, JobPriority::Interactive);
             self.engine.spawn_walker(collection_id);
             return;
         }
@@ -808,7 +840,7 @@ impl<E: NavigationEngine> App<E> {
                 .find(|(offset, limit)| entry_index >= *offset && entry_index < *offset + *limit)
         });
         if let Some((offset, limit)) = chunk_info {
-            self.start_collection_page_load(collection_id, offset, limit);
+            self.start_collection_page_load(collection_id, offset, limit, JobPriority::Interactive);
         }
     }
 
@@ -1444,7 +1476,7 @@ impl<E: NavigationEngine> App<E> {
                         }
                     }
                     Some(RightCmd::StartObj(oid, path)) => {
-                        self.start_object_expansion(oid, path);
+                        self.start_object_expansion(oid, path, JobPriority::Interactive);
                     }
                     Some(RightCmd::StartCollection(cid, ec)) => {
                         let limit = (ec as usize).min(100);
@@ -1469,7 +1501,7 @@ impl<E: NavigationEngine> App<E> {
                                     .insert(path.clone(), ExpansionPhase::Expanded);
                             }
                         }
-                        self.start_collection_page_load(cid, 0, limit);
+                        self.start_collection_page_load(cid, 0, limit, JobPriority::Interactive);
                         self.engine.spawn_walker(cid);
                         if let Some(path) = cursor_path
                             && let Some(pp) = self.pending_pages.get_mut(&(cid, 0))
@@ -1478,10 +1510,15 @@ impl<E: NavigationEngine> App<E> {
                         }
                     }
                     Some(RightCmd::StartEntryObj(oid, path)) => {
-                        self.start_object_expansion(oid, path);
+                        self.start_object_expansion(oid, path, JobPriority::Interactive);
                     }
                     Some(RightCmd::LoadChunk(cid, offset, limit)) => {
-                        self.start_collection_page_load(cid, offset, limit);
+                        self.start_collection_page_load(
+                            cid,
+                            offset,
+                            limit,
+                            JobPriority::Interactive,
+                        );
                     }
                     None => {}
                 }
@@ -1834,7 +1871,7 @@ impl<E: NavigationEngine> App<E> {
                         }
                     }
                     Some(Cmd::StartObj(oid, path)) => {
-                        self.start_object_expansion(oid, path);
+                        self.start_object_expansion(oid, path, JobPriority::Interactive);
                     }
                     Some(Cmd::CollapseObj(oid, path)) => {
                         self.pending_expansions.retain(|_, pe| pe.object_id != oid);
@@ -1843,7 +1880,7 @@ impl<E: NavigationEngine> App<E> {
                         }
                     }
                     Some(Cmd::StartNestedObj(oid, path)) => {
-                        self.start_object_expansion(oid, path);
+                        self.start_object_expansion(oid, path, JobPriority::Interactive);
                     }
                     Some(Cmd::CollapseNestedObj(oid, path)) => {
                         self.pending_expansions.retain(|_, pe| pe.object_id != oid);
@@ -1875,7 +1912,7 @@ impl<E: NavigationEngine> App<E> {
                                     .insert(path.clone(), ExpansionPhase::Expanded);
                             }
                         }
-                        self.start_collection_page_load(cid, 0, limit);
+                        self.start_collection_page_load(cid, 0, limit, JobPriority::Interactive);
                         self.engine.spawn_walker(cid);
                         if let Some(path) = cursor_path
                             && let Some(pp) = self.pending_pages.get_mut(&(cid, 0))
@@ -1884,7 +1921,12 @@ impl<E: NavigationEngine> App<E> {
                         }
                     }
                     Some(Cmd::LoadChunk(cid, offset, limit)) => {
-                        self.start_collection_page_load(cid, offset, limit);
+                        self.start_collection_page_load(
+                            cid,
+                            offset,
+                            limit,
+                            JobPriority::Interactive,
+                        );
                     }
                     Some(Cmd::ToggleChunk(cid, offset)) => {
                         if let Some(s) = &mut self.stack_state
@@ -1894,7 +1936,7 @@ impl<E: NavigationEngine> App<E> {
                         }
                     }
                     Some(Cmd::StartEntryObj(oid, path)) => {
-                        self.start_object_expansion(oid, path);
+                        self.start_object_expansion(oid, path, JobPriority::Interactive);
                     }
                     Some(Cmd::CollapseEntryObj(oid, path)) => {
                         self.pending_expansions.retain(|_, pe| pe.object_id != oid);
@@ -1957,7 +1999,11 @@ impl<E: NavigationEngine> App<E> {
                                 ExpandTarget::Object(oid) => {
                                     if !seen_oids.contains(&oid) && !pending_oids.contains(&oid) {
                                         seen_oids.insert(oid);
-                                        self.start_object_expansion(oid, path);
+                                        self.start_object_expansion(
+                                            oid,
+                                            path,
+                                            JobPriority::Interactive,
+                                        );
                                     }
                                 }
                                 ExpandTarget::Collection(cid, ec) => {
@@ -1983,7 +2029,12 @@ impl<E: NavigationEngine> App<E> {
                                             .expansion_phases
                                             .insert(path.clone(), ExpansionPhase::Expanded);
                                     }
-                                    self.start_collection_page_load(cid, 0, limit);
+                                    self.start_collection_page_load(
+                                        cid,
+                                        0,
+                                        limit,
+                                        JobPriority::Interactive,
+                                    );
                                     self.engine.spawn_walker(cid);
                                     if let Some(pp) = self.pending_pages.get_mut(&(cid, 0)) {
                                         pp.parent_path = Some(path);
@@ -2033,8 +2084,12 @@ impl<E: NavigationEngine> App<E> {
     ///
     /// If the same path is already pending, this is a no-op. Keyed by path
     /// so the same object can be expanded at different paths concurrently.
-    fn start_object_expansion(&mut self, object_id: u64, path: NavigationPath)
-    where
+    fn start_object_expansion(
+        &mut self,
+        object_id: u64,
+        path: NavigationPath,
+        priority: JobPriority,
+    ) where
         E: Send + Sync + 'static,
     {
         if self.pending_expansions.contains_key(&path) {
@@ -2042,10 +2097,12 @@ impl<E: NavigationEngine> App<E> {
         }
         let (tx, rx) = mpsc::channel();
         let engine = Arc::clone(&self.engine);
-        std::thread::spawn(move || {
-            let result = engine.expand_object(object_id);
-            let _ = tx.send(result);
-        });
+        let handle = self.spawner.spawn(
+            Box::new(move || {
+                let _ = tx.send(engine.expand_object(object_id));
+            }),
+            priority,
+        );
         self.pending_expansions.insert(
             path.clone(),
             PendingExpansion {
@@ -2054,6 +2111,7 @@ impl<E: NavigationEngine> App<E> {
                 path,
                 started: Instant::now(),
                 loading_shown: false,
+                handle,
             },
         );
     }
@@ -2063,8 +2121,13 @@ impl<E: NavigationEngine> App<E> {
     /// If the `(collection_id, offset)` key is already
     /// pending, this is a no-op. The loading indicator is
     /// deferred until [`EXPANSION_LOADING_THRESHOLD`] elapses.
-    fn start_collection_page_load(&mut self, collection_id: u64, offset: usize, limit: usize)
-    where
+    fn start_collection_page_load(
+        &mut self,
+        collection_id: u64,
+        offset: usize,
+        limit: usize,
+        priority: JobPriority,
+    ) where
         E: Send + Sync + 'static,
     {
         let key = (collection_id, offset);
@@ -2073,10 +2136,12 @@ impl<E: NavigationEngine> App<E> {
         }
         let (tx, rx) = mpsc::channel();
         let engine = Arc::clone(&self.engine);
-        std::thread::spawn(move || {
-            let result = engine.get_page(collection_id, offset, limit);
-            let _ = tx.send(result);
-        });
+        let handle = self.spawner.spawn(
+            Box::new(move || {
+                let _ = tx.send(engine.get_page(collection_id, offset, limit));
+            }),
+            priority,
+        );
         self.pending_pages.insert(
             key,
             PendingPage {
@@ -2084,6 +2149,8 @@ impl<E: NavigationEngine> App<E> {
                 started: Instant::now(),
                 loading_shown: false,
                 parent_path: None,
+                handle,
+                priority,
             },
         );
     }
@@ -2097,7 +2164,7 @@ impl<E: NavigationEngine> App<E> {
         E: Send + Sync + 'static,
     {
         let mut done = Vec::new();
-        let mut fallback: Vec<(u64, Option<NavigationPath>)> = Vec::new();
+        let mut fallback: Vec<(u64, Option<NavigationPath>, JobPriority)> = Vec::new();
         let mut nav_resume_cid: Option<u64> = None;
         for (&(cid, offset), pp) in self.pending_pages.iter_mut() {
             match pp.rx.try_recv() {
@@ -2166,7 +2233,7 @@ impl<E: NavigationEngine> App<E> {
                             Some("Failed to navigate — object not resolvable".to_string());
                         self.ui_status_since = Some(Instant::now());
                     }
-                    fallback.push((cid, pp.parent_path.clone()));
+                    fallback.push((cid, pp.parent_path.clone(), pp.priority));
                     done.push((cid, offset));
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -2214,12 +2281,14 @@ impl<E: NavigationEngine> App<E> {
             }
         }
 
-        for (cid, parent_path) in fallback {
+        for (cid, parent_path, priority) in fallback {
             // Fallback: collection page failed, try a regular object expand
             // keyed on the collection's OWN path (captured at request time),
             // never the live cursor — the user may have moved it during the load.
+            // Inherits the failed page's own priority so a batch-originated
+            // retry does not jump ahead of its own batch (R5).
             if let Some(path) = parent_path {
-                self.start_object_expansion(cid, path);
+                self.start_object_expansion(cid, path, priority);
             }
         }
 
