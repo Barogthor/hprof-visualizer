@@ -14,9 +14,10 @@
 //!
 //! Path-sequence equality (not a bare count) is what pins ordering plus the
 //! placement of inert / cyclic nodes. Two fixtures additionally assert the
-//! cyclic-marker context divergence (rule 3): a self-ref under a plain object
-//! is `Cyclic`, a self-ref under a collection-entry object is a navigable
-//! `Field`.
+//! unified cyclic node's navigability flag (rule 3): a self-ref under a plain
+//! object is `Cyclic { navigable: false }` (cursor `CyclicNode`), a self-ref
+//! under a collection-entry object is `Cyclic { navigable: true }` (cursor
+//! `At`) — one node kind, one payload flag, in both cases.
 
 use super::*;
 use crate::views::stack_view::{
@@ -94,6 +95,8 @@ fn tag_of(kind: &NodeKind<'_>) -> KindTag {
 struct Recorded {
     kind: KindTag,
     path: NavigationPath,
+    /// `Some(navigable)` for a `Cyclic` node, `None` for every other kind.
+    cyclic_navigable: Option<bool>,
 }
 
 #[derive(Default)]
@@ -103,9 +106,14 @@ struct RecordingVisitor {
 
 impl TreeVisitor for RecordingVisitor {
     fn visit(&mut self, node: &TreeNode<'_>) {
+        let cyclic_navigable = match &node.kind {
+            NodeKind::Cyclic { navigable, .. } => Some(*navigable),
+            _ => None,
+        };
         self.nodes.push(Recorded {
             kind: tag_of(&node.kind),
             path: node.path.clone(),
+            cyclic_navigable,
         });
     }
 }
@@ -533,30 +541,114 @@ fn walk_matches_flat_coll_entry_self_ref() {
     assert_aligned(&s, &v, f, e);
 }
 
-/// Rule 3, context A: a self-ref under a PLAIN object is a `Cyclic` marker.
+/// Rule 3, context A: a self-ref under a PLAIN object is a non-navigable
+/// `Cyclic` marker (cursor `CyclicNode`).
 #[test]
-fn plain_object_self_ref_emits_cyclic_node() {
+fn plain_object_self_ref_emits_non_navigable_cyclic_node() {
     let (s, v, f, e) = st_self_ref();
     let rec = record_walk(&s, &v, f, e);
-    assert!(
-        rec.nodes.iter().any(|n| n.kind == KindTag::Cyclic),
-        "plain-object self-ref must emit a Cyclic node"
+    let cyclic = rec
+        .nodes
+        .iter()
+        .find(|n| n.kind == KindTag::Cyclic)
+        .expect("plain-object self-ref must emit a Cyclic node");
+    assert_eq!(
+        cyclic.cyclic_navigable,
+        Some(false),
+        "plain-object cyclic must be non-navigable"
     );
 }
 
-/// Rule 3, context B: a self-ref under a COLLECTION-ENTRY object is emitted
-/// as a navigable `Field`, never `Cyclic`.
+/// `TreeRoot::Subtree` + `WalkMode::Snapshot`: the synthetic root is expanded
+/// in place (no row of its own), its instance fields recursing like a frame
+/// variable's would. `hidden × show_hidden` drives the overlay: a hidden field
+/// is skipped when `!show_hidden` and emitted (still one node) when it is.
 #[test]
-fn collection_entry_self_ref_emits_navigable_field_not_cyclic() {
+fn walk_subtree_snapshot_expands_root_and_applies_hidden_overlay() {
+    let mut object_fields = HashMap::new();
+    object_fields.insert(
+        10u64,
+        vec![
+            FieldInfo {
+                name: "x".to_string(),
+                value: FieldValue::Int(1),
+            },
+            obj_field("child", 20),
+        ],
+    );
+    object_fields.insert(20u64, vec![obj_field("leaf", 30)]);
+    object_fields.insert(30u64, vec![]);
+    let static_fields = HashMap::new();
+    let chunks = HashMap::new();
+    let errors = HashMap::new();
+    let data = TreeData {
+        object_fields: &object_fields,
+        object_static_fields: &static_fields,
+        collection_chunks: &chunks,
+        object_errors: &errors,
+    };
+    let collapsed = HashSet::new();
+
+    let walk = |hidden: &HashSet<HideKey>, show_hidden: bool| {
+        let mode = WalkMode::Snapshot {
+            local_collapsed: &collapsed,
+            hidden_fields: hidden,
+            show_hidden,
+        };
+        let mut rec = RecordingVisitor::default();
+        walk_tree(TreeRoot::Subtree { root_id: 10 }, &data, mode, &mut rec);
+        rec.nodes.iter().map(|n| n.kind).collect::<Vec<_>>()
+    };
+
+    // Visible: x, child, child.leaf, leaf's (no fields) sentinel.
+    assert_eq!(
+        walk(&HashSet::new(), false),
+        vec![
+            KindTag::Field,
+            KindTag::Field,
+            KindTag::Field,
+            KindTag::NoFields,
+        ]
+    );
+
+    let mut hidden = HashSet::new();
+    hidden.insert(HideKey::Field {
+        parent_id: 10,
+        field_idx: 0,
+    });
+    // Hidden `x` with !show_hidden → skipped entirely.
+    assert_eq!(
+        walk(&hidden, false),
+        vec![KindTag::Field, KindTag::Field, KindTag::NoFields]
+    );
+    // Hidden `x` with show_hidden → placeholder Field node kept.
+    assert_eq!(
+        walk(&hidden, true),
+        vec![
+            KindTag::Field,
+            KindTag::Field,
+            KindTag::Field,
+            KindTag::NoFields,
+        ]
+    );
+}
+
+/// Rule 3, context B: a self-ref under a COLLECTION-ENTRY object is a
+/// NAVIGABLE `Cyclic` node (cursor `At`) — the same unified kind, flagged
+/// navigable rather than a distinct `Field`.
+#[test]
+fn collection_entry_self_ref_emits_navigable_cyclic_node() {
     let (s, v, f, e) = st_coll_entry_self_ref();
     let rec = record_walk(&s, &v, f, e);
-    assert!(
-        !rec.nodes.iter().any(|n| n.kind == KindTag::Cyclic),
-        "collection-entry self-ref must NOT emit a Cyclic node"
+    let last = rec.nodes.last().expect("must emit nodes");
+    assert_eq!(
+        last.kind,
+        KindTag::Cyclic,
+        "the deepest node must be the unified Cyclic node"
     );
     assert_eq!(
-        rec.nodes.last().map(|n| n.kind),
-        Some(KindTag::Field),
-        "the deepest node must be a navigable Field (the cyclic ref)"
+        last.cyclic_navigable,
+        Some(true),
+        "collection-entry cyclic must be navigable"
     );
 }

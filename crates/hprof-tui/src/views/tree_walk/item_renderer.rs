@@ -9,17 +9,16 @@
 //! wired onto the unified walker (TUI-04/05), after
 //! [`CursorCollector`](super::CursorCollector).
 //!
-//! Scope: LIVE mode only (Task 3.1). `render_variable_tree` is not rewired to
-//! use this visitor yet — that lands in Task 3.2, along with
-//! `TreeRoot::Subtree` / `WalkMode::Snapshot` support and the `unavailable`
-//! (`?`) row handling that only applies in Snapshot mode.
-//!
-//! Two known gaps are documented in the task report rather than papered
-//! over: `NodeKind::Frame`'s label text (needs `FrameInfo`, not carried by
-//! the node — `render_variable_tree` doesn't render this row either, see
-//! its own "variable section" doc comment) and `NodeKind::Cyclic`'s marker
-//! text (needs the referencing field's name/class, not carried by the
-//! node).
+//! Scope: Live (`TreeRoot::Frame`) and Snapshot (`TreeRoot::Frame` /
+//! `TreeRoot::Subtree`) modes. Task 3.2a closed the `NodeKind::Cyclic` payload
+//! gap (the node now carries the referencing field + parent object id, so the
+//! exact `↻` marker is rendered without re-derivation) and added the Subtree
+//! synthetic-root indent offset plus the `▪ [hidden: …]` overlay. Two things
+//! remain deferred to Task 3.2b (the render-flip): `NodeKind::Frame`'s label
+//! text (needs `FrameInfo`, which `render_variable_tree` never renders for a
+//! `TreeRoot::Frame` either) and the Snapshot-only `unavailable` (`?`) row —
+//! an object ref with no captured data. All this task's Snapshot oracle
+//! fixtures capture every referenced object, so no `?` row arises.
 
 // `ItemRenderer` has no production caller yet — `StackState::build_items_with_
 // object_ids` keeps calling `render_variable_tree` until Task 3.2 rewires it
@@ -55,22 +54,32 @@ pub(crate) struct ItemRenderer<'a> {
     items: Vec<ListItem<'static>>,
     opts: RenderOptions,
     data: &'a TreeData<'a>,
-    /// Open plain-object stack for the collection-entry cyclic-ref
-    /// detection (contract rule 3): `(owner_path, owner_object_id)`,
-    /// mirroring the walker's own per-subtree `visited: HashSet<u64>`.
-    /// Popped once a visited node's path is no longer a descendant of the
-    /// top entry (`NavigationPath::starts_with`).
-    ancestors: Vec<(NavigationPath, u64)>,
+    /// Extra indent levels subtracted from every row's `depth`. `0` for a
+    /// `TreeRoot::Frame` walk (the depth-2 `Var` row is emitted); `1` for a
+    /// `TreeRoot::Subtree` walk, whose depth-2 synthetic root gets no row of
+    /// its own, so its fields sit one level shallower than their raw depth.
+    depth_offset: usize,
 }
 
 impl<'a> ItemRenderer<'a> {
-    /// Creates an empty renderer for a single [`walk_tree`](super::walk_tree) run.
+    /// Creates a renderer for a [`TreeRoot::Frame`](super::TreeRoot) walk.
     pub(crate) fn new(opts: RenderOptions, data: &'a TreeData<'a>) -> Self {
         Self {
             items: Vec::new(),
             opts,
             data,
-            ancestors: Vec::new(),
+            depth_offset: 0,
+        }
+    }
+
+    /// Creates a renderer for a [`TreeRoot::Subtree`](super::TreeRoot) walk,
+    /// whose synthetic root object is expanded in place with no row of its own.
+    pub(crate) fn new_subtree(opts: RenderOptions, data: &'a TreeData<'a>) -> Self {
+        Self {
+            items: Vec::new(),
+            opts,
+            data,
+            depth_offset: 1,
         }
     }
 
@@ -79,71 +88,15 @@ impl<'a> ItemRenderer<'a> {
         self.items
     }
 
-    /// Pops ancestors whose subtree the current node has left.
-    fn sync_ancestors(&mut self, node: &TreeNode<'_>) {
-        while let Some((anc_path, _)) = self.ancestors.last() {
-            if node.path.starts_with(anc_path) {
-                break;
-            }
-            self.ancestors.pop();
-        }
+    /// Computes the exact `"  "`-unit indent the legacy `append_*` functions
+    /// build for `node`: `depth - 1 - depth_offset` base levels plus the
+    /// per-kind and static-section bumps. See the task report for the
+    /// empirical derivation (traced against `render_variable_tree`).
+    fn indent(&self, node: &TreeNode<'_>) -> String {
+        let bump = own_bump(&node.kind) + usize::from(in_static_section(&node.path));
+        let base = node.depth.saturating_sub(1 + self.depth_offset);
+        "  ".repeat(base + bump)
     }
-
-    /// Pushes `node` onto the ancestor stack when the walker will recurse
-    /// into it as a plain (non-collection) object's own fields.
-    fn push_ancestor_if_owner(&mut self, node: &TreeNode<'_>) {
-        if node.phase != ExpansionPhase::Expanded {
-            return;
-        }
-        let Some(id) = node.object_id else { return };
-        let owns_children = match &node.kind {
-            NodeKind::Var(v, _) => is_plain_var_ref(&v.value),
-            NodeKind::Static(f, _) => is_plain_field_ref(&f.value),
-            NodeKind::Entry(e) => is_plain_field_ref(&e.value),
-            NodeKind::Field(f, _) => {
-                is_plain_field_ref(&f.value) && !self.ancestors.iter().any(|(_, oid)| *oid == id)
-            }
-            _ => false,
-        };
-        if owns_children {
-            self.ancestors.push((node.path.clone(), id));
-        }
-    }
-
-    /// `self-ref` when `id` equals the innermost open ancestor, else `cyclic`
-    /// — matches `expansion.rs`'s `append_fields_expanded` label choice.
-    fn cyclic_label(&self, id: u64) -> &'static str {
-        if self.ancestors.last().map(|(_, oid)| *oid) == Some(id) {
-            "self-ref"
-        } else {
-            "cyclic"
-        }
-    }
-}
-
-/// A non-collection (`entry_count: None`) object-ref variable — the shape
-/// the walker recurses into via `walk_object_children`, not `walk_collection`.
-fn is_plain_var_ref(v: &VariableValue) -> bool {
-    matches!(
-        v,
-        VariableValue::ObjectRef {
-            entry_count: None,
-            ..
-        }
-    )
-}
-
-/// A non-collection (`entry_count: None`) object-ref field/entry — same
-/// shape as [`is_plain_var_ref`], for the `FieldValue` payload kinds
-/// (`Field`, `Static`, `Entry` all share it).
-fn is_plain_field_ref(v: &FieldValue) -> bool {
-    matches!(
-        v,
-        FieldValue::ObjectRef {
-            entry_count: None,
-            ..
-        }
-    )
 }
 
 /// Whether `path` descends from an expanded `[static fields]` section: every
@@ -158,26 +111,18 @@ fn in_static_section(path: &NavigationPath) -> bool {
         .any(|s| matches!(s, PathSegment::StaticField(_)))
 }
 
-/// Per-`NodeKind` extra `"  "` units on top of `depth - 1`, for the four
-/// kinds hand-formatted directly (no separate toggle span) at their
-/// *parent's* unchanged path — one level deeper than that raw depth alone
-/// implies. `Overflow` sits as a sibling of the static field rows (one
-/// level past its own header), hence `2` rather than `1`.
+/// Per-`NodeKind` extra `"  "` units on top of `depth - 1`, for the kinds
+/// hand-formatted directly (no separate toggle span) at their *parent's*
+/// unchanged path — one level deeper than that raw depth alone implies.
+/// `Cyclic` is `0`: it is emitted at the field-extended child path (like a
+/// `Field`), so its depth already accounts for the level. `Overflow` sits as a
+/// sibling of the static field rows (one level past its own header), hence `2`.
 fn own_bump(kind: &NodeKind<'_>) -> usize {
     match kind {
-        NodeKind::StaticHeader | NodeKind::Loading | NodeKind::Cyclic { .. } => 1,
+        NodeKind::StaticHeader | NodeKind::Loading => 1,
         NodeKind::Overflow { .. } => 2,
         _ => 0,
     }
-}
-
-/// Computes the exact `"  "`-unit indent the legacy `append_*` functions
-/// build for `node`, from `node.depth` plus the two corrections above.
-/// See the task report for the empirical derivation (traced against
-/// `render_variable_tree` for every `NodeKind`).
-fn indent(node: &TreeNode<'_>) -> String {
-    let bump = own_bump(&node.kind) + usize::from(in_static_section(&node.path));
-    "  ".repeat(node.depth.saturating_sub(1) + bump)
 }
 
 /// Suppresses the toggle for empty collections (`entry_count == Some(0)`),
@@ -206,23 +151,21 @@ fn expand_toggle(phase: &Option<ExpansionPhase>) -> &'static str {
 
 impl TreeVisitor for ItemRenderer<'_> {
     fn visit(&mut self, node: &TreeNode<'_>) {
-        self.sync_ancestors(node);
         if node.hidden {
             self.visit_hidden(node);
             return;
         }
         self.dispatch(node);
-        self.push_ancestor_if_owner(node);
     }
 }
 
 impl ItemRenderer<'_> {
     fn dispatch(&mut self, node: &TreeNode<'_>) {
-        let ind = indent(node);
+        let ind = self.indent(node);
         match &node.kind {
             NodeKind::Frame { frame_id, expanded } => self.visit_frame(*frame_id, *expanded, &ind),
             NodeKind::Var(var, idx) => self.visit_var(var, *idx, &node.phase, &ind),
-            NodeKind::Field(field, _) => self.visit_field(field, &node.phase, &ind),
+            NodeKind::Field(field, _) => self.visit_field_row(field, &node.phase, &ind),
             NodeKind::Static(field, _) => self.visit_field_row(field, &node.phase, &ind),
             NodeKind::StaticHeader => self.visit_static_header(node, &ind),
             NodeKind::Entry(entry) => self.visit_entry(entry, &node.phase, &ind),
@@ -232,7 +175,11 @@ impl ItemRenderer<'_> {
                 state,
             } => self.visit_chunk_header(*offset, *limit, state, &ind),
             NodeKind::NoFields => self.push_plain(&ind, "(no fields)", THEME.null_value),
-            NodeKind::Cyclic { object_id } => self.visit_cyclic(*object_id, &ind),
+            NodeKind::Cyclic {
+                field,
+                parent_object_id,
+                ..
+            } => self.visit_cyclic(field, *parent_object_id, &ind),
             NodeKind::Loading => self.push_plain(&ind, "~ Loading...", THEME.loading_indicator),
             NodeKind::Overflow { hidden } => {
                 let text = format!("[+{hidden} more static fields]");
@@ -311,18 +258,6 @@ impl ItemRenderer<'_> {
         push_field_row(&mut self.items, indent, toggle, label, style);
     }
 
-    /// Dispatches an instance-field `Field` node: the collection-entry
-    /// navigable-cyclic case (contract rule 3) first, else a plain field row.
-    fn visit_field(&mut self, field: &FieldInfo, phase: &ExpansionPhase, indent: &str) {
-        if let FieldValue::ObjectRef { id, .. } = &field.value
-            && self.ancestors.iter().any(|(_, oid)| *oid == *id)
-        {
-            self.render_cyclic_field(field, *id, indent);
-            return;
-        }
-        self.visit_field_row(field, phase, indent);
-    }
-
     /// Ports `render_single_field`'s formatting core (Live mode: `unavailable`
     /// is always `false`, so the Snapshot-only `?` branch is not modelled).
     fn visit_field_row(&mut self, field: &FieldInfo, phase: &ExpansionPhase, indent: &str) {
@@ -353,26 +288,6 @@ impl ItemRenderer<'_> {
             };
         let label = format!("{}: {val}", field.name);
         push_field_row(&mut self.items, indent, toggle, label, style);
-    }
-
-    /// Ports the inline cyclic-marker branch of `append_fields_expanded`,
-    /// reachable here only through the navigable CollEntryObj `Field` case
-    /// (rule 3) — the referencing field's name/class ARE available on this
-    /// node's payload, unlike the plain `NodeKind::Cyclic` case below.
-    fn render_cyclic_field(&mut self, field: &FieldInfo, id: u64, indent: &str) {
-        let FieldValue::ObjectRef { class_name, .. } = &field.value else {
-            return;
-        };
-        let label = self.cyclic_label(id);
-        let short = class_name.rsplit('.').next().unwrap_or(class_name);
-        let text = format!(
-            "{indent}  {}: \u{21BB} {short} @ 0x{id:X} [{label}]",
-            field.name
-        );
-        self.items.push(ListItem::new(Line::from(Span::styled(
-            text,
-            THEME.cyclic_ref,
-        ))));
     }
 
     /// `[static fields] (N)` header. `N` comes from `TreeData` via the
@@ -455,14 +370,25 @@ impl ItemRenderer<'_> {
             .push(ListItem::new(Line::from(Span::styled(text, style))));
     }
 
-    /// Best-effort placeholder — see the module doc comment.
-    /// `NodeKind::Cyclic` carries only `object_id`: the referencing field's
-    /// name and class (needed for the exact `"{name}: ↻ {class} @ 0x{id}
-    /// [{label}]"` text) are not on the node and cannot be recovered from
-    /// `TreeData` (which is keyed by object id, not by referrer).
-    fn visit_cyclic(&mut self, object_id: u64, indent: &str) {
-        let label = self.cyclic_label(object_id);
-        let text = format!("{indent}  \u{21BB} 0x{object_id:X} [{label}]");
+    /// Renders the unified cyclic marker for BOTH the plain/static and the
+    /// navigable collection-entry cases — `render_variable_tree` draws the same
+    /// `↻` line for both. Ports `append_fields_expanded`'s cyclic branch
+    /// verbatim, reading the referencing field's name/class and the
+    /// `self-ref`/`cyclic` label straight off the enriched node payload.
+    fn visit_cyclic(&mut self, field: &FieldInfo, parent_object_id: u64, indent: &str) {
+        let FieldValue::ObjectRef { id, class_name, .. } = &field.value else {
+            return;
+        };
+        let label = if *id == parent_object_id {
+            "self-ref"
+        } else {
+            "cyclic"
+        };
+        let short = class_name.rsplit('.').next().unwrap_or(class_name);
+        let text = format!(
+            "{indent}  {}: \u{21BB} {short} @ 0x{id:X} [{label}]",
+            field.name
+        );
         self.items.push(ListItem::new(Line::from(Span::styled(
             text,
             THEME.cyclic_ref,
@@ -483,7 +409,7 @@ impl ItemRenderer<'_> {
                 ))));
             }
             NodeKind::Field(field, _) | NodeKind::Static(field, _) => {
-                let text = format!("{}  \u{25AA} [hidden: {}]", indent(node), field.name);
+                let text = format!("{}  \u{25AA} [hidden: {}]", self.indent(node), field.name);
                 self.items.push(ListItem::new(Line::from(Span::styled(
                     text,
                     THEME.null_value,
@@ -496,24 +422,20 @@ impl ItemRenderer<'_> {
 
 #[cfg(test)]
 mod tests {
-    //! Byte-identical oracle (Task 3.1): for each fixture, `walk_tree` +
-    //! `ItemRenderer` on `TreeRoot::Frame` (Live mode) must reproduce
-    //! `render_variable_tree`'s current output — content AND style, not just
-    //! line count — for every row `render_variable_tree` itself renders.
+    //! Byte-identical oracle (Task 3.1 / 3.2a): for each fixture, `walk_tree` +
+    //! `ItemRenderer` must reproduce `render_variable_tree`'s current output —
+    //! content AND style, not just line count — for every row it renders. Task
+    //! 3.2a extends the oracle to the previously-excluded cases: the plain and
+    //! indirect cyclic refs (now byte-identical, since `NodeKind::Cyclic`
+    //! carries the field + parent id) and the Snapshot `TreeRoot::Subtree` path
+    //! with its `hidden × show_hidden` overlay.
     //!
     //! `render_variable_tree` never renders a `Frame` header row for
     //! `TreeRoot::Frame` (see its own "variable section" doc comment); the
-    //! walker always emits one first. The comparison therefore drops the
+    //! walker always emits one first. The Frame comparison therefore drops the
     //! walker's leading `Frame` item before comparing — documented, not a
-    //! weakened assertion (see `assert_matches_legacy_render`).
-    //!
-    //! The plain (non-collection-entry) cyclic-ref case is deliberately
-    //! EXCLUDED from the byte-identical assertions: `NodeKind::Cyclic`
-    //! cannot carry the referencing field's name/class (see the module doc
-    //! comment and the task report). `cyclic_field_in_collection_entry_is_navigable`
-    //! covers the ONE cyclic shape that IS fully reconstructable and asserts
-    //! it exactly; `plain_self_ref_cyclic_diverges_by_design` documents the
-    //! other shape's expected divergence instead of asserting false equality.
+    //! weakened assertion (see `assert_matches_legacy_render`). Subtree walks
+    //! emit no such leading row, so their oracle compares in full.
 
     use hprof_engine::{FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo, VariableValue};
     use ratatui::{Terminal, backend::TestBackend, widgets::List};
@@ -927,14 +849,12 @@ mod tests {
         assert_matches_legacy_render(&state, &vars, 1);
     }
 
-    /// Documents (does NOT assert false equality for) the one known
-    /// divergence: `NodeKind::Cyclic` cannot carry the referencing field's
-    /// name/class, so `ItemRenderer` cannot reproduce
-    /// `expansion.rs`'s `"{name}: ↻ {class} @ 0x{id} [self-ref]"` text for a
-    /// plain (non-collection-entry) self-reference. See the module doc
-    /// comment and the task report for the full writeup.
+    /// The enriched `NodeKind::Cyclic` now renders the plain (non-collection-
+    /// entry) SELF-reference byte-identically to `render_variable_tree` — the
+    /// `"{name}: ↻ {class} @ 0x{id} [self-ref]"` marker, replacing the former
+    /// `plain_self_ref_cyclic_diverges_by_design` divergence documentation.
     #[test]
-    fn plain_self_ref_cyclic_diverges_by_design() {
+    fn plain_self_ref_cyclic_matches_legacy() {
         let mut state = StackState::new(vec![make_frame(1)]);
         let vars = vec![var_ref(0, 100)];
         state.toggle_expand(1, vars.clone());
@@ -945,71 +865,197 @@ mod tests {
                 name: "self".to_string(),
                 value: FieldValue::ObjectRef {
                     id: 100,
+                    class_name: "com.acme.Node".to_string(),
+                    entry_count: None,
+                    inline_value: None,
+                },
+            }],
+        );
+        assert_matches_legacy_render(&state, &vars, 1);
+    }
+
+    /// An INDIRECT cycle (`a.child = b`, `b.parent = a`) renders the deepest
+    /// ref as the `[cyclic]` marker (label differs from `self-ref` because the
+    /// ref id ≠ the object being expanded) — byte-identical to the legacy path.
+    #[test]
+    fn indirect_cycle_cyclic_matches_legacy() {
+        let mut state = StackState::new(vec![make_frame(1)]);
+        let vars = vec![var_ref(0, 100)];
+        state.toggle_expand(1, vars.clone());
+        state.set_expansion_done_at_path(
+            &path0(1),
+            100,
+            vec![FieldInfo {
+                name: "child".to_string(),
+                value: FieldValue::ObjectRef {
+                    id: 200,
                     class_name: "Node".to_string(),
                     entry_count: None,
                     inline_value: None,
                 },
             }],
         );
-
-        let data = TreeData {
-            object_fields: &state.expansion.object_fields,
-            object_static_fields: &state.expansion.object_static_fields,
-            collection_chunks: &state.expansion.collection_chunks,
-            object_errors: &state.expansion.object_errors,
-        };
-        let mode = super::super::WalkMode::Live {
-            expansion_phases: &state.expansion.expansion_phases,
-            static_section_expanded: &state.expansion.static_section_expanded,
-        };
-        let opts = RenderOptions {
-            show_object_ids: false,
-            snapshot_mode: false,
-            show_hidden: false,
-        };
-        let mut renderer = ItemRenderer::new(opts, &data);
-        super::super::walk_tree(
-            TreeRoot::Frame {
-                vars: &vars,
-                frame_id: 1,
-            },
-            &data,
-            mode,
-            &mut renderer,
+        let child_path = NavigationPathBuilder::extend(path0(1))
+            .field(crate::views::stack_view::FieldIdx(0))
+            .build();
+        state.set_expansion_done_at_path(
+            &child_path,
+            200,
+            vec![FieldInfo {
+                name: "parent".to_string(),
+                value: FieldValue::ObjectRef {
+                    id: 100,
+                    class_name: "Node".to_string(),
+                    entry_count: None,
+                    inline_value: None,
+                },
+            }],
         );
-        let mut walked = renderer.into_items();
-        walked.remove(0);
-        let produced = stringify(walked).join("");
+        assert_matches_legacy_render(&state, &vars, 1);
+    }
 
-        let derived = state.expansion.derive_object_phases();
-        let legacy = render_variable_tree(
-            TreeRoot::Frame {
-                vars: &vars,
-                frame_id: 1,
+    use std::collections::{HashMap, HashSet};
+
+    use crate::favorites::HideKey;
+    use crate::views::stack_view::NavigationPath;
+
+    fn ref_field(name: &str, id: u64) -> FieldInfo {
+        FieldInfo {
+            name: name.to_string(),
+            value: FieldValue::ObjectRef {
+                id,
+                class_name: "com.acme.Node".to_string(),
+                entry_count: None,
+                inline_value: None,
             },
-            &state.expansion.object_fields,
-            &state.expansion.object_static_fields,
-            &state.expansion.collection_chunks,
-            &derived,
-            &state.expansion.object_errors,
+        }
+    }
+
+    fn int_field(name: &str, v: i32) -> FieldInfo {
+        FieldInfo {
+            name: name.to_string(),
+            value: FieldValue::Int(v),
+        }
+    }
+
+    /// Snapshot/Subtree oracle: walks `TreeRoot::Subtree` in `WalkMode::
+    /// Snapshot` through `ItemRenderer::new_subtree` and asserts byte-identical
+    /// equality (content + style) to `render_variable_tree(TreeRoot::Subtree,
+    /// .., snapshot_mode = true, ..)`. Unlike the Frame oracle there is no
+    /// leading `Frame` row to drop — the whole output compares.
+    fn assert_subtree_matches_snapshot(
+        root_id: u64,
+        object_fields: &HashMap<u64, Vec<FieldInfo>>,
+        collection_chunks: &HashMap<u64, CollectionChunks>,
+        hidden_fields: &HashSet<HideKey>,
+        show_hidden: bool,
+    ) {
+        let static_fields = HashMap::new();
+        let errors = HashMap::new();
+        let phases = HashMap::new();
+        let collapsed: HashSet<NavigationPath> = HashSet::new();
+        let data = TreeData {
+            object_fields,
+            object_static_fields: &static_fields,
+            collection_chunks,
+            object_errors: &errors,
+        };
+        let mode = super::super::WalkMode::Snapshot {
+            local_collapsed: &collapsed,
+            hidden_fields,
+            show_hidden,
+        };
+        let mut renderer = ItemRenderer::new_subtree(
             RenderOptions {
                 show_object_ids: false,
-                snapshot_mode: false,
-                show_hidden: false,
+                snapshot_mode: true,
+                show_hidden,
             },
-            None,
-            Some(&state.expansion.expansion_phases),
-            None,
-            Some(&state.expansion.static_section_expanded),
+            &data,
         );
-        let expected = stringify(legacy).join("");
+        super::super::walk_tree(TreeRoot::Subtree { root_id }, &data, mode, &mut renderer);
+        let walked = renderer.into_items();
 
-        assert!(
-            produced != expected,
-            "expected a known divergence (missing field name/class on \
-             NodeKind::Cyclic) — if this now passes, the payload gap was \
-             closed and this test (plus the module doc comment) should be \
-             updated to assert equality instead"
+        let legacy = render_variable_tree(
+            TreeRoot::Subtree { root_id },
+            object_fields,
+            &static_fields,
+            collection_chunks,
+            &phases,
+            &errors,
+            RenderOptions {
+                show_object_ids: false,
+                snapshot_mode: true,
+                show_hidden,
+            },
+            Some(hidden_fields),
+            None,
+            Some(&collapsed),
+            None,
         );
+        assert_eq!(walked.len(), legacy.len(), "subtree row count mismatch");
+        assert_eq!(
+            stringify(walked),
+            stringify(legacy),
+            "subtree content/style mismatch"
+        );
+    }
+
+    #[test]
+    fn subtree_snapshot_object_matches_legacy() {
+        let mut object_fields = HashMap::new();
+        object_fields.insert(10u64, vec![int_field("x", 1), ref_field("child", 20)]);
+        object_fields.insert(20u64, vec![int_field("y", 2)]);
+        assert_subtree_matches_snapshot(
+            10,
+            &object_fields,
+            &HashMap::new(),
+            &HashSet::new(),
+            false,
+        );
+    }
+
+    #[test]
+    fn subtree_snapshot_collection_matches_legacy() {
+        let object_fields = HashMap::new();
+        let mut chunks = HashMap::new();
+        chunks.insert(
+            500u64,
+            CollectionChunks {
+                total_count: 2,
+                eager_page: Some(hprof_engine::CollectionPage {
+                    entries: vec![
+                        hprof_engine::EntryInfo {
+                            index: 0,
+                            key: None,
+                            value: FieldValue::Int(7),
+                        },
+                        hprof_engine::EntryInfo {
+                            index: 1,
+                            key: None,
+                            value: FieldValue::Int(8),
+                        },
+                    ],
+                    total_count: 2,
+                    offset: 0,
+                    has_more: false,
+                }),
+                chunk_pages: HashMap::new(),
+            },
+        );
+        assert_subtree_matches_snapshot(500, &object_fields, &chunks, &HashSet::new(), false);
+    }
+
+    #[test]
+    fn subtree_snapshot_hidden_matches_legacy_both_show_hidden_values() {
+        let mut object_fields = HashMap::new();
+        object_fields.insert(10u64, vec![int_field("secret", 1), int_field("visible", 2)]);
+        let mut hidden = HashSet::new();
+        hidden.insert(HideKey::Field {
+            parent_id: 10,
+            field_idx: 0,
+        });
+        assert_subtree_matches_snapshot(10, &object_fields, &HashMap::new(), &hidden, false);
+        assert_subtree_matches_snapshot(10, &object_fields, &HashMap::new(), &hidden, true);
     }
 }

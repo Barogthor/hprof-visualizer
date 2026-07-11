@@ -39,7 +39,14 @@ impl TreeVisitor for CursorCollector {
             | NodeKind::NoLocals => RenderCursor::At(path),
             NodeKind::NoFields => RenderCursor::InfoRow(path),
             NodeKind::Overflow { .. } => RenderCursor::OverflowRow(path),
-            NodeKind::Cyclic { .. } => RenderCursor::CyclicNode(path),
+            // A navigable cyclic ref (under a collection-entry object) is an
+            // interactive `At` row; a plain/static one is an inert marker.
+            NodeKind::Cyclic {
+                navigable: true, ..
+            } => RenderCursor::At(path),
+            NodeKind::Cyclic {
+                navigable: false, ..
+            } => RenderCursor::CyclicNode(path),
             NodeKind::Loading => RenderCursor::LoadingNode(path),
             NodeKind::StaticHeader => RenderCursor::SectionHeader(path),
             NodeKind::ChunkHeader { offset, .. } => {
@@ -129,8 +136,13 @@ mod tests {
             collect_one(NodeKind::Overflow { hidden: 3 }),
             RenderCursor::OverflowRow(_)
         ));
+        let field = a_field();
         assert!(matches!(
-            collect_one(NodeKind::Cyclic { object_id: 7 }),
+            collect_one(NodeKind::Cyclic {
+                field: &field,
+                parent_object_id: 7,
+                navigable: false,
+            }),
             RenderCursor::CyclicNode(_)
         ));
         assert!(matches!(
@@ -145,6 +157,17 @@ mod tests {
             collect_one(NodeKind::NoFrames),
             RenderCursor::NoFrames
         ));
+    }
+
+    #[test]
+    fn navigable_cyclic_maps_to_at() {
+        let field = a_field();
+        let cursor = collect_one(NodeKind::Cyclic {
+            field: &field,
+            parent_object_id: 7,
+            navigable: true,
+        });
+        assert!(matches!(cursor, RenderCursor::At(_)), "got {cursor:?}");
     }
 
     #[test]

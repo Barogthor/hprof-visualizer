@@ -74,7 +74,16 @@ pub(crate) enum NodeKind<'a> {
     },
     NoFields, // `(no fields)` — inert
     Cyclic {
-        object_id: u64,
+        /// The referencing field: its name + `ObjectRef` class/id drive the
+        /// exact `↻` marker text, so the render consumer never re-derives it.
+        field: &'a FieldInfo,
+        /// The object being expanded, for the `self-ref` (`== ref id`) vs
+        /// `cyclic` label choice — mirrors `append_fields_expanded`.
+        parent_object_id: u64,
+        /// `true` only under a collection-entry object: the cursor maps it to
+        /// [`RenderCursor::At`] (navigable). Plain/static refs are `false`
+        /// (cursor [`RenderCursor::CyclicNode`]). The render is identical.
+        navigable: bool,
     }, // cyclic ref marker
     Loading,  // spinner row
     Overflow {
@@ -136,9 +145,7 @@ pub(crate) fn walk_tree(
     let ctx = WalkCtx { data, mode: &mode };
     match root {
         TreeRoot::Frame { vars, frame_id } => walk_frame(&ctx, vars, frame_id, v),
-        TreeRoot::Subtree { .. } => {
-            todo!("Subtree walk lands with the Snapshot/favorites consumer (Phase 3/4)")
-        }
+        TreeRoot::Subtree { root_id } => walk_subtree(&ctx, root_id, v),
     }
 }
 
@@ -147,6 +154,39 @@ pub(crate) fn walk_tree(
 struct WalkCtx<'a, 'b> {
     data: &'b TreeData<'a>,
     mode: &'b WalkMode<'a>,
+}
+
+impl WalkCtx<'_, '_> {
+    /// Whether this walk is a frozen favorites snapshot (vs the live view).
+    /// Gates the snapshot-only render omissions: no `[static fields]` section
+    /// and no unloaded chunk sections.
+    fn is_snapshot(&self) -> bool {
+        matches!(self.mode, WalkMode::Snapshot { .. })
+    }
+}
+
+/// Walks a favorites snapshot's synthetic root: its expanded fields (or, when
+/// the root is a collection, its entries) at the depth-2 synthetic root path
+/// (`FrameId(root_id) / VarIdx(0)`), the root itself never getting a row of its
+/// own. Ports `render_variable_tree`'s `TreeRoot::Subtree` dispatch — the root
+/// collection is walked unconditionally (no phase gate), exactly as the render
+/// and metadata traversals do.
+fn walk_subtree<'a>(ctx: &WalkCtx<'a, '_>, root_id: u64, v: &mut impl TreeVisitor) {
+    let root_path = NavigationPathBuilder::new(FrameId(root_id), VarIdx(0)).build();
+    if let Some(cc) = ctx.data.collection_chunks.get(&root_id) {
+        let mut visited_collections = HashSet::new();
+        walk_collection_inner(
+            ctx,
+            &root_path,
+            CollectionId(root_id),
+            cc,
+            &mut visited_collections,
+            v,
+        );
+    } else {
+        let mut visited = HashSet::new();
+        walk_object_children(ctx, root_id, root_path, &mut visited, v);
+    }
 }
 
 /// Selects the cyclic-marker and recursion target for a field list. The
@@ -185,6 +225,7 @@ fn resolve_phase(ctx: &WalkCtx, path: &NavigationPath, object_id: u64) -> Expans
                 return ExpansionPhase::Collapsed;
             }
             let has_data = ctx.data.object_fields.contains_key(&object_id)
+                || ctx.data.object_static_fields.contains_key(&object_id)
                 || ctx.data.collection_chunks.contains_key(&object_id);
             if has_data {
                 ExpansionPhase::Expanded
@@ -234,6 +275,53 @@ fn emit(
     v.visit(&node);
 }
 
+/// The snapshot hidden-overlay decision for one field or variable. The live
+/// view never hides, so this is always [`HiddenState::Visible`] there.
+enum HiddenState {
+    /// Render the row normally.
+    Visible,
+    /// Emit a `▪ [hidden: …]` placeholder and do not recurse (`show_hidden`).
+    Placeholder,
+    /// Emit nothing at all (`!show_hidden`).
+    Skip,
+}
+
+/// Resolves the hidden overlay for `key`. Live mode is always
+/// [`HiddenState::Visible`]; Snapshot mode mirrors `hidden_field_skip` /
+/// `append_fields_expanded`'s hidden handling exactly.
+fn hidden_state(ctx: &WalkCtx, key: HideKey) -> HiddenState {
+    match ctx.mode {
+        WalkMode::Live { .. } => HiddenState::Visible,
+        WalkMode::Snapshot {
+            hidden_fields,
+            show_hidden,
+            ..
+        } => {
+            if !hidden_fields.contains(&key) {
+                HiddenState::Visible
+            } else if *show_hidden {
+                HiddenState::Placeholder
+            } else {
+                HiddenState::Skip
+            }
+        }
+    }
+}
+
+/// Emits a hidden placeholder node (`node.hidden = true`); the render consumer
+/// draws the `▪ [hidden: …]` row and never recurses into it.
+fn emit_hidden(v: &mut impl TreeVisitor, path: NavigationPath, kind: NodeKind<'_>) {
+    let depth = path.segments().len();
+    v.visit(&TreeNode {
+        path,
+        depth,
+        kind,
+        phase: ExpansionPhase::Collapsed,
+        object_id: None,
+        hidden: true,
+    });
+}
+
 /// Walks one expanded frame: the `Frame` row, then per-variable rows and
 /// subtrees (or the inert `NoLocals` row when the frame has no variables).
 fn walk_frame<'a>(
@@ -261,6 +349,14 @@ fn walk_frame<'a>(
     }
     for (vi, var) in vars.iter().enumerate() {
         let var_path = NavigationPathBuilder::new(FrameId(frame_id), VarIdx(vi)).build();
+        match hidden_state(ctx, HideKey::Var(vi)) {
+            HiddenState::Skip => continue,
+            HiddenState::Placeholder => {
+                emit_hidden(v, var_path, NodeKind::Var(var, vi));
+                continue;
+            }
+            HiddenState::Visible => {}
+        }
         let obj_id = match &var.value {
             VariableValue::ObjectRef { id, .. } => Some(*id),
             VariableValue::Null => None,
@@ -323,6 +419,7 @@ fn walk_object_children<'a>(
                 walk_fields(
                     ctx,
                     &parent_path,
+                    object_id,
                     fields.unwrap(),
                     visited,
                     v,
@@ -335,55 +432,97 @@ fn walk_object_children<'a>(
     }
 }
 
-/// Shared field-list iteration. Handles the cyclic-marker divergence and the
-/// per-context recursion target (contract rule 3).
+/// Builds a field's child path from its parent and 0-based index.
+fn field_child_path(parent_path: &NavigationPath, idx: usize) -> NavigationPath {
+    NavigationPathBuilder::extend(parent_path.clone())
+        .field(FieldIdx(idx))
+        .build()
+}
+
+/// Shared field-list iteration. Applies the snapshot hidden overlay, then the
+/// unified cyclic node vs recursion (contract rule 3). `parent_object_id` is
+/// the object being expanded, needed for both the hide key and the cyclic
+/// `self-ref` label.
 fn walk_fields<'a>(
     ctx: &WalkCtx<'a, '_>,
     parent_path: &NavigationPath,
+    parent_object_id: u64,
     fields: &'a [FieldInfo],
     visited: &mut HashSet<u64>,
     v: &mut impl TreeVisitor,
     fctx: FieldCtx,
 ) {
     for (idx, field) in fields.iter().enumerate() {
-        let child_path = NavigationPathBuilder::extend(parent_path.clone())
-            .field(FieldIdx(idx))
-            .build();
-        let child_id = field_object_id(&field.value);
-        let phase = resolve_phase(ctx, &child_path, child_id.unwrap_or(0));
-        let is_cyclic = child_id.is_some_and(|id| visited.contains(&id));
-        if is_cyclic && !matches!(fctx, FieldCtx::CollEntryObj) {
-            let object_id = child_id.unwrap();
-            emit(
-                v,
-                child_path,
-                NodeKind::Cyclic { object_id },
-                phase,
-                child_id,
-            );
-            continue;
-        }
-        emit(
-            v,
-            child_path.clone(),
-            NodeKind::Field(field, idx),
-            phase,
-            child_id,
-        );
-        if is_cyclic {
-            continue;
-        }
-        match &field.value {
-            FieldValue::ObjectRef {
-                id,
-                entry_count: Some(_),
-                ..
-            } => walk_collection(ctx, &child_path, CollectionId(*id), v),
-            FieldValue::ObjectRef { id, .. } => {
-                descend_field(ctx, *id, child_path, visited, v, fctx)
+        let key = HideKey::Field {
+            parent_id: parent_object_id,
+            field_idx: idx,
+        };
+        match hidden_state(ctx, key) {
+            HiddenState::Skip => continue,
+            HiddenState::Placeholder => {
+                emit_hidden(
+                    v,
+                    field_child_path(parent_path, idx),
+                    NodeKind::Field(field, idx),
+                );
+                continue;
             }
-            _ => {}
+            HiddenState::Visible => {}
         }
+        walk_visible_field(
+            ctx,
+            parent_object_id,
+            field_child_path(parent_path, idx),
+            field,
+            idx,
+            visited,
+            v,
+            fctx,
+        );
+    }
+}
+
+/// Emits one visible field: a unified [`NodeKind::Cyclic`] when its ref is an
+/// open ancestor (no recursion), else the [`NodeKind::Field`] row and its
+/// per-context descent.
+#[allow(clippy::too_many_arguments)]
+fn walk_visible_field<'a>(
+    ctx: &WalkCtx<'a, '_>,
+    parent_object_id: u64,
+    child_path: NavigationPath,
+    field: &'a FieldInfo,
+    idx: usize,
+    visited: &mut HashSet<u64>,
+    v: &mut impl TreeVisitor,
+    fctx: FieldCtx,
+) {
+    let child_id = field_object_id(&field.value);
+    if let Some(id) = child_id.filter(|id| visited.contains(id)) {
+        let phase = resolve_phase(ctx, &child_path, id);
+        let cyclic = NodeKind::Cyclic {
+            field,
+            parent_object_id,
+            navigable: matches!(fctx, FieldCtx::CollEntryObj),
+        };
+        emit(v, child_path, cyclic, phase, child_id);
+        return;
+    }
+    let phase = resolve_phase(ctx, &child_path, child_id.unwrap_or(0));
+    emit(
+        v,
+        child_path.clone(),
+        NodeKind::Field(field, idx),
+        phase,
+        child_id,
+    );
+    match &field.value {
+        FieldValue::ObjectRef {
+            id,
+            entry_count: Some(_),
+            ..
+        } => walk_collection(ctx, &child_path, CollectionId(*id), v),
+        FieldValue::ObjectRef { id, .. } => descend_field(ctx, *id, child_path, visited, v, fctx),
+        _ => {}
     }
 }
 
@@ -453,7 +592,15 @@ fn walk_static_object_children<'a>(
             }
             Some(fields) => {
                 visited.insert(obj_id);
-                walk_fields(ctx, &static_path, fields, visited, v, FieldCtx::Static);
+                walk_fields(
+                    ctx,
+                    &static_path,
+                    obj_id,
+                    fields,
+                    visited,
+                    v,
+                    FieldCtx::Static,
+                );
                 visited.remove(&obj_id);
             }
         },
@@ -506,7 +653,15 @@ fn walk_collection_entry_obj_children<'a>(
                 }
                 Some(fields) => {
                     visited.insert(obj_id);
-                    walk_fields(ctx, entry_path, fields, visited, v, FieldCtx::CollEntryObj);
+                    walk_fields(
+                        ctx,
+                        entry_path,
+                        obj_id,
+                        fields,
+                        visited,
+                        v,
+                        FieldCtx::CollEntryObj,
+                    );
                     visited.remove(&obj_id);
                 }
             }
@@ -552,6 +707,7 @@ fn walk_coll_entry_static_object_children<'a>(
                 walk_fields(
                     ctx,
                     &static_path,
+                    obj_id,
                     fields,
                     visited,
                     v,
@@ -572,6 +728,10 @@ fn walk_static_rows<'a>(
     v: &mut impl TreeVisitor,
     sctx: StaticCtx,
 ) {
+    // Snapshots omit the `[static fields]` section entirely (favorites parity).
+    if ctx.is_snapshot() {
+        return;
+    }
     let Some(static_fields) = ctx.data.object_static_fields.get(&object_id) else {
         return;
     };
@@ -699,6 +859,11 @@ fn walk_collection_inner<'a>(
         }
     }
     for (offset, limit) in compute_chunk_ranges(cc.total_count) {
+        // Snapshots omit unloaded chunk sections entirely (favorites parity).
+        if ctx.is_snapshot() && !matches!(cc.chunk_pages.get(&offset), Some(ChunkState::Loaded(_)))
+        {
+            continue;
+        }
         let chunk_path = NavigationPathBuilder::extend(parent_path.clone())
             .collection_entry(collection_id, EntryIdx(offset))
             .build();
