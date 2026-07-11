@@ -357,6 +357,68 @@ impl<'a> MetadataCollector<'a> {
         // Static fields are not shown in snapshots — skip entirely.
     }
 
+    /// Checks whether `field_idx` on `parent_id` is hidden.
+    ///
+    /// When hidden, pushes a placeholder row (only if `show_hidden`) and
+    /// records it in `field_row_map`; the caller must then skip the field.
+    /// Returns `Some(hide_key)` when the field is visible, for the caller to
+    /// use in its own `field_row_map` insert once the field's row is known.
+    fn hidden_field_skip(&mut self, parent_id: u64, field_idx: usize) -> Option<HideKey> {
+        let hide_key = HideKey::Field {
+            parent_id,
+            field_idx,
+        };
+        if !self.hidden_fields.contains(&hide_key) {
+            return Some(hide_key);
+        }
+        if self.show_hidden {
+            let row = self.push_row(None);
+            self.field_row_map.insert(row, (hide_key, true));
+        }
+        None
+    }
+
+    /// Resolves a visible child field's expansion state, pushes its row, and
+    /// records `field_row_map` / `kind_map` bookkeeping.
+    ///
+    /// Returns the child's navigation path plus its resolved phase,
+    /// toggleable, and is-collection flags, for the caller to decide on
+    /// nested-collection or recursive-children collection.
+    fn resolve_and_push_field_row(
+        &mut self,
+        field: &FieldInfo,
+        field_idx: usize,
+        path: &NavigationPath,
+        hide_key: HideKey,
+    ) -> (NavigationPath, ExpansionPhase, bool, bool) {
+        let child_path = NavigationPathBuilder::extend(path.clone())
+            .field(FieldIdx(field_idx))
+            .build();
+
+        let (phase, toggleable, is_collection) =
+            if let FieldValue::ObjectRef {
+                id, entry_count, ..
+            } = field.value
+            {
+                self.resolve_at_path(id, entry_count, &child_path)
+            } else {
+                (ExpansionPhase::Collapsed, false, false)
+            };
+
+        let row = self.push_row(if toggleable {
+            Some(child_path.clone())
+        } else {
+            None
+        });
+        self.field_row_map.insert(row, (hide_key, false));
+        if toggleable && let FieldValue::ObjectRef { id, .. } = field.value {
+            self.kind_map
+                .insert(row, (id, matches!(phase, ExpansionPhase::Collapsed)));
+        }
+
+        (child_path, phase, toggleable, is_collection)
+    }
+
     fn collect_frame_rows(&mut self, vars: &[VariableInfo], frame_id: u64) {
         if vars.is_empty() {
             self.push_row(None); // (no locals)
@@ -441,18 +503,9 @@ impl<'a> MetadataCollector<'a> {
                     self.push_row(None);
                 } else {
                     for (field_idx, field) in field_list.iter().enumerate() {
-                        let hide_key = HideKey::Field {
-                            parent_id: object_id,
-                            field_idx,
-                        };
-                        let is_hidden = self.hidden_fields.contains(&hide_key);
-                        if is_hidden {
-                            if self.show_hidden {
-                                let row = self.push_row(None);
-                                self.field_row_map.insert(row, (hide_key, true));
-                            }
+                        let Some(hide_key) = self.hidden_field_skip(object_id, field_idx) else {
                             continue;
-                        }
+                        };
 
                         if let FieldValue::ObjectRef { id, .. } = &field.value
                             && visited.contains(id)
@@ -461,32 +514,8 @@ impl<'a> MetadataCollector<'a> {
                             continue;
                         }
 
-                        let child_path = NavigationPathBuilder::extend(path.clone())
-                            .field(FieldIdx(field_idx))
-                            .build();
-
-                        let (child_phase, toggleable, is_collection) =
-                            if let FieldValue::ObjectRef {
-                                id, entry_count, ..
-                            } = field.value
-                            {
-                                self.resolve_at_path(id, entry_count, &child_path)
-                            } else {
-                                (ExpansionPhase::Collapsed, false, false)
-                            };
-
-                        let row = self.push_row(if toggleable {
-                            Some(child_path.clone())
-                        } else {
-                            None
-                        });
-                        self.field_row_map.insert(row, (hide_key, false));
-                        if toggleable && let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.kind_map.insert(
-                                row,
-                                (id, matches!(child_phase, ExpansionPhase::Collapsed)),
-                            );
-                        }
+                        let (child_path, child_phase, toggleable, is_collection) =
+                            self.resolve_and_push_field_row(field, field_idx, path, hide_key);
 
                         if is_collection {
                             if matches!(child_phase, ExpansionPhase::Expanded)
@@ -614,18 +643,9 @@ impl<'a> MetadataCollector<'a> {
                 } else {
                     visited.insert(obj_id);
                     for (fi, field) in field_list.iter().enumerate() {
-                        let hide_key = HideKey::Field {
-                            parent_id: obj_id,
-                            field_idx: fi,
-                        };
-                        let is_hidden = self.hidden_fields.contains(&hide_key);
-                        if is_hidden {
-                            if self.show_hidden {
-                                let row = self.push_row(None);
-                                self.field_row_map.insert(row, (hide_key, true));
-                            }
+                        let Some(hide_key) = self.hidden_field_skip(obj_id, fi) else {
                             continue;
-                        }
+                        };
 
                         if let FieldValue::ObjectRef { id, .. } = &field.value
                             && visited.contains(id)
@@ -634,32 +654,8 @@ impl<'a> MetadataCollector<'a> {
                             continue;
                         }
 
-                        let child_path = NavigationPathBuilder::extend(path.clone())
-                            .field(FieldIdx(fi))
-                            .build();
-
-                        let (child_phase, toggleable, is_collection) =
-                            if let FieldValue::ObjectRef {
-                                id, entry_count, ..
-                            } = field.value
-                            {
-                                self.resolve_at_path(id, entry_count, &child_path)
-                            } else {
-                                (ExpansionPhase::Collapsed, false, false)
-                            };
-
-                        let row = self.push_row(if toggleable {
-                            Some(child_path.clone())
-                        } else {
-                            None
-                        });
-                        self.field_row_map.insert(row, (hide_key, false));
-                        if toggleable && let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.kind_map.insert(
-                                row,
-                                (id, matches!(child_phase, ExpansionPhase::Collapsed)),
-                            );
-                        }
+                        let (child_path, child_phase, toggleable, is_collection) =
+                            self.resolve_and_push_field_row(field, fi, path, hide_key);
 
                         if is_collection {
                             if matches!(child_phase, ExpansionPhase::Expanded)
