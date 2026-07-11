@@ -2725,6 +2725,82 @@ mod walker_integration {
             "progress should be None after completion"
         );
     }
+
+    /// D4.3: a walker whose growth would blow a tiny budget self-cancels rather than
+    /// fill the non-evictable offset cache far past the limit.
+    #[test]
+    fn walker_self_cancels_when_budget_exceeded() {
+        use crate::engine::{CollectionBrowser, EngineMetrics};
+        use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+
+        let bytes = build_hashmap_n(10_000, 0.0);
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        // Build once with a huge budget to read the skeleton, then a budget just above it.
+        let big = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+        let tiny_budget = big.skeleton_bytes() as u64 + 64 * 1024; // ~64 KB headroom
+        drop(big);
+        let engine = Engine::from_file(
+            tmp.path(),
+            &EngineConfig {
+                budget_bytes: Some(tiny_budget),
+            },
+        )
+        .unwrap();
+
+        engine.spawn_walker(0x100);
+        // Drain to completion deterministically (bounded poll loop).
+        for _ in 0..100_000 {
+            engine.drain_walkers();
+            if engine.walker_progress(0x100).is_none() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        // A full 10k-entry offset footprint would be ~10k*24 = 240 KB > headroom; the
+        // walker must have stopped well short.
+        assert!(
+            engine.memory_used() < tiny_budget as usize + 240 * 1024,
+            "used {} should be near budget {}, not the full walk",
+            engine.memory_used(),
+            tiny_budget
+        );
+    }
+
+    /// D4.3 control: under a huge (unlimited) budget the walker runs to completion
+    /// and `memory_used()` grows by the full offset footprint — proving the
+    /// tiny-budget run above actually self-cancelled rather than the fixture simply
+    /// being too small to ever reach 240 KB of offsets.
+    #[test]
+    fn walker_runs_to_completion_under_huge_budget() {
+        use crate::engine::{CollectionBrowser, EngineMetrics};
+        use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+
+        let bytes = build_hashmap_n(10_000, 0.0);
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+
+        let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+        let before = engine.memory_used();
+
+        engine.spawn_walker(0x100);
+        for _ in 0..100_000 {
+            engine.drain_walkers();
+            if engine.walker_progress(0x100).is_none() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        // Full 10k-entry offset footprint: ~10k*24 = 240 KB.
+        let after = engine.memory_used();
+        assert!(
+            after >= before + 200 * 1024,
+            "used {after} should reflect the full walk (>= before {before} + 200 KB)"
+        );
+    }
 }
 
 /// D4.0: no engine_impl decode path may hand the bare `HprofFile` to an

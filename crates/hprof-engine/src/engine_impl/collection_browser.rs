@@ -134,9 +134,10 @@ impl Engine {
             Arc::clone(&self.hfile) as Arc<dyn HprofAccessor + Send + Sync>;
         let p = Arc::clone(&progress);
         let c = Arc::clone(&cancel);
+        let counter = Arc::clone(&self.memory_counter);
 
         let jh = std::thread::spawn(move || {
-            walk_collection_background(accessor, collection_id, tx, p, c);
+            walk_collection_background(accessor, collection_id, tx, p, c, counter);
         });
 
         dbg_log!("walker spawned for collection 0x{:X}", collection_id,);
