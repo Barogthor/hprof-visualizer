@@ -32,9 +32,8 @@ impl EngineMetrics for Engine {
     }
 
     fn is_fully_indexed(&self) -> bool {
-        self.hfile.stats.warnings.is_empty()
-            && (self.hfile.stats.records_attempted == 0
-                || self.hfile.stats.records_indexed >= self.hfile.stats.records_attempted)
+        self.hfile.stats.records_attempted == 0
+            || self.hfile.stats.records_indexed >= self.hfile.stats.records_attempted
     }
 
     fn warnings(&self) -> &[String] {

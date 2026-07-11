@@ -236,10 +236,13 @@ fn is_fully_indexed_false_for_partial_file() {
 }
 
 #[test]
-fn is_fully_indexed_false_when_file_truncated_mid_record() {
+fn is_fully_indexed_true_when_scan_aborts_before_first_attempted_record() {
     // A file truncated mid-record breaks the scan loop before
-    // incrementing records_attempted, so the ratio stays 100/100.
-    // is_fully_indexed() must detect this via stats.warnings.
+    // incrementing records_attempted (see record_scan.rs), so both
+    // records_attempted and records_indexed stay at 0. is_fully_indexed()
+    // is now counts-only, so the `records_attempted == 0` branch makes this
+    // vacuously true; has_warnings() is the separate channel that surfaces
+    // the truncation.
     use std::io::Write as IoWrite;
     let mut bytes = minimal_hprof_bytes();
     // Append a STRING record header claiming 9999 bytes of payload,
@@ -256,12 +259,47 @@ fn is_fully_indexed_false_when_file_truncated_mid_record() {
     let config = EngineConfig::default();
     let engine = Engine::from_file(tmp.path(), &config).unwrap();
     assert!(
-        !engine.is_fully_indexed(),
-        "truncated file must not be reported as fully indexed"
+        engine.is_fully_indexed(),
+        "records_attempted == 0 must report fully indexed regardless of warnings"
     );
     assert!(
-        !engine.warnings().is_empty(),
-        "truncated file must produce at least one indexing warning"
+        engine.has_warnings(),
+        "truncated file must still surface at least one indexing warning"
+    );
+}
+
+#[test]
+fn is_fully_indexed_true_despite_warnings_when_counts_are_equal() {
+    // A STACK_TRACE record whose declared length includes 2 trailing bytes
+    // beyond what parse_stack_trace() consumes: the record still parses
+    // successfully (records_attempted == records_indexed == 1), but the
+    // unconsumed trailing bytes produce an "extra bytes ignored" warning.
+    // is_fully_indexed() must be counts-only (true here); has_warnings()
+    // is the orthogonal signal that a parse warning was collected.
+    use std::io::Write as IoWrite;
+    let mut bytes = minimal_hprof_bytes();
+    bytes.push(0x05); // tag STACK_TRACE
+    bytes.extend_from_slice(&0u32.to_be_bytes()); // time_offset
+    bytes.extend_from_slice(&22u32.to_be_bytes()); // declared length (2 extra bytes)
+    bytes.extend_from_slice(&1u32.to_be_bytes()); // stack_trace_serial
+    bytes.extend_from_slice(&0u32.to_be_bytes()); // thread_serial
+    bytes.extend_from_slice(&1u32.to_be_bytes()); // num_frames
+    bytes.extend_from_slice(&0xAAu64.to_be_bytes()); // frame_id (8 bytes, id_size=8)
+    bytes.extend_from_slice(&[0x00, 0x00]); // 2 unconsumed trailing bytes
+
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&bytes).unwrap();
+    tmp.flush().unwrap();
+
+    let config = EngineConfig::default();
+    let engine = Engine::from_file(tmp.path(), &config).unwrap();
+    assert!(
+        engine.is_fully_indexed(),
+        "equal attempted/indexed counts must report fully indexed even with a warning"
+    );
+    assert!(
+        engine.has_warnings(),
+        "unconsumed trailing bytes must produce a parse warning"
     );
 }
 

@@ -361,6 +361,13 @@ pub trait EngineMetrics {
     /// during indexing.
     fn warnings(&self) -> &[String];
 
+    /// Returns `true` if any non-fatal parse warning was collected during
+    /// indexing. Orthogonal to [`is_fully_indexed`](Self::is_fully_indexed),
+    /// which reports only the attempted-vs-indexed record count.
+    fn has_warnings(&self) -> bool {
+        !self.warnings().is_empty()
+    }
+
     /// Returns a snapshot of warnings emitted at navigation time (cycles,
     /// truncated chains, budget pressure). Distinct from
     /// [`warnings`](Self::warnings), which returns parse-time warnings.
