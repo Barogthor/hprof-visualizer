@@ -62,7 +62,6 @@ pub(crate) enum CursorNode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Intent {
     Expand,
-    #[allow(dead_code)]
     Collapse,
     #[allow(dead_code)]
     Toggle,
