@@ -11,6 +11,13 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadFieldSpec {
     /// Fields on a `Thread` carrying the name / holder ref.
+    ///
+    /// The **first** entry is treated as the field that holds
+    /// the `String` name: round 2 only follows refs whose field
+    /// name equals `name_fields[0]`. Order matters — put the
+    /// name-bearing field first (e.g. `["name", "holder"]`, not
+    /// `["holder", "name"]`), or the name will not be pre-cached
+    /// and a spurious `NoThreadFieldMatch { round: 2 }` fires.
     pub name_fields: Vec<String>,
     /// Fields on a `String` carrying the backing array ref.
     pub value_fields: Vec<String>,

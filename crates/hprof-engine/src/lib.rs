@@ -63,6 +63,14 @@ pub struct EngineConfig {
     pub budget_bytes: Option<u64>,
     /// JDK thread-field vocabulary handed to the parser
     /// (PAR-09). Defaults to `name`/`holder` then `value`.
+    ///
+    /// Scope: this governs the parser's first-pass thread
+    /// resolution only — the offset pre-cache and the
+    /// `NoThreadFieldMatch` warning. It does **not** yet drive
+    /// the names/states the engine displays: `thread_resolver`
+    /// still reads `name`/`holder`/`value` directly, so a custom
+    /// spec suppresses the warning without changing displayed
+    /// thread names. Unifying the two is a follow-up engine story.
     pub thread_field_spec: hprof_parser::ThreadFieldSpec,
 }
 

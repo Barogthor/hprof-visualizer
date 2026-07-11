@@ -123,9 +123,8 @@ fn build_segment_range_index(
         let last_seg = (pe - 1) / SEGMENT_SIZE;
         for seg in first_seg..=last_seg {
             let seg_start = seg * SEGMENT_SIZE;
-            let seg_end = seg_start + SEGMENT_SIZE;
             let from = ps.max(seg_start);
-            let to = pe.min(seg_end);
+            let to = pe;
             index.entry(seg).or_default().push((from, to));
         }
     }
@@ -200,7 +199,19 @@ pub(crate) fn batch_lookup_by_filter(
             }
         };
 
-        let scan_end = (filter.segment_index + 1) * SEGMENT_SIZE;
+        // Bound the window to the next entry point, not the 64 MiB
+        // boundary: a record whose tag is in this segment may have a
+        // body that crosses the boundary, and the strict iterator needs
+        // the whole record. The next entry point is the first tag of the
+        // following window, so [scan_start, scan_end) holds exactly this
+        // segment's records, straddlers included (B-1).
+        let scan_end = match ep_idx {
+            Ok(i) => entry_points
+                .get(i + 1)
+                .map(|ep| ep.scan_offset)
+                .unwrap_or(data.len()),
+            Err(_) => data.len(),
+        };
 
         if let Some(ranges) = seg_ranges.get(&filter.segment_index) {
             let clamped: Vec<(usize, usize)> = ranges
@@ -465,6 +476,57 @@ mod tests {
         let found = scan_segment_for_objects(&data, 0, data.len(), id_size, &target);
 
         assert!(found.is_empty());
+    }
+
+    // ── B-1: record straddling the 64 MiB segment boundary ──
+
+    #[test]
+    fn batch_lookup_finds_record_straddling_segment_boundary() {
+        let id_size = IdSize::Eight;
+        let tag_offset = SEGMENT_SIZE - 10;
+
+        // 64 MiB + 64 bytes, zeroed. The INSTANCE_DUMP tag sits at
+        // SEGMENT_SIZE - 10 (segment 0) but its 25-byte body
+        // (tag + id + stack_serial + class + num_bytes) ends at
+        // SEGMENT_SIZE + 15, past the segment-0/1 boundary.
+        let mut data = vec![0u8; SEGMENT_SIZE + 64];
+        let record = make_instance_sub(0xAA, 0x50, id_size);
+        data[tag_offset..tag_offset + record.len()].copy_from_slice(&record);
+
+        let filters = build_filter_seg0(&[0xAA]);
+        // Entry point placed at the record's tag so the scan starts
+        // right there instead of walking from offset 0 (which would
+        // parse millions of zero-byte GcRootUnknown records).
+        let entry_points = vec![SegmentEntryPoint {
+            segment_index: 0,
+            scan_offset: tag_offset,
+        }];
+        let heap_ranges = vec![HeapRecordRange {
+            payload_start: 0,
+            payload_length: (SEGMENT_SIZE + 64) as u64,
+        }];
+        let target: HashSet<u64> = [0xAA].into_iter().collect();
+
+        let (found, warns) = batch_lookup_by_filter(
+            &filters,
+            &entry_points,
+            &data,
+            id_size,
+            &target,
+            &heap_ranges,
+        );
+
+        assert_eq!(
+            found.get(&0xAA),
+            Some(&(tag_offset as u64)),
+            "straddling record must be found at its tag offset"
+        );
+        assert!(
+            !warns
+                .iter()
+                .any(|w| matches!(w, ParseWarning::ObjectIdsNotFound { .. })),
+            "no ObjectIdsNotFound warning expected, got {warns:?}"
+        );
     }
 
     #[test]

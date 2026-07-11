@@ -15,7 +15,10 @@ use rustc_hash::FxHashMap;
 use crate::tags::RecordTag;
 
 /// How much a warning matters. `Critical` marks data loss
-/// and is never suppressed by the per-category cap.
+/// and is capped far more generously than benign warnings
+/// (see [`MAX_CRITICAL_WARNINGS_PER_CATEGORY`]), so a benign
+/// flood can never evict it, but a forged flood of criticals
+/// is still bounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     /// Data was lost or the stream desynchronised.
@@ -210,16 +213,24 @@ impl fmt::Display for ParseWarning {
     }
 }
 
-/// Maximum warnings kept per [`ParseWarning`] variant before
-/// the rest of that category are counted as suppressed. A
-/// [`Severity::Critical`] warning is always kept.
+/// Maximum benign warnings kept per [`ParseWarning`] variant
+/// before the rest of that category are counted as suppressed.
+/// [`Severity::Critical`] variants use the higher
+/// [`MAX_CRITICAL_WARNINGS_PER_CATEGORY`] instead.
 pub(crate) const MAX_WARNINGS_PER_CATEGORY: usize = 32;
+
+/// Per-variant cap for [`Severity::Critical`] warnings. Far
+/// above any legitimate dump's critical count, but bounded so a
+/// forged file of millions of malformed segments cannot amplify
+/// memory without limit (B-2).
+pub(crate) const MAX_CRITICAL_WARNINGS_PER_CATEGORY: usize = 256;
 
 /// Accumulates warnings with a per-variant cap.
 ///
 /// Keeps at most [`MAX_WARNINGS_PER_CATEGORY`] warnings of
-/// each variant (critical warnings bypass the cap), tallying
-/// the overflow so callers can emit a single rollup.
+/// each benign variant, or [`MAX_CRITICAL_WARNINGS_PER_CATEGORY`]
+/// for critical ones, tallying the overflow so callers can emit
+/// a single rollup.
 #[derive(Debug, Default)]
 pub(crate) struct WarningSink {
     warnings: Vec<ParseWarning>,
@@ -230,9 +241,14 @@ pub(crate) struct WarningSink {
 impl WarningSink {
     /// Pushes `w`, respecting the per-variant cap.
     pub(crate) fn push(&mut self, w: ParseWarning) {
+        let cap = if w.severity() == Severity::Critical {
+            MAX_CRITICAL_WARNINGS_PER_CATEGORY
+        } else {
+            MAX_WARNINGS_PER_CATEGORY
+        };
         let disc = std::mem::discriminant(&w);
         let count = self.counts.entry(disc).or_insert(0);
-        if *count < MAX_WARNINGS_PER_CATEGORY || w.severity() == Severity::Critical {
+        if *count < cap {
             *count += 1;
             self.warnings.push(w);
         } else {
@@ -296,6 +312,28 @@ mod tests {
                 .iter()
                 .any(|w| matches!(w, ParseWarning::HeapSegmentTruncated { .. })),
             "the single critical warning must survive 150 benign ones"
+        );
+    }
+
+    #[test]
+    fn critical_warnings_are_bounded_under_flood() {
+        let mut sink = WarningSink::default();
+        // 10_000 malformed-segment criticals of ONE variant.
+        for offset in 0..10_000usize {
+            sink.push(ParseWarning::HeapSegmentTruncated {
+                offset,
+                bytes_unread: 2,
+            });
+        }
+        let (kept, suppressed) = sink.into_parts();
+        assert_eq!(
+            kept.len(),
+            MAX_CRITICAL_WARNINGS_PER_CATEGORY,
+            "critical warnings of one variant must be capped, not unbounded"
+        );
+        assert_eq!(
+            suppressed,
+            (10_000 - MAX_CRITICAL_WARNINGS_PER_CATEGORY) as u64
         );
     }
 
