@@ -47,7 +47,7 @@ impl ObjectInspector for Engine {
     }
 
     fn class_of_object(&self, object_id: u64) -> Option<u64> {
-        let Some(raw) = Engine::read_instance(&self.hfile, object_id) else {
+        let Some(raw) = HprofAccessor::read_instance(self, object_id) else {
             dbg_log!("class_of_object(0x{:X}) -> <none>", object_id);
             return None;
         };
@@ -94,8 +94,8 @@ impl ObjectInspector for Engine {
     }
 
     fn resolve_string(&self, object_id: u64) -> Option<String> {
-        let raw = Engine::read_instance(&self.hfile, object_id)?;
-        let fields = crate::resolvers::decode_fields(&raw, &*self.hfile);
+        let raw = HprofAccessor::read_instance(self, object_id)?;
+        let fields = crate::resolvers::decode_fields(&raw, self);
         let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
         let (elem_type, bytes) = self.find_prim_array(value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))

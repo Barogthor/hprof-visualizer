@@ -96,7 +96,7 @@ impl ThreadNavigation for Engine {
                                 .class_name(raw.class_object_id)
                                 .map(|s| s.to_string())
                                 .unwrap_or_else(|| "Object".to_string());
-                            let ec = collection_entry_count(&raw, &*self.hfile);
+                            let ec = collection_entry_count(&raw, self);
                             (cn, ec)
                         } else if let Some(meta) = self.find_object_array_meta(object_id) {
                             ("Object[]".to_string(), Some(meta.num_elements as u64))

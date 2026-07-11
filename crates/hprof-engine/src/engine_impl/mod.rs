@@ -250,8 +250,8 @@ impl Engine {
     /// This is the full decode + enrichment pass extracted
     /// from the previous `expand_object` body.
     pub(super) fn decode_object_fields(&self, object_id: u64) -> Option<Vec<FieldInfo>> {
-        let raw = Self::read_instance(&self.hfile, object_id)?;
-        let mut fields = crate::resolvers::decode_fields(&raw, &*self.hfile);
+        let raw = HprofAccessor::read_instance(self, object_id)?;
+        let mut fields = crate::resolvers::decode_fields(&raw, self);
         for field in &mut fields {
             if let crate::engine::FieldValue::ObjectRef {
                 id,

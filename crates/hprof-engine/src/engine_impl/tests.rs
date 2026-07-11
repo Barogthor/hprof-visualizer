@@ -2677,3 +2677,49 @@ mod walker_integration {
         );
     }
 }
+
+/// D4.0: no engine_impl decode path may hand the bare `HprofFile` to an
+/// accessor argument — that seam would skip any credit routed through the
+/// Engine's own `HprofAccessor` impl. Guards against regressing the bypass fix.
+///
+/// Two exclusions are load-bearing, not cosmetic:
+/// - This test's own source (`tests.rs`) is skipped: the detector's match
+///   strings are themselves shaped like the bypass, so scanning this file
+///   would flag the guard's own definition every run.
+/// - `Engine`'s `impl HprofAccessor for Engine::read_instance` body — the
+///   single line `Self::read_instance(&self.hfile, obj_id)` — is skipped: it
+///   IS the shared read implementation, syntactically identical to the
+///   caller-bypass shape this test hunts, and is deliberately kept (see
+///   task-1 brief) as the seam L3a Task 2 wraps with credit. Any other
+///   occurrence of this shape (e.g. a caller reaching for it again) is still
+///   caught.
+#[test]
+fn no_bare_file_accessor_bypass_in_engine_impl() {
+    const SHARED_READ_IMPL_BODY: &str = "Self::read_instance(&self.hfile, obj_id)";
+
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine_impl");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        for (i, line) in src.lines().enumerate() {
+            if line.trim() == SHARED_READ_IMPL_BODY {
+                continue;
+            }
+            // The bypass shape: passing the bare parser file as an accessor.
+            if line.contains("&*self.hfile") || line.contains("(&self.hfile,") {
+                offenders.push(format!("{}:{}", path.display(), i + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "bare-file accessor bypass(es) remain: {offenders:?}"
+    );
+}
