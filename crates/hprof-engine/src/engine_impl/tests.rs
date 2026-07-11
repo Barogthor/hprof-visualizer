@@ -2303,6 +2303,68 @@ mod lru_eviction_tests {
     }
 
     #[test]
+    fn concurrent_expand_same_id_caches_once_and_returns_to_baseline() {
+        // Large budget → no auto-eviction fires; 8 threads race the same id.
+        let engine = engine_two_objects(10_000_000);
+
+        // Warm the insert-only instance-offset cache: it is populated on the first
+        // decode of 0xAAA and never reclaimed by object-cache eviction, so warming
+        // it here keeps memory_used() stable between baseline and the post-eviction
+        // check. This also pre-caches the field-name string, so the concurrent
+        // decodes below all hit and credit nothing beyond the object entry itself.
+        engine.expand_object(0xAAA).expect("warm-up expand");
+        while let Some(freed) = engine.object_cache.evict_lru() {
+            engine.memory_counter.subtract(freed);
+        }
+        let baseline = engine.memory_used();
+
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    engine.expand_object(0xAAA).expect("expand must succeed");
+                });
+            }
+        });
+
+        assert_eq!(
+            engine.object_cache.len(),
+            1,
+            "8 concurrent expands of the same id must produce exactly one entry"
+        );
+
+        // Fully evict + refund → memory_used returns to the pre-expand baseline,
+        // proving no double-credit leaked into the counter.
+        while let Some(freed) = engine.object_cache.evict_lru() {
+            engine.memory_counter.subtract(freed);
+        }
+        assert_eq!(
+            engine.memory_used(),
+            baseline,
+            "memory must return to baseline after full eviction (no double-count)"
+        );
+    }
+
+    #[test]
+    fn concurrent_oversubtract_saturates_at_zero() {
+        // Two threads each subtract more than the counter holds → saturating
+        // subtract (ENG-21) must floor at 0, never wrap to a huge usize.
+        let engine = engine_two_objects(10_000_000);
+        let held = engine.memory_counter.current();
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    engine.memory_counter.subtract(held + 1_000);
+                });
+            }
+        });
+        assert_eq!(
+            engine.memory_counter.current(),
+            0,
+            "concurrent over-subtract must saturate at 0"
+        );
+    }
+
+    #[test]
     fn expand_object_ac4_usage_below_target_after_eviction() {
         // Budget = 1 byte: baseline already exceeds
         // budget. After expand, either usage < 60%
