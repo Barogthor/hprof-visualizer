@@ -276,7 +276,7 @@ pub trait ObjectInspector {
     ///
     /// Returns `None` if the object cannot be resolved
     /// (not in file or BinaryFuse8 false positive).
-    fn expand_object(&self, object_id: u64) -> Option<Vec<FieldInfo>>;
+    fn expand_object(&self, object_id: u64) -> Option<std::sync::Arc<[FieldInfo]>>;
 
     /// Returns the class object ID of an instance
     /// object.
@@ -452,8 +452,8 @@ mod tests {
     }
 
     impl ObjectInspector for DummyEngine {
-        fn expand_object(&self, _object_id: u64) -> Option<Vec<FieldInfo>> {
-            Some(vec![])
+        fn expand_object(&self, _object_id: u64) -> Option<std::sync::Arc<[FieldInfo]>> {
+            Some(std::sync::Arc::from(Vec::new()))
         }
         fn class_of_object(&self, _object_id: u64) -> Option<u64> {
             None

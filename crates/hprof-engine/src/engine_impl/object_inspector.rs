@@ -10,13 +10,14 @@ use super::Engine;
 use super::decode_prim_array_as_string;
 
 impl ObjectInspector for Engine {
-    fn expand_object(&self, object_id: u64) -> Option<Vec<FieldInfo>> {
-        // Cache hit: return clone, entry promoted to MRU
+    fn expand_object(&self, object_id: u64) -> Option<std::sync::Arc<[FieldInfo]>> {
+        // Cache hit: return Arc clone (refcount bump), entry promoted to MRU
         if let Some(fields) = self.object_cache.get(object_id) {
             return Some(fields);
         }
         // Cache miss: decode from mmap
-        let fields = self.decode_object_fields(object_id)?;
+        let fields: std::sync::Arc<[FieldInfo]> =
+            std::sync::Arc::from(self.decode_object_fields(object_id)?);
         // Re-check after decode — another thread may
         // have inserted while we were decoding
         // (concurrent expand_object calls).
@@ -24,7 +25,9 @@ impl ObjectInspector for Engine {
             return Some(fields);
         }
         // Insert into cache, track memory
-        let mem = self.object_cache.insert(object_id, fields.clone());
+        let mem = self
+            .object_cache
+            .insert(object_id, std::sync::Arc::clone(&fields));
         self.memory_counter.add(mem);
         // Evict LRU entries: trigger at 80%, target 60%
         while self.memory_usage_ratio() >= EVICTION_TRIGGER {

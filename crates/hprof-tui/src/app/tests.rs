@@ -222,11 +222,11 @@ impl ThreadNavigation for StubEngine {
 }
 
 impl ObjectInspector for StubEngine {
-    fn expand_object(&self, oid: u64) -> Option<Vec<FieldInfo>> {
+    fn expand_object(&self, oid: u64) -> Option<std::sync::Arc<[FieldInfo]>> {
         if let Some(result) = self.expand_results.get(&oid) {
-            return result.clone();
+            return result.clone().map(std::sync::Arc::from);
         }
-        Some(vec![
+        Some(std::sync::Arc::from(vec![
             FieldInfo {
                 name: "x".to_string(),
                 value: FieldValue::Int(42),
@@ -240,7 +240,7 @@ impl ObjectInspector for StubEngine {
                     inline_value: None,
                 },
             },
-        ])
+        ]))
     }
     fn class_of_object(&self, object_id: u64) -> Option<u64> {
         self.class_by_object.get(&object_id).copied()

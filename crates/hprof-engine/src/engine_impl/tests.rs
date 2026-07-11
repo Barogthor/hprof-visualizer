@@ -1790,7 +1790,7 @@ mod resolve_inline_value_tests {
             .build();
         let engine = engine_from_bytes(&bytes);
         let fields = engine.expand_object(0xAAAA).unwrap();
-        fields.into_iter().next().unwrap().value
+        fields.first().unwrap().value.clone()
     }
 
     #[test]

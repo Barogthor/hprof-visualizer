@@ -258,7 +258,7 @@ impl<E: NavigationEngine> App<E> {
 
     #[allow(dead_code)]
     fn expand_object_sync(&mut self, object_id: u64, path: &NavigationPath) -> bool {
-        let Some(fields) = self.engine.expand_object(object_id) else {
+        let Some(fields) = self.engine.expand_object(object_id).map(|a| a.to_vec()) else {
             return false;
         };
         let static_fields = self
@@ -1984,7 +1984,7 @@ impl<E: NavigationEngine> App<E> {
         let (tx, rx) = mpsc::channel();
         let engine = Arc::clone(&self.engine);
         std::thread::spawn(move || {
-            let result = engine.expand_object(object_id);
+            let result = engine.expand_object(object_id).map(|a| a.to_vec());
             let _ = tx.send(result);
         });
         self.pending_expansions.insert(
