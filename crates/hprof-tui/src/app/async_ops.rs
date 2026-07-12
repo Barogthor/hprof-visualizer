@@ -70,6 +70,11 @@ struct PagesDrain {
     /// Collection id whose page arrival should resume a pending go-to-pin
     /// navigation, if any.
     nav_resume_cid: Option<u64>,
+    /// Whether some still-pending entry crossed the loading threshold this
+    /// pass, i.e. `loading_shown` flipped `false → true`. That flip writes the
+    /// loading indicator into `stack_state`, so it is a visible change even
+    /// though nothing finished.
+    loading_flipped: bool,
 }
 
 /// In-flight async job state: the two pending-operation maps and the
@@ -230,9 +235,13 @@ impl<E: NavigationEngine> App<E> {
     /// Polls in-flight collection page receivers.
     ///
     /// Delegates the drain to [`Self::drain_pending_pages`]. Handles fallback
-    /// object expansions internally (no return value). Resumes any pending
-    /// navigation whose awaited `CollectionPage` just loaded.
-    pub(super) fn poll_pages(&mut self)
+    /// object expansions internally. Resumes any pending navigation whose
+    /// awaited `CollectionPage` just loaded.
+    ///
+    /// Returns whether anything visible changed: a page landed or failed
+    /// (`done`), a fallback expansion was spawned, or a pending page crossed
+    /// the loading threshold and was marked `Loading` in `stack_state`.
+    pub(super) fn poll_pages(&mut self) -> bool
     where
         E: Send + Sync + 'static,
     {
@@ -240,7 +249,9 @@ impl<E: NavigationEngine> App<E> {
             done,
             fallback,
             nav_resume_cid,
+            loading_flipped,
         } = self.drain_pending_pages();
+        let dirty = !done.is_empty() || !fallback.is_empty() || loading_flipped;
         for key in done {
             self.async_ops.pending_pages.remove(&key);
         }
@@ -267,6 +278,7 @@ impl<E: NavigationEngine> App<E> {
                 self.start_object_expansion(cid, path, priority);
             }
         }
+        dirty
     }
 
     /// Polls all in-flight expansion receivers and updates `StackState`.
@@ -275,11 +287,16 @@ impl<E: NavigationEngine> App<E> {
     /// The loading spinner is shown only after [`EXPANSION_LOADING_THRESHOLD`]
     /// has elapsed. Resumes any pending navigation whose awaited object just
     /// expanded (AC1, task 1.7).
-    pub(super) fn poll_expansions(&mut self)
+    ///
+    /// Returns whether anything visible changed: an expansion landed or failed
+    /// (`done`), or a pending one crossed the loading threshold and was marked
+    /// `Loading` in `stack_state`.
+    pub(super) fn poll_expansions(&mut self) -> bool
     where
         E: Send + Sync + 'static,
     {
-        let (done, nav_resume_oid) = self.drain_pending_expansions();
+        let (done, nav_resume_oid, loading_flipped) = self.drain_pending_expansions();
+        let dirty = !done.is_empty() || loading_flipped;
         for path in &done {
             self.async_ops.pending_expansions.remove(path);
         }
@@ -295,6 +312,7 @@ impl<E: NavigationEngine> App<E> {
                 self.resume_pending_navigation(pending);
             }
         }
+        dirty
     }
 
     /// Polls every `pending_expansions` receiver once and reports the outcome.
@@ -303,10 +321,13 @@ impl<E: NavigationEngine> App<E> {
     /// disconnected) so the caller can remove them from `pending_expansions`
     /// once this returns — they can't be removed here while the map is still
     /// borrowed by the `iter_mut()` below — paired with the object id (if
-    /// any) whose completed expansion should resume a pending navigation.
-    fn drain_pending_expansions(&mut self) -> (Vec<NavigationPath>, Option<u64>) {
+    /// any) whose completed expansion should resume a pending navigation, and
+    /// whether a still-pending entry crossed the loading threshold (which
+    /// writes the loading indicator into `stack_state`).
+    fn drain_pending_expansions(&mut self) -> (Vec<NavigationPath>, Option<u64>, bool) {
         let mut done: Vec<NavigationPath> = Vec::new();
         let mut nav_resume_oid: Option<u64> = None;
+        let mut loading_flipped = false;
         for (path, pe) in self.async_ops.pending_expansions.iter_mut() {
             let object_id = pe.object_id;
             match pe.rx.try_recv() {
@@ -348,6 +369,7 @@ impl<E: NavigationEngine> App<E> {
                             s.set_expansion_loading(path);
                         }
                         pe.loading_shown = true;
+                        loading_flipped = true;
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -364,7 +386,7 @@ impl<E: NavigationEngine> App<E> {
                 }
             }
         }
-        (done, nav_resume_oid)
+        (done, nav_resume_oid, loading_flipped)
     }
 
     /// Polls every `pending_pages` receiver once and reports the outcome.
@@ -381,6 +403,7 @@ impl<E: NavigationEngine> App<E> {
         let mut done = Vec::new();
         let mut fallback: Vec<(u64, Option<NavigationPath>, JobPriority)> = Vec::new();
         let mut nav_resume_cid: Option<u64> = None;
+        let mut loading_flipped = false;
         for (&(cid, offset), pp) in self.async_ops.pending_pages.iter_mut() {
             match pp.rx.try_recv() {
                 Ok(Some(page)) => {
@@ -434,6 +457,7 @@ impl<E: NavigationEngine> App<E> {
                             cc.chunk_pages.insert(offset, ChunkState::Loading);
                         }
                         pp.loading_shown = true;
+                        loading_flipped = true;
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -451,6 +475,7 @@ impl<E: NavigationEngine> App<E> {
             done,
             fallback,
             nav_resume_cid,
+            loading_flipped,
         }
     }
 }

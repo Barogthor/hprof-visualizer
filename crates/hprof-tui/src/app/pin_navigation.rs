@@ -430,6 +430,26 @@ impl<E: NavigationEngine> App<E> {
         StepOutcome::Advanced { current_object_id }
     }
 
+    /// Resumes a go-to-pin walk that yielded on the in-frame step cap.
+    ///
+    /// Returns whether one was resumed — resuming advances the cursor and may
+    /// expand nodes, so it is a redraw source (`poll_cycle` step 3).
+    pub(super) fn resume_continue_navigation(&mut self) -> bool
+    where
+        E: Send + Sync + 'static,
+    {
+        if self
+            .pending_navigation
+            .as_ref()
+            .is_some_and(|p| p.awaited == AwaitedResource::Continue)
+            && let Some(pending) = self.pending_navigation.take()
+        {
+            self.resume_pending_navigation(pending);
+            return true;
+        }
+        false
+    }
+
     /// Resumes a deferred go-to-pin walk after its awaited resource is ready.
     ///
     /// Checks stale context (AC9): if any prerequisite object is no longer

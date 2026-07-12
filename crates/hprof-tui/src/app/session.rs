@@ -97,13 +97,18 @@ impl<E: NavigationEngine> App<E> {
 
     /// Refreshes the preview stack at most once the selection has been stable
     /// for `PREVIEW_DEBOUNCE`, then clears the dirty flag. No-op otherwise.
-    pub(super) fn maybe_refresh_preview(&mut self) {
+    ///
+    /// Returns whether the preview was actually rebuilt — the debounce fires
+    /// on a tick with no input, so this is a redraw source of its own.
+    pub(super) fn maybe_refresh_preview(&mut self) -> bool {
         if let Some(since) = self.preview_dirty_since
             && since.elapsed() >= PREVIEW_DEBOUNCE
         {
             self.preview_dirty_since = None;
             self.refresh_preview_stack();
+            return true;
         }
+        false
     }
 
     /// Returns the name of the currently active thread, or an empty string.

@@ -3,7 +3,9 @@
 //! [`run_tui`] is the crate's public entry point: it prepares the terminal
 //! (raw mode, alternate screen, Kitty keyboard protocol) and hands off to
 //! [`run_loop`], which drives the 16ms input/poll/render cycle (60 fps
-//! target, NFR4). [`TerminalGuard`] restores terminal state on return or
+//! target, NFR4) and redraws only on the ticks something changed — an input
+//! was translated, a resize arrived, or [`App::poll_cycle`] reported a
+//! mutation (TUI-06). [`TerminalGuard`] restores terminal state on return or
 //! panic via `Drop`.
 
 use std::io;
@@ -13,7 +15,6 @@ use crossterm::event::{self, Event, KeyEventKind};
 use hprof_engine::NavigationEngine;
 use ratatui::{Terminal, backend::CrosstermBackend};
 
-use super::pin_navigation::AwaitedResource;
 use super::{App, AppAction};
 use crate::{input, keymap::Keymap};
 
@@ -75,47 +76,63 @@ fn run_loop<E: NavigationEngine + Send + Sync + 'static>(
     keymap: Keymap,
 ) -> io::Result<()> {
     let mut app = App::new(engine, filename, keymap);
+    // The first frame always draws.
+    let mut dirty = true;
 
     loop {
         // 1. Input — Escape clears pending nav before polls can resume.
-        if event::poll(Duration::from_millis(16))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-            && let Some(ev) = input::from_key(key, &app.keymap, app.input_mode())
-            && app.handle_input(ev) == AppAction::Quit
-        {
-            return Ok(());
+        if event::poll(Duration::from_millis(16))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if let Some(ev) = input::from_key(key, &app.keymap, app.input_mode()) {
+                        // A translated input ⇒ redraw, without presuming what
+                        // the handler did with it: the flag is conservative by
+                        // design (TUI-06).
+                        dirty = true;
+                        if app.handle_input(ev) == AppAction::Quit {
+                            return Ok(());
+                        }
+                    }
+                }
+                // Without this arm a resize would never be repainted — today it
+                // only is because the draw is unconditional.
+                Event::Resize(..) => dirty = true,
+                _ => {}
+            }
         }
 
         // 2. Polls, nav resume, spinner, preview — after input, by contract.
-        app.poll_cycle();
+        dirty |= app.poll_cycle();
 
-        // 3. Render.
-        terminal.draw(|f| app.render(f))?;
+        // 3. Render, only when something changed (TUI-06).
+        if dirty {
+            terminal.draw(|f| app.render(f))?;
+            dirty = false;
+        }
     }
 }
 
 impl<E: NavigationEngine + Send + Sync + 'static> App<E> {
     /// One poll cycle: drains finished background work, resumes a cap-yielded
-    /// navigation, and recomputes the spinner. Runs AFTER input handling —
-    /// an Escape must be able to cancel a deferred walk before a poll resumes
-    /// it. Extracted from `run_loop` so tests can execute the real ordering
-    /// instead of replicating it.
-    pub(super) fn poll_cycle(&mut self) {
+    /// navigation, expires the transient status, and recomputes the spinner.
+    /// Runs AFTER input handling — an Escape must be able to cancel a deferred
+    /// walk before a poll resumes it. Extracted from `run_loop` so tests can
+    /// execute the real ordering instead of replicating it.
+    ///
+    /// Returns whether anything changed that the next frame would show — the
+    /// dirty-flag's poll-side half (TUI-06). Every step is accumulated with
+    /// `|=`, never `||`: each one mutates and must always run.
+    pub(super) fn poll_cycle(&mut self) -> bool {
         self.engine.drain_walkers();
-        self.poll_expansions();
-        self.poll_pages();
-
-        if self
-            .pending_navigation
-            .as_ref()
-            .is_some_and(|p| p.awaited == AwaitedResource::Continue)
-            && let Some(pending) = self.pending_navigation.take()
-        {
-            self.resume_pending_navigation(pending);
-        }
-
-        self.update_spinner_state();
-        self.maybe_refresh_preview();
+        let mut dirty = self.poll_expansions();
+        dirty |= self.poll_pages();
+        dirty |= self.resume_continue_navigation();
+        dirty |= self.expire_transient_status();
+        dirty |= self.update_spinner_state();
+        dirty |= self.maybe_refresh_preview();
+        dirty |= self.spinner.is_animating();
+        dirty |= self.current_walker_info().is_some();
+        dirty |= self.engine_status_changed();
+        dirty
     }
 }

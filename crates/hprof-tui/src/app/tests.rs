@@ -144,6 +144,12 @@ struct StubEngine {
     cancel_walker_calls: std::sync::Mutex<Vec<u64>>,
     spawn_walker_calls: std::sync::Mutex<Vec<u64>>,
     get_stack_frames_call_count: std::sync::Mutex<usize>,
+    /// Progress reported by `walker_progress`, per collection id. Interior
+    /// mutability so a test can move a walker forward — and back to `None` when
+    /// it finishes — through the `Arc<StubEngine>` the app holds.
+    walker_progress: std::sync::Mutex<HashMap<u64, usize>>,
+    /// Engine-level warnings returned by `warnings()`.
+    warnings: Vec<String>,
 }
 
 impl StubEngine {
@@ -167,6 +173,8 @@ impl StubEngine {
             cancel_walker_calls: std::sync::Mutex::new(Vec::new()),
             spawn_walker_calls: std::sync::Mutex::new(Vec::new()),
             get_stack_frames_call_count: std::sync::Mutex::new(0),
+            walker_progress: std::sync::Mutex::new(HashMap::new()),
+            warnings: Vec::new(),
         }
     }
 
@@ -218,6 +226,23 @@ impl StubEngine {
     /// Number of times `get_stack_frames` has been called (TUI-17).
     fn get_stack_frames_calls(&self) -> usize {
         *self.get_stack_frames_call_count.lock().unwrap()
+    }
+
+    /// Sets (or clears, with `None`) the progress reported for `collection_id`.
+    ///
+    /// Takes `&self`: the app owns the engine behind an `Arc`, so a test drives
+    /// a walk forward — and its `Some → None` completion edge — through this.
+    fn set_walker_progress(&self, collection_id: u64, progress: Option<usize>) {
+        let mut map = self.walker_progress.lock().unwrap();
+        match progress {
+            Some(p) => map.insert(collection_id, p),
+            None => map.remove(&collection_id),
+        };
+    }
+
+    /// Appends an engine warning after construction.
+    fn push_warning(&mut self, msg: &str) {
+        self.warnings.push(msg.to_string());
     }
 }
 
@@ -378,6 +403,14 @@ impl CollectionBrowser for StubEngine {
     fn cancel_walker(&self, collection_id: u64) {
         self.cancel_walker_calls.lock().unwrap().push(collection_id);
     }
+
+    fn walker_progress(&self, collection_id: u64) -> Option<usize> {
+        self.walker_progress
+            .lock()
+            .unwrap()
+            .get(&collection_id)
+            .copied()
+    }
 }
 
 impl EngineMetrics for StubEngine {
@@ -400,7 +433,7 @@ impl EngineMetrics for StubEngine {
         true
     }
     fn warnings(&self) -> &[String] {
-        &[]
+        &self.warnings
     }
 }
 
@@ -5539,5 +5572,144 @@ mod static_section_toggle_tests {
             s.build_items().len(),
             "flat/display alignment when re-collapsed"
         );
+    }
+}
+
+mod dirty_flag {
+    //! Tests for the redraw dirty-flag (TUI-06): `poll_cycle` reports whether
+    //! the next frame would show anything the current one does not. A missing
+    //! `true` freezes the UI, so each test pins one source of change.
+    use super::*;
+
+    /// Thread `main`, one frame with a single expandable `ObjectRef` var (42).
+    fn engine_with_one_expandable_var() -> StubEngine {
+        let mut frame = make_frame(10);
+        frame.has_variables = true;
+        StubEngine::with_threads_and_frames(&["main"], vec![frame])
+            .with_vars(10, vec![make_obj_var(0, 42)])
+            .with_expand(
+                42,
+                Some(vec![FieldInfo {
+                    name: "x".to_string(),
+                    value: FieldValue::Int(42),
+                }]),
+            )
+    }
+
+    /// Enters the stack, expands frame 10, moves onto the `ObjectRef` var and
+    /// presses Enter — the key sequence the expansion tests already use.
+    fn open_thread_and_expand_first_object(app: &mut App<StubEngine>) {
+        app.handle_input(InputEvent::Enter); // → StackFrames
+        app.handle_input(InputEvent::Enter); // expand frame 10
+        app.handle_input(InputEvent::Down); // → OnVar{0,0} (ObjectRef 42)
+        app.handle_input(InputEvent::Enter); // start_object_expansion(42)
+    }
+
+    /// Collection id whose walker the walker-completion test drives.
+    const WALKED_CID: u64 = 888;
+
+    /// App with collection 888 open and its walker reporting progress.
+    fn app_with_walker_in_progress() -> (App<StubEngine>, Arc<ManualSpawner>) {
+        let mut frame = make_frame(10);
+        frame.has_variables = true;
+        let vars = vec![VariableInfo {
+            index: 0,
+            value: VariableValue::ObjectRef {
+                id: WALKED_CID,
+                class_name: "Object[]".to_string(),
+                entry_count: Some(250),
+            },
+        }];
+        let engine =
+            StubEngine::with_threads_and_frames(&["main"], vec![frame]).with_vars(10, vars);
+        let (mut app, spawner) = app_with_manual_spawner(engine);
+        app.handle_input(InputEvent::Enter); // → StackFrames
+        app.handle_input(InputEvent::Enter); // expand frame 10
+        app.handle_input(InputEvent::Down); // → OnVar{0,0} (collection 888)
+        app.handle_input(InputEvent::Enter); // open collection, spawns walker(888)
+        drain(&mut app, &spawner);
+        app.engine.set_walker_progress(WALKED_CID, Some(120));
+        (app, spawner)
+    }
+
+    /// Drops the walker's progress back to `None`, as the engine does on the
+    /// tick its last batch is ingested.
+    fn finish_walker(app: &mut App<StubEngine>) {
+        app.engine.set_walker_progress(WALKED_CID, None);
+    }
+
+    /// Pushes an engine warning after construction. `Arc::get_mut` succeeds
+    /// because no background job holds a clone of the engine at rest.
+    fn push_engine_warning(app: &mut App<StubEngine>, msg: &str) {
+        Arc::get_mut(&mut app.engine)
+            .expect("engine is uniquely owned while no job is in flight")
+            .push_warning(msg);
+    }
+
+    /// An idle tick mutates nothing: no reason to redraw. This is the core of
+    /// TUI-06 — and it is testable without a `TestBackend` since `poll_cycle`
+    /// exists.
+    #[test]
+    fn idle_poll_cycle_reports_nothing_to_redraw() {
+        let (mut app, _spawner) = app_with_manual_spawner(StubEngine::with_threads(&["main"]));
+        app.poll_cycle(); // first tick: may mutate (initial engine status key)
+        assert!(!app.poll_cycle(), "an idle tick must change nothing");
+    }
+
+    /// A landed expansion is a mutation: the frame must be repainted.
+    #[test]
+    fn landed_expansion_makes_poll_cycle_dirty() {
+        let (mut app, spawner) = app_with_manual_spawner(engine_with_one_expandable_var());
+        app.poll_cycle(); // prime the engine status key: only the expansion may dirty
+        open_thread_and_expand_first_object(&mut app);
+        spawner.release_all();
+        assert!(
+            app.poll_cycle(),
+            "an applied expansion must request a redraw"
+        );
+    }
+
+    /// The transient status expires on its own: `expire_transient_status` drops
+    /// it once — a last draw erases the message — then rest is silent again.
+    #[test]
+    fn transient_status_expiry_is_dirty_exactly_once() {
+        let (mut app, _spawner) = app_with_manual_spawner(StubEngine::with_threads(&["main"]));
+        app.poll_cycle(); // prime the engine status key
+        app.set_status("test".to_string());
+        app.ui_status_since = Some(Instant::now() - STATUS_TTL - Duration::from_millis(1));
+        assert!(app.poll_cycle(), "expiry must trigger one last draw");
+        assert!(app.ui_status.is_none(), "the message must be gone");
+        assert!(!app.poll_cycle(), "then rest is silent again");
+    }
+
+    /// R1(a) — the tick a walker finishes must repaint: the "Pre-walking…" line
+    /// disappears and the final memory figure shows, with no input.
+    ///
+    /// Also pins the repaint cadence during the walk: a tick where progress
+    /// stalls must still repaint. The engine status key alone would not do it —
+    /// hence `poll_cycle` keeps `current_walker_info().is_some()` as well.
+    #[test]
+    fn walker_completion_makes_poll_cycle_dirty() {
+        let (mut app, _spawner) = app_with_walker_in_progress();
+        assert!(app.poll_cycle(), "an active walker must repaint each tick");
+        assert!(
+            app.poll_cycle(),
+            "a stalled tick during a walk must still repaint"
+        );
+        finish_walker(&mut app);
+        assert!(
+            app.poll_cycle(),
+            "the Some → None edge of walker_info must request a redraw"
+        );
+    }
+
+    /// R1(b) — an engine warning arriving at rest must show without an input.
+    #[test]
+    fn engine_warning_at_rest_makes_poll_cycle_dirty() {
+        let (mut app, _spawner) = app_with_manual_spawner(StubEngine::with_threads(&["main"]));
+        app.poll_cycle();
+        assert!(!app.poll_cycle(), "at rest");
+        push_engine_warning(&mut app, "degraded");
+        assert!(app.poll_cycle(), "an engine warning must request a redraw");
     }
 }

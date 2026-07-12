@@ -130,6 +130,9 @@ pub struct App<E: NavigationEngine> {
     spinner: Spinner,
     /// Earliest instant the preview may be refreshed after a selection change.
     preview_dirty_since: Option<Instant>,
+    /// Last-seen engine status-bar inputs, for the dirty-flag's engine-edge
+    /// detection (R1).
+    last_status_key: Option<layout::EngineStatusKey>,
     /// Active keyboard layout mapping for configurable key bindings.
     keymap: Keymap,
 }
@@ -191,6 +194,7 @@ impl<E: NavigationEngine> App<E> {
             pending_navigation: None,
             spinner: Spinner::new(),
             preview_dirty_since: None,
+            last_status_key: None,
             keymap,
         }
     }
@@ -202,6 +206,22 @@ impl<E: NavigationEngine> App<E> {
     fn set_status(&mut self, msg: String) {
         self.ui_status = Some(msg);
         self.ui_status_since = Some(Instant::now());
+    }
+
+    /// Drops the transient status once its TTL has elapsed. Returns `true` on
+    /// the tick that clears it — the one draw that erases the message. Without
+    /// this, an expired message would stay on screen: the status line is only
+    /// re-derived on a draw, and a draw only happens when something is dirty.
+    fn expire_transient_status(&mut self) -> bool {
+        if self
+            .ui_status_since
+            .is_some_and(|since| since.elapsed() >= STATUS_TTL)
+        {
+            self.ui_status = None;
+            self.ui_status_since = None;
+            return true;
+        }
+        false
     }
 
     /// Processes one input event and returns the next `AppAction`.

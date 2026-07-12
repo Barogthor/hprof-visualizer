@@ -115,7 +115,6 @@ impl Spinner {
 
     /// Whether the spinner is animating, i.e. the status bar must be repainted
     /// every tick to advance the braille frame.
-    #[allow(dead_code)] // consumer lands in the next task (TUI-02 task 9)
     pub(crate) fn is_animating(&self) -> bool {
         self.state != SpinnerState::Idle
     }
@@ -144,9 +143,16 @@ impl Spinner {
 
 impl<E: NavigationEngine> App<E> {
     /// Recomputes the spinner once per tick, after the polls (`run_loop` step 4).
-    pub(super) fn update_spinner_state(&mut self) {
+    ///
+    /// Returns whether the displayed phase changed. A phase change alters the
+    /// status bar (and the help-bar context), so it is a redraw source; the
+    /// per-frame animation of an unchanged phase is reported separately by
+    /// [`Spinner::is_animating`].
+    pub(super) fn update_spinner_state(&mut self) -> bool {
         let nav_active = self.pending_navigation.is_some();
         let has_loading = self.has_loading_shown_pending();
+        let before = self.spinner.state();
         self.spinner.recompute(nav_active, has_loading);
+        self.spinner.state() != before
     }
 }

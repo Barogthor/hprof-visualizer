@@ -21,11 +21,45 @@ use crate::views::{
     thread_list::SearchableList,
 };
 
+/// Everything the status bar reads from the engine, in one comparable tuple:
+/// warning count, indexing state, indexing ratio, memory (skeleton, cache) and
+/// walker progress. The ratio is rounded to the precision the bar actually
+/// prints (`{:.0}`), which also keeps the tuple `Eq` without comparing floats.
+///
+/// `memory_budget()` is deliberately absent: it is configuration, constant
+/// after load. Add it here if the budget ever becomes hot-resizable.
+pub(super) type EngineStatusKey = (usize, bool, i64, usize, usize, Option<(usize, u64)>);
+
 impl<E: NavigationEngine> App<E> {
+    /// Snapshots the engine-owned status-bar inputs.
+    pub(super) fn engine_status_key(&self) -> EngineStatusKey {
+        (
+            self.engine.warnings().len(),
+            self.engine.is_fully_indexed(),
+            self.engine.indexing_ratio().round() as i64,
+            self.engine.skeleton_bytes(),
+            self.engine.cache_bytes(),
+            self.current_walker_info(),
+        )
+    }
+
+    /// Whether any engine-owned status-bar input changed since the last tick.
+    ///
+    /// The status bar reads the engine directly, so these values move without
+    /// any `App` mutation — the dirty-flag's structural invariant does not
+    /// cover them. This catches the two edges the enumeration would otherwise
+    /// miss: a walker finishing, and a runtime warning arriving at rest (R1).
+    pub(super) fn engine_status_changed(&mut self) -> bool {
+        let key = self.engine_status_key();
+        let changed = self.last_status_key.as_ref() != Some(&key);
+        self.last_status_key = Some(key);
+        changed
+    }
+
     /// Returns walker progress for the first active
     /// walker among currently viewed collections,
     /// or `None` if no walker is active.
-    fn current_walker_info(&self) -> Option<(usize, u64)> {
+    pub(super) fn current_walker_info(&self) -> Option<(usize, u64)> {
         let cc_map = self
             .stack_state
             .as_ref()?
