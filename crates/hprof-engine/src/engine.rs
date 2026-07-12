@@ -23,11 +23,10 @@ pub enum ThreadState {
 pub struct ThreadInfo {
     /// The serial number assigned to this thread in the `START_THREAD` record.
     pub thread_serial: u32,
-    /// Thread name resolved from structural strings, or `"<unknown:{id}>"` if
-    /// the string record is missing.
+    /// Thread name resolved from the thread's structural strings, or the
+    /// `Thread-{thread_serial}` fallback when no name is cached for it.
     pub name: String,
-    /// Execution state. `Unknown` until Story 3.4 resolves it via object
-    /// resolution.
+    /// Execution state, or `Unknown` when it cannot be resolved.
     pub state: ThreadState,
 }
 
