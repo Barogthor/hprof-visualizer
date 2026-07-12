@@ -180,6 +180,31 @@ mod tests {
     }
 
     #[test]
+    fn merge_back_honours_a_cleared_walk_and_invalidates() {
+        // MAJ-3: pagination checks out a clone, finds corrupt metadata, clears it,
+        // and merges back. The stale cached checkpoints must be dropped — not
+        // resurrected by the keep-longer merge.
+        let (cache, _counter) = cache_with_budget(1_000_000);
+        let mut work = cache.checkout(0x100);
+        for i in 0..3 {
+            work.record(i * crate::pagination::SKIP_INTERVAL, cp(i as u64));
+        }
+        cache.merge_back(0x100, work);
+
+        let mut cleared = cache.checkout(0x100);
+        cleared.clear();
+        cache.merge_back(0x100, cleared);
+
+        let after = cache.checkout(0x100);
+        assert!(
+            after
+                .nearest_before(crate::pagination::SKIP_INTERVAL * 5)
+                .is_none(),
+            "a cleared walk must invalidate the cached checkpoints"
+        );
+    }
+
+    #[test]
     fn apply_checkpoints_and_mark_complete() {
         let (cache, _counter) = cache_with_budget(1_000_000);
         cache.apply_checkpoints(0x100, &[(0, cp(1)), (100, cp(2))]);

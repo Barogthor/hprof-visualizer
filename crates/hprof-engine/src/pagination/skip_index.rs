@@ -37,6 +37,10 @@ pub(crate) struct SkipIndex {
     checkpoints: Vec<SkipCheckpoint>,
     /// True if the full collection has been traversed.
     complete: bool,
+    /// Set by [`Self::clear`] to flag that this walk deliberately invalidated its
+    /// checkpoints (corrupt metadata). Consumed by [`Self::merge_from`], which
+    /// then replaces the cached list wholesale instead of keeping the longer one.
+    cleared: bool,
 }
 
 impl SkipIndex {
@@ -47,6 +51,7 @@ impl SkipIndex {
             interval,
             checkpoints: Vec::new(),
             complete: false,
+            cleared: false,
         }
     }
 
@@ -93,23 +98,36 @@ impl SkipIndex {
         self.complete
     }
 
-    /// Drops every checkpoint and clears the complete flag.
+    /// Drops every checkpoint, clears the complete flag, and marks the index
+    /// `cleared` so a subsequent [`Self::merge_from`] replaces the cached entry.
     ///
-    /// Used when a resume finds corrupt metadata (a cycle) and the extractor must
-    /// re-walk from the head with no stale checkpoint to seek to.
+    /// Used when a resume finds corrupt metadata (a cycle) or a checkpoint seek
+    /// fails, and the extractor must re-walk from the head with no stale
+    /// checkpoint to seek to.
     pub(crate) fn clear(&mut self) {
         self.checkpoints.clear();
         self.complete = false;
+        self.cleared = true;
     }
 
-    /// Merges `other` into `self`, keeping whichever checkpoint list is longer
-    /// (both are prefixes of the same deterministic sequence) and ORing the
-    /// complete flag. Used to reconcile a walked clone with the cached entry.
+    /// Merges `other` into `self`.
+    ///
+    /// When `other` was [`cleared`](Self::clear), it invalidated its checkpoints
+    /// on purpose (corrupt metadata / failed seek), so `self` is replaced
+    /// wholesale — including any fresh checkpoints the post-clear re-walk
+    /// recorded, and the dropped complete flag. Otherwise both are prefixes of
+    /// the same deterministic sequence, so the longer list wins and the complete
+    /// flag ORs (a concurrent shorter walk cannot shrink the cached entry).
     pub(crate) fn merge_from(&mut self, other: SkipIndex) {
-        if other.checkpoints.len() > self.checkpoints.len() {
+        if other.cleared {
             self.checkpoints = other.checkpoints;
+            self.complete = other.complete;
+        } else {
+            if other.checkpoints.len() > self.checkpoints.len() {
+                self.checkpoints = other.checkpoints;
+            }
+            self.complete |= other.complete;
         }
-        self.complete |= other.complete;
     }
 }
 
@@ -247,6 +265,31 @@ mod tests {
         c.record(0, SkipCheckpoint::LinkedListNode { node_id: 9 });
         a.merge_from(c);
         assert_eq!(a.nearest_before(4).map(|(i, _)| i), Some(3));
+    }
+
+    #[test]
+    fn merge_from_a_cleared_other_replaces_even_when_shorter() {
+        // MAJ-3: a walk that explicitly cleared its checkpoints (corrupt metadata)
+        // must invalidate the cached list, not lose to keep-longer.
+        let mut cached = SkipIndex::new(3);
+        cached.record(0, SkipCheckpoint::LinkedListNode { node_id: 1 });
+        cached.record(3, SkipCheckpoint::LinkedListNode { node_id: 2 });
+        cached.mark_complete();
+
+        let mut cleared = SkipIndex::new(3);
+        cleared.record(0, SkipCheckpoint::LinkedListNode { node_id: 9 });
+        cleared.clear();
+
+        cached.merge_from(cleared);
+
+        assert!(
+            cached.nearest_before(6).is_none(),
+            "a cleared walk must wipe the stale checkpoints"
+        );
+        assert!(
+            !cached.is_complete(),
+            "the stale complete flag must drop too"
+        );
     }
 
     #[test]
