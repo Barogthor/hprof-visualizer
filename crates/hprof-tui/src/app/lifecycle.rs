@@ -77,7 +77,7 @@ fn run_loop<E: NavigationEngine + Send + Sync + 'static>(
     let mut app = App::new(engine, filename, keymap);
 
     loop {
-        // 1. Input handling — Escape clears pending nav before polls can resume.
+        // 1. Input — Escape clears pending nav before polls can resume.
         if event::poll(Duration::from_millis(16))?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
@@ -87,28 +87,35 @@ fn run_loop<E: NavigationEngine + Send + Sync + 'static>(
             return Ok(());
         }
 
-        // 2. Polls — must run after input so Escape can cancel before resume.
-        app.engine.drain_walkers();
-        app.poll_expansions();
-        app.poll_pages();
+        // 2. Polls, nav resume, spinner, preview — after input, by contract.
+        app.poll_cycle();
 
-        // 3. Resume cap-yielded navigation (AwaitedResource::Continue).
-        if app
+        // 3. Render.
+        terminal.draw(|f| app.render(f))?;
+    }
+}
+
+impl<E: NavigationEngine + Send + Sync + 'static> App<E> {
+    /// One poll cycle: drains finished background work, resumes a cap-yielded
+    /// navigation, and recomputes the spinner. Runs AFTER input handling —
+    /// an Escape must be able to cancel a deferred walk before a poll resumes
+    /// it. Extracted from `run_loop` so tests can execute the real ordering
+    /// instead of replicating it.
+    pub(super) fn poll_cycle(&mut self) {
+        self.engine.drain_walkers();
+        self.poll_expansions();
+        self.poll_pages();
+
+        if self
             .pending_navigation
             .as_ref()
             .is_some_and(|p| p.awaited == AwaitedResource::Continue)
-            && let Some(pending) = app.pending_navigation.take()
+            && let Some(pending) = self.pending_navigation.take()
         {
-            app.resume_pending_navigation(pending);
+            self.resume_pending_navigation(pending);
         }
 
-        // 4. Recompute consolidated spinner state once per tick.
-        app.update_spinner_state();
-
-        // Debounced synchronous preview refresh (TUI-17).
-        app.maybe_refresh_preview();
-
-        // 5. Render.
-        terminal.draw(|f| app.render(f))?;
+        self.update_spinner_state();
+        self.maybe_refresh_preview();
     }
 }

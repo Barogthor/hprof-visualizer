@@ -466,30 +466,14 @@ fn app_with_manual_spawner(engine: StubEngine) -> (App<StubEngine>, Arc<ManualSp
     (app, spawner)
 }
 
-/// Deterministically drains all queued jobs and grafts every result,
-/// mirroring the `run_loop` poll sequence: release everything, poll pages
-/// and expansions, resume a `Continue`-suspended navigation, recompute the
-/// spinner, repeat until everything settles. Bounded by an iteration counter
-/// so a fixed-point bug fails loudly instead of hanging (R1, R4).
+/// Deterministically drains all queued jobs and grafts every result by running
+/// the REAL `poll_cycle` — the same ordering production uses, instead of a
+/// hand-replicated one. Bounded by an iteration counter so a fixed-point bug
+/// fails loudly instead of hanging (R1, R4).
 fn drain(app: &mut App<StubEngine>, spawner: &ManualSpawner) {
     for _ in 0..1000 {
         spawner.release_all();
-        app.poll_pages();
-        app.poll_expansions();
-        // Mirror run_loop phase 3: a walk suspended at the 10-step cap
-        // (`AwaitedResource::Continue`) has no queued job and no pending
-        // entry — it must be resumed explicitly or it never advances.
-        if app
-            .pending_navigation
-            .as_ref()
-            .is_some_and(|p| p.awaited == AwaitedResource::Continue)
-            && let Some(pending) = app.pending_navigation.take()
-        {
-            app.resume_pending_navigation(pending);
-        }
-        // Mirror run_loop phase 4: the spinner is recomputed once per tick,
-        // after the polls — `recompute` is the sole writer of `spinner.state`.
-        app.update_spinner_state();
+        app.poll_cycle();
         if spawner.queued_len() == 0
             && app.async_ops.pending_pages.is_empty()
             && app.async_ops.pending_expansions.is_empty()
@@ -4699,8 +4683,7 @@ mod async_navigation {
         );
 
         // A poll arriving after the cancel must NOT resume navigation.
-        app.poll_expansions();
-        app.poll_pages();
+        app.poll_cycle();
         assert!(
             app.pending_navigation.is_none(),
             "a post-cancel poll must not resurrect the walk",
