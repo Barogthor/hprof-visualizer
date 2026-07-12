@@ -125,8 +125,9 @@ pub struct App<E: NavigationEngine> {
     /// In-progress go-to-pin navigation state (async walk deferred).
     pending_navigation: Option<PendingNavigation>,
     /// Consolidated status-bar spinner. State and timer are written only by
-    /// `update_spinner_state` (once per tick) and by the Escape nav-cancel arm
-    /// via `Spinner::clear`; `render` advances the animation frame.
+    /// `update_spinner_state` (once per tick) and by the two nav-cancel sites
+    /// via `Spinner::clear` (Escape, thread switch); `render` advances the
+    /// animation frame.
     spinner: Spinner,
     /// Earliest instant the preview may be refreshed after a selection change.
     preview_dirty_since: Option<Instant>,

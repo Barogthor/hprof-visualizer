@@ -521,6 +521,50 @@ fn drain(app: &mut App<StubEngine>, spawner: &ManualSpawner) {
     panic!("drain: no fixed point after 1000 iterations — a job keeps enqueuing work");
 }
 
+/// Backdates every in-flight expansion and page past
+/// [`EXPANSION_LOADING_THRESHOLD`], so the next poll marks its node `Loading`
+/// without a sleep.
+fn cross_loading_threshold(app: &mut App<StubEngine>) {
+    let past = std::time::Instant::now()
+        - EXPANSION_LOADING_THRESHOLD
+        - std::time::Duration::from_millis(10);
+    for pe in app.async_ops.pending_expansions.values_mut() {
+        pe.started = past;
+    }
+    for pp in app.async_ops.pending_pages.values_mut() {
+        pp.started = past;
+    }
+}
+
+fn make_coll_entry_favorite_item(
+    thread_name: &str,
+    frame_id: u64,
+    var_idx: usize,
+    collection_id: u64,
+    entry_index: usize,
+) -> crate::favorites::PinnedItem {
+    crate::favorites::PinnedItem {
+        thread_name: thread_name.to_string(),
+        frame_label: "Thread.run()".to_string(),
+        item_label: "var[0][i]".to_string(),
+        snapshot: crate::favorites::PinnedSnapshot::Primitive {
+            value_label: "42".to_string(),
+        },
+        local_collapsed: HashSet::new(),
+        hidden_fields: HashSet::new(),
+        show_hidden: false,
+        key: make_pin_key_coll_entry(
+            1,
+            thread_name,
+            frame_id,
+            var_idx,
+            &[],
+            collection_id,
+            entry_index,
+        ),
+    }
+}
+
 fn make_field_favorite_item(
     thread_name: &str,
     frame_id: u64,
@@ -826,13 +870,13 @@ mod thread_navigation {
 
             assert_ne!(
                 after_down, after_home,
-                "Down bouge (search={search_active})"
+                "Down moves (search={search_active})"
             );
-            assert_ne!(after_end, after_home, "End bouge (search={search_active})");
+            assert_ne!(after_end, after_home, "End moves (search={search_active})");
             assert_eq!(
                 after_home,
                 Some(1),
-                "Home revient au premier thread (search={search_active})"
+                "Home returns to the first thread (search={search_active})"
             );
         }
     }
@@ -4725,6 +4769,215 @@ mod async_navigation {
         assert!(
             app.pending_navigation.is_none(),
             "a post-cancel poll must not resurrect the walk",
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Branch review MAJ-1→3 — cancelling a deferred go-to-pin walk must undo
+    // *everything* the defer put in place: the pending entry, the phase it set
+    // on the node, the walker and chunk placeholder it spawned, and
+    // `pending_navigation` itself. Dropping only the pending entry leaves a
+    // frozen `Loading` node, an orphan walker, or a permanent spinner.
+    // -------------------------------------------------------------------------
+
+    /// MAJ-1: past the 200 ms threshold the poll marks the awaited node
+    /// `Loading`. Escape must take it back to `Collapsed` — nothing else ever
+    /// will (no pending entry can deliver, and `command_for` returns `None`
+    /// for Expand/Toggle on `Loading`), so the node would be stuck and
+    /// unexpandable.
+    #[test]
+    fn escape_during_nav_resets_the_awaited_objects_loading_phase() {
+        let frames = vec![make_frame(10)];
+        let vars = vec![make_obj_var(0, 42)];
+        let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
+        let (mut app, _spawner) = app_with_manual_spawner(engine);
+        app.pinned
+            .push(make_field_favorite_item("main", 10, 0, vec![1]));
+        app.sync_favorites_selection();
+        app.focus = Focus::Favorites;
+
+        app.handle_input(InputEvent::NavigateToSource);
+        let path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
+
+        // The expansion outlives the spinner threshold: the node goes Loading.
+        cross_loading_threshold(&mut app);
+        app.poll_expansions();
+        assert_eq!(
+            app.stack_state
+                .as_ref()
+                .unwrap()
+                .expansion_state_for_path(&path),
+            ExpansionPhase::Loading,
+            "precondition: the awaited node is showing the loading indicator"
+        );
+
+        app.focus = Focus::StackFrames;
+        app.handle_input(InputEvent::Escape);
+
+        assert!(app.async_ops.pending_expansions.is_empty());
+        assert_eq!(
+            app.stack_state
+                .as_ref()
+                .unwrap()
+                .expansion_state_for_path(&path),
+            ExpansionPhase::Collapsed,
+            "cancelling must clear the phase the defer set, not just the \
+             pending entry — otherwise the node stays 'Loading...' forever"
+        );
+    }
+
+    /// MAJ-2: the walk itself opened the collection (placeholder chunk map +
+    /// walker). Escape must tear that down, or the walker keeps iterating the
+    /// collection the user just gave up on — holding an engine slot and forcing
+    /// a redraw every tick.
+    #[test]
+    fn escape_during_nav_on_collection_cancels_the_walker_it_spawned() {
+        let frames = vec![make_frame(10)];
+        let vars = vec![make_obj_var(0, 77)];
+        let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
+        let (mut app, _spawner) = app_with_manual_spawner(engine);
+        app.pinned
+            .push(make_coll_entry_favorite_item("main", 10, 0, 77, 0));
+        app.sync_favorites_selection();
+        app.focus = Focus::Favorites;
+
+        app.handle_input(InputEvent::NavigateToSource);
+        assert_eq!(
+            app.pending_navigation.as_ref().unwrap().awaited,
+            AwaitedResource::CollectionPage(77),
+            "precondition: the walk deferred on the collection's first page"
+        );
+        assert_eq!(
+            app.engine.spawn_walker_calls(),
+            vec![77],
+            "precondition: the walk opened the collection itself"
+        );
+
+        app.focus = Focus::StackFrames;
+        app.handle_input(InputEvent::Escape);
+
+        let collection_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
+        let ss = app.stack_state.as_ref().unwrap();
+        assert!(app.async_ops.pending_pages.is_empty());
+        assert_eq!(
+            app.engine.cancel_walker_calls(),
+            vec![77],
+            "the walker the walk spawned must be cancelled"
+        );
+        assert!(
+            !ss.expansion.collection_chunks.contains_key(&77),
+            "the placeholder chunk map must go with it — it keeps the \
+             collection node rendering as an open, empty node"
+        );
+        assert_eq!(
+            ss.expansion_state_for_path(&collection_path),
+            ExpansionPhase::Collapsed,
+            "the phase the walk set on the collection node must be undone"
+        );
+    }
+
+    /// MAJ-2, the other half: when the collection was already open (the user
+    /// expanded it, and its walker is the user's), cancelling the walk must
+    /// leave it alone — and only take back the chunk *it* put in `Loading`.
+    #[test]
+    fn escape_during_nav_keeps_a_preexisting_collection_and_resets_its_chunk() {
+        let frames = vec![make_frame(10)];
+        let vars = vec![make_obj_var(0, 888)];
+        let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
+        let (mut app, spawner) = app_with_manual_spawner(engine);
+        app.handle_input(InputEvent::Enter); // open the stack for thread 1
+
+        // The user expands collection 888 (250 entries): eager page 0..100.
+        let collection_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
+        app.start_collection(888, 250, collection_path, JobPriority::Interactive);
+        spawner.release_all();
+        app.poll_pages();
+
+        // Now navigate to entry 150 — in the second chunk, not yet loaded.
+        app.pinned
+            .push(make_coll_entry_favorite_item("main", 10, 0, 888, 150));
+        app.sync_favorites_selection();
+        app.focus = Focus::Favorites;
+        app.handle_input(InputEvent::NavigateToSource);
+        assert_eq!(
+            app.pending_navigation.as_ref().unwrap().awaited,
+            AwaitedResource::CollectionPage(888),
+            "precondition: the walk deferred on the chunk holding entry 150"
+        );
+        cross_loading_threshold(&mut app);
+        app.poll_pages();
+        assert!(
+            matches!(
+                app.stack_state
+                    .as_ref()
+                    .unwrap()
+                    .expansion
+                    .collection_chunks[&888]
+                    .chunk_pages
+                    .get(&100),
+                Some(ChunkState::Loading)
+            ),
+            "precondition: the awaited chunk shows the loading indicator"
+        );
+
+        app.focus = Focus::StackFrames;
+        app.handle_input(InputEvent::Escape);
+
+        let ss = app.stack_state.as_ref().unwrap();
+        let cc = &ss.expansion.collection_chunks[&888];
+        assert!(
+            app.engine.cancel_walker_calls().is_empty(),
+            "the walker belongs to the user's own expansion — cancelling the \
+             *walk* must not cancel it"
+        );
+        assert!(
+            cc.eager_page.is_some(),
+            "the pages the user already loaded must survive"
+        );
+        assert!(
+            matches!(cc.chunk_pages.get(&100), Some(ChunkState::Collapsed)),
+            "the chunk the walk put in Loading must fall back to Collapsed — \
+             no pending page will ever fill it now"
+        );
+    }
+
+    /// MAJ-3: the awaited resource can no longer deliver once the thread's
+    /// in-flight work is dropped, so a surviving `pending_navigation` pins the
+    /// spinner to "Navigating to pin" forever (and `is_animating` forces a
+    /// redraw every tick).
+    #[test]
+    fn thread_switch_during_nav_clears_pending_navigation() {
+        let frames = vec![make_frame(10)];
+        let vars = vec![make_obj_var(0, 42)];
+        let engine =
+            StubEngine::with_threads_and_frames(&["main", "worker"], frames).with_vars(10, vars);
+        let (mut app, _spawner) = app_with_manual_spawner(engine);
+        app.pinned
+            .push(make_field_favorite_item("main", 10, 0, vec![1]));
+        app.sync_favorites_selection();
+        app.focus = Focus::Favorites;
+
+        app.handle_input(InputEvent::NavigateToSource);
+        assert!(
+            app.pending_navigation.is_some(),
+            "precondition: nav deferred"
+        );
+        app.update_spinner_state();
+        assert_eq!(app.spinner.state(), SpinnerState::NavigatingToPin);
+
+        // The user gives up waiting and opens another thread.
+        app.open_stack_for_selected_thread(2);
+
+        assert!(
+            app.pending_navigation.is_none(),
+            "the walk's awaited resource was just dropped with the thread's \
+             in-flight work — the walk can never resume"
+        );
+        app.update_spinner_state();
+        assert_eq!(
+            app.spinner.state(),
+            SpinnerState::Idle,
+            "an abandoned walk must not leave the spinner running"
         );
     }
 }

@@ -44,6 +44,15 @@ impl<E: NavigationEngine> App<E> {
         // prevent stale results from polluting the new state.
         self.async_ops.pending_expansions.clear();
         self.async_ops.pending_pages.clear();
+        // A go-to-pin walk deferred on one of those ops can never resume — its
+        // receiver was just dropped. Left alive it would pin the spinner to
+        // "Navigating to pin" for the rest of the session; cleared here, it is
+        // the same explicit cancellation as Escape, so the spinner goes with it
+        // rather than lingering for its minimum-display window. Safe against
+        // the walk's own thread switch: `navigate_walk` calls this *before* any
+        // step can defer.
+        self.pending_navigation = None;
+        self.spinner.clear();
         let frames = self.engine.get_stack_frames(serial);
         let mut stack_state = StackState::new(frames);
         stack_state.set_visible_height(0);

@@ -11,13 +11,15 @@ use std::collections::HashSet;
 
 use hprof_engine::NavigationEngine;
 
-use super::pin_navigation::AwaitedResource;
+use super::pin_navigation::{AwaitedResource, PendingNavigation};
 use super::spawner::JobPriority;
 use super::{App, AppAction, Focus};
 use crate::favorites::snapshot_from_cursor;
 use crate::input::InputEvent;
 use crate::messages;
-use crate::views::stack_view::{ChunkState, ExpandTarget, PathSegment, RenderCursor, ThreadId};
+use crate::views::stack_view::{
+    ChunkState, ExpandTarget, NavigationPath, PathSegment, RenderCursor, ThreadId,
+};
 
 use super::cursor_command::{Intent, NodeCommand, classify_cursor, command_for};
 
@@ -115,16 +117,13 @@ impl<E: NavigationEngine> App<E> {
     fn on_stack_escape(&mut self) -> AppAction {
         // Priority: cancel any in-progress go-to-pin navigation (AC6).
         if let Some(nav) = self.pending_navigation.take() {
-            // Remove the awaited async op so its result
-            // is discarded (the node won't expand).
+            // Undo everything the deferring step put in place, not just the
+            // pending entry: the phase it wrote, and the walker and chunk
+            // placeholder it may have spawned.
             match nav.awaited {
-                AwaitedResource::ObjectExpansion(oid) => {
-                    self.async_ops
-                        .pending_expansions
-                        .retain(|_, pe| pe.object_id != oid);
-                }
+                AwaitedResource::ObjectExpansion(oid) => self.cancel_awaited_expansion(oid),
                 AwaitedResource::CollectionPage(cid) => {
-                    self.async_ops.pending_pages.retain(|&(id, _), _| id != cid);
+                    self.cancel_awaited_collection_page(cid, &nav);
                 }
                 AwaitedResource::Continue => {}
             }
@@ -169,6 +168,79 @@ impl<E: NavigationEngine> App<E> {
         self.focus = Focus::ThreadList;
         self.refresh_preview_stack();
         AppAction::Continue
+    }
+
+    /// Cancels the object expansion a deferred go-to-pin walk was waiting on:
+    /// drops every pending entry for `oid` and clears the phase each one set.
+    ///
+    /// Clearing the phase is the load-bearing half. Past the loading threshold
+    /// the poll writes `Loading` on the path, and nothing else would ever take
+    /// it back — no pending entry is left to deliver, and `command_for` answers
+    /// `None` to Expand and Toggle on a `Loading` node, so it would render
+    /// "~ Loading..." forever and refuse to open.
+    fn cancel_awaited_expansion(&mut self, oid: u64) {
+        let paths: Vec<NavigationPath> = self
+            .async_ops
+            .pending_expansions
+            .iter()
+            .filter(|(_, pe)| pe.object_id == oid)
+            .map(|(path, _)| path.clone())
+            .collect();
+        self.async_ops
+            .pending_expansions
+            .retain(|_, pe| pe.object_id != oid);
+        if let Some(s) = &mut self.stack_state {
+            for path in &paths {
+                s.cancel_expansion(path);
+            }
+        }
+    }
+
+    /// Cancels the collection page a deferred go-to-pin walk was waiting on.
+    ///
+    /// What the walk owns depends on whether it opened the collection itself.
+    /// `ensure_collection_initialized_async` seeds a `total_count == 0`
+    /// placeholder chunk map and spawns the walker when the collection was
+    /// closed — that pair is the walk's, and both go, along with the
+    /// `Expanded` phase `step_collection_entry` wrote on the node. A populated
+    /// chunk map predates the walk (the user expanded the collection), so it
+    /// and its walker stay; only the chunk this walk left in `Loading` falls
+    /// back to `Collapsed`, since no pending page will fill it now.
+    fn cancel_awaited_collection_page(&mut self, cid: u64, nav: &PendingNavigation) {
+        let cancelled_offsets: Vec<usize> = self
+            .async_ops
+            .pending_pages
+            .keys()
+            .filter(|(id, _)| *id == cid)
+            .map(|(_, offset)| *offset)
+            .collect();
+        self.async_ops.pending_pages.retain(|&(id, _), _| id != cid);
+
+        let opened_by_walk = self.stack_state.as_ref().is_some_and(|s| {
+            s.expansion
+                .collection_chunks
+                .get(&cid)
+                .is_some_and(|cc| cc.total_count == 0)
+        });
+        if opened_by_walk {
+            self.engine.cancel_walker(cid);
+        }
+        let node_path = deferred_node_path(nav);
+        let Some(s) = &mut self.stack_state else {
+            return;
+        };
+        if opened_by_walk {
+            s.expansion.remove_collection_chunk(cid);
+            s.expansion.collapse_at_path(&node_path);
+            return;
+        }
+        if let Some(cc) = s.expansion.collection_chunks.get_mut(&cid) {
+            for offset in cancelled_offsets {
+                if matches!(cc.chunk_pages.get(&offset), Some(ChunkState::Loading)) {
+                    cc.chunk_pages.insert(offset, ChunkState::Collapsed);
+                }
+            }
+        }
     }
 
     /// Handles cursor navigation (`Up`/`Down`/paging) and viewport camera
@@ -346,4 +418,17 @@ impl<E: NavigationEngine> App<E> {
             }
         }
     }
+}
+
+/// The path of the node a walk suspended on — the one whose phase the
+/// deferring step wrote.
+///
+/// `remaining_path` is by construction a suffix of `original_path`, so the
+/// already-resolved prefix is what is left when it is cut off. Same
+/// reconstruction as [`App::resume_pending_navigation`], which is what makes
+/// the cancel land on exactly the node the resume would have continued from.
+fn deferred_node_path(nav: &PendingNavigation) -> NavigationPath {
+    let segments = nav.original_path.segments();
+    let resolved = segments.len().saturating_sub(nav.remaining_path.len());
+    NavigationPath::from_segments(segments[..resolved].to_vec())
 }
