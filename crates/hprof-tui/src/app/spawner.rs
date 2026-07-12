@@ -8,6 +8,7 @@
 //! job completes and its result is discarded (its receiver is already gone).
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -251,7 +252,17 @@ fn worker_loop(shared: &PoolShared) {
         };
         let is_batch = job.priority == JobPriority::Batch;
         if !job.cancelled.load(Ordering::SeqCst) {
-            (job.run)();
+            // A panicking engine call (a pathological dump reaching
+            // `expand_object`/`get_page`) must cost this job, not this worker:
+            // the pool is fixed-size and never rebuilt, so an escaping panic
+            // would shrink capacity for the rest of the session — and skip the
+            // `finish_batch` below, shrinking the batch cap on top. The user
+            // still learns of the failure through the existing path: the job's
+            // result channel is dropped with the closure, so the poll reads
+            // `Disconnected` and marks the node failed.
+            if catch_unwind(AssertUnwindSafe(job.run)).is_err() {
+                dbg_log!("worker: job panicked; worker retained, result channel dropped");
+            }
         }
         if is_batch {
             let mut queue = shared.queue.lock().unwrap();
@@ -413,6 +424,48 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("pool must run the job within the failure bound");
         assert_eq!(got, 7);
+    }
+
+    /// A panicking engine call must not cost the pool a worker. The pool is
+    /// fixed-size and never rebuilt, so an unguarded panic would shrink capacity
+    /// permanently — and, for a batch job, leak its `batch_running` slot, which
+    /// shrinks the batch cap on top. Eight panicking batch jobs (twice the pool,
+    /// more than twice the batch cap) exercise both damages: if either happened,
+    /// the ninth job would never run.
+    #[test]
+    fn thread_pool_survives_panicking_jobs_without_leaking_batch_slots() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let spawner = ThreadPoolSpawner::new();
+        // Silence the default hook: these panics are the fixture, not a failure.
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let panickers: Vec<JobHandle> = (0..8)
+            .map(|_| {
+                spawner.spawn(
+                    Box::new(|| panic!("engine blew up on a pathological dump")),
+                    JobPriority::Batch,
+                )
+            })
+            .collect();
+
+        let (tx, rx) = mpsc::channel();
+        let _survivor = spawner.spawn(
+            Box::new(move || {
+                let _ = tx.send(7u32);
+            }),
+            JobPriority::Batch,
+        );
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        std::panic::set_hook(previous_hook);
+        drop(panickers);
+
+        assert_eq!(
+            got,
+            Ok(7),
+            "a job submitted after eight panics must still run: the workers \
+             survive the panics and the batch slots are freed"
+        );
     }
 
     #[test]
