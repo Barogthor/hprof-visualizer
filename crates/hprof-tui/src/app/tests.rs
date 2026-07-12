@@ -1026,7 +1026,7 @@ mod object_expansion {
         app.handle_input(InputEvent::Enter); // → StackFrames, OnFrame(0)
         app.handle_input(InputEvent::Enter); // expand frame 10
         app.handle_input(InputEvent::Down); // → OnVar{0,0} (ObjectRef 42)
-        app.handle_input(InputEvent::Enter); // start_object_expansion(42), loading indicator is NOT shown yet.
+        app.handle_input(InputEvent::Enter); // start_object_expansion(42), no loading yet.
         assert!(
             app.async_ops
                 .pending_expansions
@@ -1089,8 +1089,8 @@ mod object_expansion {
         );
         // Navigate down to the "child" field (index 1 in flat list: field_path=[1])
         app.handle_input(InputEvent::Down); // → OnObjectField{0,0,[0]} (field "x")
-        app.handle_input(InputEvent::Down); // → OnObjectField{0,0,[1]} (field "child" = ObjectRef 999)
-        app.handle_input(InputEvent::Enter); // start nested expansion of 999; loading not shown before threshold.
+        app.handle_input(InputEvent::Down); // → OnObjectField{0,0,[1]} (field "child" = ObjRef 999)
+        app.handle_input(InputEvent::Enter); // start nested expansion of 999, no loading yet.
         assert!(
             app.async_ops
                 .pending_expansions
@@ -1595,7 +1595,8 @@ mod object_expansion {
 
 mod collection_paging {
     //! Tests for collection and array pagination: chunk layout, page loading, loading
-    //! indicator, Esc, Left/Right in collection entries, ObjectRef expansion, and nested collections.
+    //! indicator, Esc, Left/Right in collection entries, ObjectRef expansion, nested
+    //! collections.
     use super::*;
 
     fn make_var_collection_app(ec: u64) -> (App<StubEngine>, Arc<ManualSpawner>) {
@@ -2286,7 +2287,7 @@ mod collection_paging {
         app.handle_input(InputEvent::Enter); // open collection 889
         drain(&mut app, &spawner);
 
-        app.handle_input(InputEvent::Down); // -> OnCollectionEntry{collection_id:889, entry_index:0}
+        app.handle_input(InputEvent::Down); // -> OnCollectionEntry{collection_id:889, entry:0}
         app.handle_input(InputEvent::Enter); // expand entry object id=700
         drain(&mut app, &spawner);
 
@@ -2335,7 +2336,7 @@ mod collection_paging {
         app.handle_input(InputEvent::Enter); // open collection 890
         drain(&mut app, &spawner);
 
-        app.handle_input(InputEvent::Down); // -> entry 0 of collection 890 (value is Object[] id=888)
+        app.handle_input(InputEvent::Down); // -> entry 0 of collection 890 (value is Object[888])
         {
             let ss = app.stack_state.as_ref().unwrap();
             assert!(
@@ -2403,7 +2404,7 @@ mod collection_paging {
         app.handle_input(InputEvent::Enter); // open collection 889
         drain(&mut app, &spawner);
 
-        app.handle_input(InputEvent::Down); // -> OnCollectionEntry{collection_id:889, entry_index:0}
+        app.handle_input(InputEvent::Down); // -> OnCollectionEntry{collection_id:889, entry:0}
         app.handle_input(InputEvent::Enter); // expand entry object id=700
         drain(&mut app, &spawner);
 
@@ -3099,8 +3100,8 @@ mod status_line_priority {
 
 mod favorites {
     //! Tests for the favorites panel: toggle visibility/focus, help overlay, navigate-to-source
-    //! (exact thread, field, collection entry, stale path, nested entries, duplicate name resolution),
-    //! and snapshot page-limit enforcement.
+    //! (exact thread, field, collection entry, stale path, nested entries, duplicate name
+    //! resolution), and snapshot page-limit enforcement.
     use super::*;
 
     #[test]

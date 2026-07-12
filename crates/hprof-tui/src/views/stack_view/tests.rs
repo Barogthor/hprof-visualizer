@@ -176,7 +176,6 @@ fn rc_chunk_section(
     RenderCursor::ChunkSection(path, ChunkOffset(chunk_offset))
 }
 
-#[allow(dead_code)]
 fn rc_static_obj_field(
     frame_id: u64,
     var_idx: usize,
@@ -195,7 +194,6 @@ fn rc_static_obj_field(
     RenderCursor::At(b.build())
 }
 
-#[allow(dead_code)]
 fn rc_coll_entry_static_field(
     frame_id: u64,
     var_idx: usize,
@@ -216,7 +214,7 @@ fn rc_coll_entry_static_field(
     RenderCursor::At(b.static_field(StaticFieldIdx(static_idx)).build())
 }
 
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn rc_coll_entry_static_obj_field(
     frame_id: u64,
     var_idx: usize,
@@ -951,9 +949,14 @@ mod flat_items_tests {
         state.move_down(); // → Var
         state.move_down(); // → ObjField[0]
         state.move_down(); // → CollEntry{0}
+        let RenderCursor::At(p) = state.cursor() else {
+            panic!("expected RenderCursor::At, got {:?}", state.cursor());
+        };
         assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::CollectionEntry(_, EntryIdx(0))))),
+            matches!(
+                p.segments().last(),
+                Some(PathSegment::CollectionEntry(_, EntryIdx(0)))
+            ),
             "expected CollectionEntry, got {:?}",
             state.cursor()
         );
@@ -3197,33 +3200,26 @@ mod static_fields_rendering_tests {
         state.move_down(); // items field -> entry[0]
         state.move_down(); // entry[0] -> entry obj field[0]
         // Should be on coll_entry_field: field[0] within entry[0] of coll 0xC10
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if p.segments().iter().any(|s| matches!(s, PathSegment::CollectionEntry(CollectionId(0xC10), EntryIdx(0))))
-                && matches!(p.segments().last(), Some(PathSegment::Field(FieldIdx(0))))),
-            "cursor must be on entry obj field[0], got: {:?}",
-            state.cursor()
+        assert_eq!(
+            state.cursor(),
+            &rc_coll_entry_field(10, 0, &[0], 0xC10, 0, &[0])
         );
 
         // Navigate through [static fields] header
         state.move_down(); // → SectionHeader
         state.move_down(); // → static field 0
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if p.segments().last().is_some_and(|s| matches!(s, PathSegment::StaticField(StaticFieldIdx(0))))),
-            "cursor must be on static field 0, got: {:?}",
-            state.cursor()
+        assert_eq!(
+            state.cursor(),
+            &rc_coll_entry_static_field(10, 0, &[0], 0xC10, 0, &[], 0)
         );
 
         // Reach last rendered static field (idx 19)
         for _ in 0..19 {
             state.move_down();
         }
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if p.segments().last().is_some_and(|s| matches!(s, PathSegment::StaticField(StaticFieldIdx(19))))),
-            "cursor must be on static field 19, got: {:?}",
-            state.cursor()
+        assert_eq!(
+            state.cursor(),
+            &rc_coll_entry_static_field(10, 0, &[0], 0xC10, 0, &[], 19)
         );
 
         // Skip non-interactive overflow row
@@ -3232,11 +3228,9 @@ mod static_fields_rendering_tests {
 
         // Moving up must also skip overflow and land back on static idx 19
         state.move_up();
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if p.segments().last().is_some_and(|s| matches!(s, PathSegment::StaticField(StaticFieldIdx(19))))),
-            "cursor must be on static field 19 after move_up, got: {:?}",
-            state.cursor()
+        assert_eq!(
+            state.cursor(),
+            &rc_coll_entry_static_field(10, 0, &[0], 0xC10, 0, &[], 19)
         );
     }
 
@@ -3271,12 +3265,7 @@ mod static_fields_rendering_tests {
         // Navigate through [static fields] header
         state.move_down(); // → SectionHeader
         state.move_down(); // → StaticField[0]
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::StaticField(StaticFieldIdx(0))))),
-            "cursor must be on static field 0, got: {:?}",
-            state.cursor()
-        );
+        assert_eq!(state.cursor(), &rc_static_field(10, 0, &[], 0));
 
         // Move up lands on SectionHeader (now navigable)
         state.move_up();
@@ -3321,12 +3310,7 @@ mod static_fields_rendering_tests {
         for _ in 0..19 {
             state.move_down();
         }
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::StaticField(StaticFieldIdx(19))))),
-            "cursor must be on static field 19, got: {:?}",
-            state.cursor()
-        );
+        assert_eq!(state.cursor(), &rc_static_field(10, 0, &[], 19));
 
         // Must skip non-interactive overflow row to next interactive row
         state.move_down();
@@ -3334,12 +3318,7 @@ mod static_fields_rendering_tests {
 
         // And skip overflow row when navigating upward
         state.move_up();
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::StaticField(StaticFieldIdx(19))))),
-            "cursor must be on static field 19 after move_up, got: {:?}",
-            state.cursor()
-        );
+        assert_eq!(state.cursor(), &rc_static_field(10, 0, &[], 19));
     }
 
     #[test]
@@ -3390,21 +3369,10 @@ mod static_fields_rendering_tests {
         state.move_down(); // Var -> instance field
         state.move_down(); // instance field -> SectionHeader
         state.move_down(); // SectionHeader -> static field[0]
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::StaticField(StaticFieldIdx(0))))),
-            "cursor must be on static field 0, got: {:?}",
-            state.cursor()
-        );
+        assert_eq!(state.cursor(), &rc_static_field(10, 0, &[], 0));
 
         state.move_down(); // static field -> static object child field
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::Field(FieldIdx(0))))
-                && p.segments().iter().any(|s| matches!(s, PathSegment::StaticField(_)))),
-            "cursor must be on static obj field[0], got: {:?}",
-            state.cursor()
-        );
+        assert_eq!(state.cursor(), &rc_static_obj_field(10, 0, &[], 0, &[0]));
 
         // parent_cursor of static obj field[0] = static field[0]
         assert_eq!(state.parent_cursor(), Some(rc_static_field(10, 0, &[], 0)));
@@ -3504,20 +3472,15 @@ mod static_fields_rendering_tests {
         state.move_down(); // entry[0] -> entry obj field[0]
         state.move_down(); // -> SectionHeader
         state.move_down(); // -> StaticField[0]
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if p.segments().last().is_some_and(|s| matches!(s, PathSegment::StaticField(StaticFieldIdx(0))))),
-            "cursor must be on static field 0, got: {:?}",
-            state.cursor()
+        assert_eq!(
+            state.cursor(),
+            &rc_coll_entry_static_field(10, 0, &[0], 0xD00, 0, &[], 0)
         );
 
         state.move_down(); // -> static child field
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::Field(FieldIdx(0))))
-                && p.segments().iter().any(|s| matches!(s, PathSegment::StaticField(_)))),
-            "cursor must be on static obj child field[0], got: {:?}",
-            state.cursor()
+        assert_eq!(
+            state.cursor(),
+            &rc_coll_entry_static_obj_field(10, 0, &[0], 0xD00, 0, &[], 0, &[0])
         );
 
         let rendered: Vec<String> = state.build_items().into_iter().map(item_text).collect();
