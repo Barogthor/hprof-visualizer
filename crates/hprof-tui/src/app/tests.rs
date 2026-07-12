@@ -4700,6 +4700,58 @@ mod async_navigation {
             );
         }
     }
+
+    // -------------------------------------------------------------------------
+    // R2 (TUI-02) — locks run_loop's step order: input is handled BEFORE the
+    // polls, so an Escape cancels a deferred go-to-pin walk before a poll can
+    // resume it. This guards the App-level invariant ahead of the Task 11
+    // move of `run_loop` to its own module.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn escape_before_poll_prevents_navigation_resume() {
+        let frames = vec![make_frame(10)];
+        let vars = vec![make_obj_var(0, 42)];
+        let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
+        let (mut app, spawner) = app_with_manual_spawner(engine);
+        app.pinned
+            .push(make_field_favorite_item("main", 10, 0, vec![1]));
+        app.sync_favorites_selection();
+        app.focus = Focus::Favorites;
+
+        // NavigateToSource defers on ObjectExpansion(42) — a real deferred
+        // walk (queued job on the manual spawner), not a hand-assigned
+        // `pending_navigation`.
+        app.handle_input(InputEvent::NavigateToSource);
+        assert!(
+            app.pending_navigation.is_some(),
+            "precondition: nav deferred"
+        );
+        assert_eq!(
+            app.pending_navigation.as_ref().unwrap().awaited,
+            AwaitedResource::ObjectExpansion(42),
+            "must be awaiting expansion of object 42"
+        );
+
+        // The awaited job's result is now ready to be delivered, but no poll
+        // has consumed it yet — it sits in the manual spawner's queue.
+        assert!(spawner.release_next(), "one job was queued");
+
+        // Order under test: Escape (input) BEFORE polls (run_loop step 1 vs 2).
+        app.focus = Focus::StackFrames;
+        app.handle_input(InputEvent::Escape);
+        assert!(
+            app.pending_navigation.is_none(),
+            "Escape must cancel the deferred walk",
+        );
+
+        // A poll arriving after the cancel must NOT resume navigation.
+        app.poll_expansions();
+        app.poll_pages();
+        assert!(
+            app.pending_navigation.is_none(),
+            "a post-cancel poll must not resurrect the walk",
+        );
+    }
 }
 
 // =========================================================
