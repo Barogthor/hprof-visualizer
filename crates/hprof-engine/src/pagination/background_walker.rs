@@ -47,8 +47,13 @@ enum CheckpointStyle {
 }
 
 /// D4.3: `true` when live usage — `counter.current()` plus the accessor's live,
-/// non-evictable offset-cache footprint — exceeds `EVICTION_TRIGGER * counter.budget()`
-/// (ENG-15: aligned with the object-cache eviction threshold, not 100%).
+/// non-evictable offset-cache footprint — exceeds `EVICTION_TRIGGER * counter.budget()`.
+///
+/// Deliberate deviation from D4.3 (which specifies a 1.0 cut-off): the walker
+/// self-cancels at the object-cache eviction threshold (`EVICTION_TRIGGER`, 0.80),
+/// not at 100%. The offset cache the walker fills is non-evictable, so stopping it
+/// is the only defence against that growth; erring below the budget is
+/// conservative by design. Accepted per the 2026-07-12 review remediation (MAJ-7).
 ///
 /// `budget == 0` means unlimited (D7) — always returns `false` in that case.
 fn budget_exceeded(accessor: &dyn HprofAccessor, counter: &MemoryCounter) -> bool {
