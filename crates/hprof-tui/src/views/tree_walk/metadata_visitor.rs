@@ -34,12 +34,9 @@
 //! `CursorCollector` and `ItemRenderer` match it with `..`/`_` and are
 //! unaffected (see the task report for the cursor/render regression proof).
 //!
-//! `MetadataVisitor` is validated here by the golden-equality oracle
-//! (below) but, per Task 4.1's scope, not yet wired into the favorites panel
-//! — that is Task 4.2, which also deletes `MetadataCollector`. Until then
-//! nothing outside this module's own tests constructs it, hence the
-//! module-wide `dead_code` allow.
-#![allow(dead_code)]
+//! `MetadataVisitor` is validated here by the golden-equality oracle (below)
+//! and wired into the favorites panel by `collect_row_metadata` (Task 4.2),
+//! which replaced the deleted `MetadataCollector`.
 
 use std::collections::HashMap;
 

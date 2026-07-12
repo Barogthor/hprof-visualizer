@@ -18,12 +18,6 @@ use crate::favorites::HideKey;
 use super::stack_view::{CollectionChunks, ExpansionPhase, NavigationPath};
 use super::tree_walk::{ItemRenderer, TreeData, WalkMode, walk_tree};
 
-/// Maximum `NavigationPath` segment count before a traversal
-/// truncates. Shared by all three tree walkers (cursor in
-/// `stack_view::state`, render here, and favorites metadata in
-/// `favorites_panel`) so their row counts agree on deep trees.
-pub(crate) const MAX_PATH_SEGMENTS: usize = 18;
-
 /// Root of a variable tree to render.
 pub(crate) enum TreeRoot<'a> {
     /// Render all variables of a stack frame.

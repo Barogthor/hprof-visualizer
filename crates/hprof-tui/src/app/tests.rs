@@ -3633,10 +3633,12 @@ mod favorites {
         }
     }
 
-    /// Render the app to populate favorites panel state
-    /// (row_kind_maps, chunk_sentinel_maps, etc.).
+    /// Populate favorites panel state (row_kind_maps, chunk_sentinel_maps, …)
+    /// then render. Metadata now lives on pin mutation, not in `render`
+    /// (TUI-11), so a test that sets up pins directly must recompute first.
     fn render_app(app: &mut App<StubEngine>) {
         use ratatui::{Terminal, backend::TestBackend};
+        app.recompute_pin_metadata();
         let backend = TestBackend::new(200, 40);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| app.render(f)).unwrap();
@@ -3717,6 +3719,71 @@ mod favorites {
             app.favorites_list_state.abs_row(),
             0,
             "c must not move cursor away from current position"
+        );
+    }
+
+    /// TUI-11: pin metadata (`row_counts`) must refresh on MUTATION, not on
+    /// render. Collapsing a pinned subtree row via `Left` shortens the item;
+    /// `row_counts` must reflect that immediately, WITHOUT a render pass. RED
+    /// before the mutation handlers were wired to `recompute_pin_metadata`
+    /// (render was the only refresh point); GREEN after.
+    #[test]
+    fn pin_metadata_is_fresh_after_local_collapse_without_render() {
+        let engine = StubEngine::with_threads(&["main"]);
+        let mut app = App::new(engine, "test.hprof".to_string(), Keymap::default());
+
+        let mut object_fields = HashMap::new();
+        object_fields.insert(
+            1u64,
+            vec![FieldInfo {
+                name: "child".to_string(),
+                value: FieldValue::ObjectRef {
+                    id: 2,
+                    class_name: "Node".to_string(),
+                    entry_count: None,
+                    inline_value: None,
+                },
+            }],
+        );
+        object_fields.insert(
+            2u64,
+            vec![FieldInfo {
+                name: "x".to_string(),
+                value: FieldValue::Int(1),
+            }],
+        );
+        app.pinned.push(PinnedItem {
+            thread_name: "main".to_string(),
+            frame_label: "Foo.bar()".to_string(),
+            item_label: "var[0]".to_string(),
+            snapshot: PinnedSnapshot::Subtree {
+                root_id: 1,
+                object_fields,
+                object_static_fields: HashMap::new(),
+                collection_chunks: HashMap::new(),
+                truncated: false,
+            },
+            local_collapsed: HashSet::new(),
+            hidden_fields: HashSet::new(),
+            show_hidden: false,
+            key: make_pin_key_var(1, "main", 1, 0),
+        });
+        app.sync_favorites_selection();
+        app.recompute_pin_metadata(); // baseline (expanded)
+        app.focus = Focus::Favorites;
+
+        let before = app.favorites_list_state.row_counts_for_test()[0];
+
+        // Move onto the toggleable child-field row, then collapse it (Left).
+        app.handle_input(InputEvent::Down);
+        app.handle_input(InputEvent::Left);
+
+        // No render pass — row_counts must already reflect the collapse.
+        let after = app.favorites_list_state.row_counts_for_test()[0];
+        assert!(
+            after < before,
+            "row_counts must refresh on mutation without render \
+             (before={before}, after={after})"
         );
     }
 

@@ -969,9 +969,6 @@ mod item_renderer;
 pub(crate) use item_renderer::ItemRenderer;
 
 mod metadata_visitor;
-// Not yet wired into the favorites panel (Task 4.2); re-exported so Task 4.2
-// can reach it directly. Re-export unused until then.
-#[allow(unused_imports)]
 pub(crate) use metadata_visitor::MetadataVisitor;
 
 #[cfg(test)]

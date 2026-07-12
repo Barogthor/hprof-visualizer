@@ -1928,7 +1928,10 @@ mod snapshot_alignment_tests {
                 );
             })
             .unwrap();
-        let row_count = state.row_counts[0];
+        // `render` no longer computes metadata (moved onto pin mutation, TUI-11),
+        // so `row_count` is obtained directly from `collect_row_metadata` — the
+        // same source `App::recompute_pin_metadata` feeds into the panel state.
+        let row_count = collect_row_metadata(&pinned[0]).0;
         let rendered = row_of_marker(terminal.backend().buffer(), SENTINEL_MARKER);
         (row_count, rendered)
     }

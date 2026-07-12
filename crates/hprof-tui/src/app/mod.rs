@@ -32,7 +32,7 @@ use crate::{
     input::{self, InputEvent, InputMode},
     keymap::Keymap,
     views::{
-        favorites_panel::{FavoritesPanel, FavoritesPanelState},
+        favorites_panel::{FavoritesPanel, FavoritesPanelState, collect_row_metadata},
         help_bar::{self, HelpBar, HelpContext},
         stack_view::{
             ChunkState, CollectionChunks, ExpandTarget, ExpansionPhase, FrameId, NavigationPath,
@@ -937,6 +937,7 @@ impl<E: NavigationEngine> App<E> {
             self.pinned.push(item);
         }
         self.sync_favorites_selection();
+        self.recompute_pin_metadata();
     }
 
     fn sync_favorites_selection(&mut self) {
@@ -951,6 +952,36 @@ impl<E: NavigationEngine> App<E> {
             )
         };
         self.favorites_list_state.set_selected_index(sel);
+    }
+
+    /// Rebuilds every pinned item's `RowMetadata` via the metadata walker and
+    /// stores it in the favorites panel state. Called on every pinned-snapshot
+    /// mutation (pin/unpin, local collapse, hide/reveal, async page arrivals)
+    /// so `row_counts` and the per-row lookup maps stay fresh WITHOUT a render
+    /// pass — the render body no longer recomputes them (TUI-11).
+    fn recompute_pin_metadata(&mut self) {
+        self.favorites_list_state.set_items_len(self.pinned.len());
+        let len = self.pinned.len();
+        let mut row_counts = Vec::with_capacity(len);
+        let mut row_kind_maps = Vec::with_capacity(len);
+        let mut chunk_sentinel_maps = Vec::with_capacity(len);
+        let mut field_row_maps = Vec::with_capacity(len);
+        let mut path_maps = Vec::with_capacity(len);
+        for item in &self.pinned {
+            let (rc, km, sm, fm, pm) = collect_row_metadata(item);
+            row_counts.push(rc);
+            row_kind_maps.push(km);
+            chunk_sentinel_maps.push(sm);
+            field_row_maps.push(fm);
+            path_maps.push(pm);
+        }
+        self.favorites_list_state.update_row_metadata(
+            row_counts,
+            row_kind_maps,
+            chunk_sentinel_maps,
+            field_row_maps,
+            path_maps,
+        );
     }
 
     fn handle_favorites_input(&mut self, event: InputEvent) -> AppAction
@@ -986,6 +1017,7 @@ impl<E: NavigationEngine> App<E> {
                     {
                         item.local_collapsed.remove(&path);
                     }
+                    self.recompute_pin_metadata();
                 }
             }
             // c — batch expand current pinned item
@@ -994,6 +1026,7 @@ impl<E: NavigationEngine> App<E> {
                 if let Some(item) = self.pinned.get_mut(idx) {
                     item.local_collapsed.clear();
                 }
+                self.recompute_pin_metadata();
             }
             InputEvent::Left => {
                 if !self.pinned.is_empty()
@@ -1013,6 +1046,7 @@ impl<E: NavigationEngine> App<E> {
                     {
                         item.local_collapsed.insert(path);
                     }
+                    self.recompute_pin_metadata();
                     self.favorites_list_state.clamp_sub_row();
                 }
             }
@@ -1028,6 +1062,7 @@ impl<E: NavigationEngine> App<E> {
                     self.pinned.retain(|item| item.key != key);
                     self.pending_pinned_pages.clear();
                     self.sync_favorites_selection();
+                    self.recompute_pin_metadata();
                     if self.pinned.is_empty() {
                         self.focus = if self.stack_state.is_some() {
                             Focus::StackFrames
@@ -1080,10 +1115,11 @@ impl<E: NavigationEngine> App<E> {
                         } else {
                             item.hidden_fields.insert(key);
                         }
-                        // row_counts are one frame stale — clamp so sub_row
-                        // doesn't point past the (now shorter) item.
-                        self.favorites_list_state.clamp_sub_row();
                     }
+                    self.recompute_pin_metadata();
+                    // Hiding may shorten the item — clamp so sub_row doesn't
+                    // point past the (now shorter) item.
+                    self.favorites_list_state.clamp_sub_row();
                 }
             }
             // b / n — jump between pinned items
@@ -1098,12 +1134,16 @@ impl<E: NavigationEngine> App<E> {
             // H — toggle reveal mode for hidden rows in current snapshot
             InputEvent::RevealHidden => {
                 let idx = self.favorites_list_state.selected_index();
-                if let Some(item) = self.pinned.get_mut(idx) {
+                let toggled = if let Some(item) = self.pinned.get_mut(idx) {
                     item.show_hidden = !item.show_hidden;
-                    // Transitioning from reveal→hidden may shorten the item.
-                    if !item.show_hidden {
-                        self.favorites_list_state.clamp_sub_row();
-                    }
+                    true
+                } else {
+                    false
+                };
+                if toggled {
+                    self.recompute_pin_metadata();
+                    // Transitioning reveal→hidden may shorten the item; clamp.
+                    self.favorites_list_state.clamp_sub_row();
                 }
             }
             InputEvent::FocusFavorites | InputEvent::Escape => {
@@ -1820,6 +1860,13 @@ impl<E: NavigationEngine> App<E> {
         }
 
         let mut pinned_done = Vec::new();
+        // Set whenever a pinned snapshot's chunk map changes, so metadata is
+        // recomputed once after the loop. NOTE (R8b): this whole pinned branch
+        // is currently unreachable in production — `pending_pinned_pages` is
+        // never inserted into (verified in the L2 review), so no test exercises
+        // this recompute today. Wired anyway: it is correct and future-proofs
+        // TUI-21/L6.
+        let mut pinned_dirty = false;
         for (&(item_idx, collection_id, chunk_offset), pp) in self.pending_pinned_pages.iter_mut() {
             match pp.rx.try_recv() {
                 Ok(Some(page)) => {
@@ -1836,6 +1883,7 @@ impl<E: NavigationEngine> App<E> {
                                 {
                                     cc.chunk_pages
                                         .insert(chunk_offset, ChunkState::Loaded(page));
+                                    pinned_dirty = true;
                                 }
                             }
                             _ => {}
@@ -1858,6 +1906,7 @@ impl<E: NavigationEngine> App<E> {
                                 } => {
                                     if let Some(cc) = collection_chunks.get_mut(&collection_id) {
                                         cc.chunk_pages.insert(chunk_offset, ChunkState::Loading);
+                                        pinned_dirty = true;
                                     }
                                 }
                                 _ => {}
@@ -1877,6 +1926,9 @@ impl<E: NavigationEngine> App<E> {
         }
         for key in pinned_done {
             self.pending_pinned_pages.remove(&key);
+        }
+        if pinned_dirty {
+            self.recompute_pin_metadata();
         }
     }
 
