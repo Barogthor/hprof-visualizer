@@ -15,9 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_ops::{AsyncOps, EXPANSION_LOADING_THRESHOLD, SNAPSHOT_CHUNK_PAGE_LIMIT};
+use async_ops::{AsyncOps, EXPANSION_LOADING_THRESHOLD};
 #[cfg(test)]
-use async_ops::{PendingExpansion, PendingPage};
+use async_ops::{PendingExpansion, PendingPage, SNAPSHOT_CHUNK_PAGE_LIMIT};
 use crossterm::event::{self, Event, KeyEventKind};
 use hprof_engine::{FieldValue, NavigationEngine, VariableValue};
 use ratatui::{
@@ -32,7 +32,7 @@ pub use spinner::SpinnerState;
 use cursor_command::{Intent, NodeCommand, classify_cursor, command_for};
 
 use crate::{
-    favorites::{PinnedItem, PinnedSnapshot, snapshot_from_cursor},
+    favorites::{PinnedItem, snapshot_from_cursor},
     input::{self, InputEvent, InputMode},
     keymap::Keymap,
     views::{
@@ -49,6 +49,8 @@ use crate::{
     warnings::WarningLog,
 };
 
+#[cfg(test)]
+use crate::favorites::PinnedSnapshot;
 #[cfg(test)]
 use crate::views::stack_view::{CollectionId, EntryIdx, FieldIdx, StaticFieldIdx, VarIdx};
 
@@ -1544,216 +1546,6 @@ impl<E: NavigationEngine> App<E> {
                     s.set_cursor(p);
                 }
             }
-        }
-    }
-
-    /// Polls in-flight collection page receivers.
-    ///
-    /// Handles fallback object expansions internally (no return value).
-    /// Resumes any pending navigation whose awaited `CollectionPage` just loaded.
-    pub fn poll_pages(&mut self)
-    where
-        E: Send + Sync + 'static,
-    {
-        let mut done = Vec::new();
-        let mut fallback: Vec<(u64, Option<NavigationPath>, JobPriority)> = Vec::new();
-        let mut nav_resume_cid: Option<u64> = None;
-        for (&(cid, offset), pp) in self.async_ops.pending_pages.iter_mut() {
-            match pp.rx.try_recv() {
-                Ok(Some(page)) => {
-                    dbg_log!(
-                        "poll_pages: 0x{:X}+{} → {} entries",
-                        cid,
-                        offset,
-                        page.entries.len()
-                    );
-                    // Restore parent node to Expanded if it was
-                    // set to Loading during the threshold wait.
-                    if offset == 0
-                        && let Some(ref path) = pp.parent_path
-                        && let Some(s) = &mut self.stack_state
-                    {
-                        s.expansion
-                            .expansion_phases
-                            .insert(path.clone(), ExpansionPhase::Expanded);
-                    }
-                    if let Some(s) = &mut self.stack_state
-                        && let Some(cc) = s.expansion.collection_chunks.get_mut(&cid)
-                    {
-                        if offset == 0 {
-                            if cc.total_count == 0 {
-                                cc.total_count = page.total_count;
-                                cc.chunk_pages = compute_chunk_ranges(page.total_count)
-                                    .into_iter()
-                                    .map(|(o, _)| (o, ChunkState::Collapsed))
-                                    .collect();
-                            }
-                            cc.eager_page = Some(page);
-                            s.collapse_object_by_id(cid);
-                        } else {
-                            cc.chunk_pages.insert(offset, ChunkState::Loaded(page));
-                        }
-                    }
-                    // Check if pending nav is waiting for this collection.
-                    let is_nav_cid = self
-                        .pending_navigation
-                        .as_ref()
-                        .is_some_and(|p| p.awaited == AwaitedResource::CollectionPage(cid));
-                    if is_nav_cid {
-                        nav_resume_cid = Some(cid);
-                    }
-                    done.push((cid, offset));
-                }
-                Ok(None) => {
-                    dbg_log!("poll_pages: 0x{:X}+{} → None (fallback)", cid, offset);
-                    if let Some(s) = &mut self.stack_state {
-                        s.expansion.remove_collection_chunk(cid);
-                        if offset == 0 {
-                            s.collapse_object_by_id(cid);
-                        }
-                    }
-                    // Async failure: clear pending nav with failure message (AC8).
-                    if self
-                        .pending_navigation
-                        .as_ref()
-                        .is_some_and(|p| p.awaited == AwaitedResource::CollectionPage(cid))
-                    {
-                        self.pending_navigation = None;
-                        self.ui_status =
-                            Some("Failed to navigate — object not resolvable".to_string());
-                        self.ui_status_since = Some(Instant::now());
-                    }
-                    fallback.push((cid, pp.parent_path.clone(), pp.priority));
-                    done.push((cid, offset));
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if !pp.loading_shown && pp.started.elapsed() >= EXPANSION_LOADING_THRESHOLD {
-                        if offset == 0 {
-                            // Mark the collection node as Loading so it
-                            // renders with the loading indicator color.
-                            if let Some(ref path) = pp.parent_path
-                                && let Some(s) = &mut self.stack_state
-                            {
-                                s.set_expansion_loading(path);
-                            }
-                        } else if let Some(s) = &mut self.stack_state
-                            && let Some(cc) = s.expansion.collection_chunks.get_mut(&cid)
-                        {
-                            cc.chunk_pages.insert(offset, ChunkState::Loading);
-                        }
-                        pp.loading_shown = true;
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    if let Some(s) = &mut self.stack_state {
-                        s.expansion.remove_collection_chunk(cid);
-                        if offset == 0 {
-                            s.collapse_object_by_id(cid);
-                        }
-                    }
-                    done.push((cid, offset));
-                }
-            }
-        }
-        for key in done {
-            self.async_ops.pending_pages.remove(&key);
-        }
-
-        // Resume pending navigation if the awaited collection page just loaded (1.6).
-        if let Some(cid) = nav_resume_cid {
-            let still_pending = self
-                .pending_navigation
-                .as_ref()
-                .is_some_and(|p| p.awaited == AwaitedResource::CollectionPage(cid));
-            if still_pending {
-                let pending = self.pending_navigation.take().unwrap();
-                self.resume_pending_navigation(pending);
-            }
-        }
-
-        for (cid, parent_path, priority) in fallback {
-            // Fallback: collection page failed, try a regular object expand
-            // keyed on the collection's OWN path (captured at request time),
-            // never the live cursor — the user may have moved it during the load.
-            // Inherits the failed page's own priority so a batch-originated
-            // retry does not jump ahead of its own batch (R5).
-            if let Some(path) = parent_path {
-                self.start_object_expansion(cid, path, priority);
-            }
-        }
-
-        let mut pinned_done = Vec::new();
-        // Set whenever a pinned snapshot's chunk map changes, so metadata is
-        // recomputed once after the loop. NOTE (R8b): this whole pinned branch
-        // is currently unreachable in production — `pending_pinned_pages` is
-        // never inserted into (verified in the L2 review), so no test exercises
-        // this recompute today. Wired anyway: it is correct and future-proofs
-        // TUI-21/L6.
-        let mut pinned_dirty = false;
-        for (&(item_idx, collection_id, chunk_offset), pp) in
-            self.async_ops.pending_pinned_pages.iter_mut()
-        {
-            match pp.rx.try_recv() {
-                Ok(Some(page)) => {
-                    if let Some(item) = self.pinned.get_mut(item_idx) {
-                        match &mut item.snapshot {
-                            PinnedSnapshot::Frame {
-                                collection_chunks, ..
-                            }
-                            | PinnedSnapshot::Subtree {
-                                collection_chunks, ..
-                            } => {
-                                if let Some(cc) = collection_chunks.get_mut(&collection_id)
-                                    && cc.chunk_pages.len() < SNAPSHOT_CHUNK_PAGE_LIMIT
-                                {
-                                    cc.chunk_pages
-                                        .insert(chunk_offset, ChunkState::Loaded(page));
-                                    pinned_dirty = true;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    pinned_done.push((item_idx, collection_id, chunk_offset));
-                }
-                Ok(None) => {
-                    pinned_done.push((item_idx, collection_id, chunk_offset));
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if !pp.loading_shown && pp.started.elapsed() >= EXPANSION_LOADING_THRESHOLD {
-                        if let Some(item) = self.pinned.get_mut(item_idx) {
-                            match &mut item.snapshot {
-                                PinnedSnapshot::Frame {
-                                    collection_chunks, ..
-                                }
-                                | PinnedSnapshot::Subtree {
-                                    collection_chunks, ..
-                                } => {
-                                    if let Some(cc) = collection_chunks.get_mut(&collection_id) {
-                                        cc.chunk_pages.insert(chunk_offset, ChunkState::Loading);
-                                        pinned_dirty = true;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        pp.loading_shown = true;
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.warnings.add(format!(
-                        "pinned page load failed for collection 0x{:X}",
-                        collection_id
-                    ));
-                    pinned_done.push((item_idx, collection_id, chunk_offset));
-                }
-            }
-        }
-        for key in pinned_done {
-            self.async_ops.pending_pinned_pages.remove(&key);
-        }
-        if pinned_dirty {
-            self.recompute_pin_metadata();
         }
     }
 
