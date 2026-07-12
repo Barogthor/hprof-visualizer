@@ -44,13 +44,13 @@ pub(crate) struct TreeNode<'a> {
 /// What a visited node IS. Inert variants (`NoFields`, `Cyclic`, `Loading`,
 /// `Overflow`, `ChunkHeader`) MUST be emitted — that is the TUI-18 fix.
 ///
-/// The cursor consumer matches by variant tag only; most payload fields are
-/// read by the render consumer ([`ItemRenderer`](super::ItemRenderer)). The
-/// `Field`/`Static` index fields (`field_idx`/`static_idx`) are read only by
-/// the metadata consumer (Phase 4, not yet landed), and `NoFrames` is never
-/// constructed by the walker itself (the flat-list consumer pushes it directly
-/// when a walk produces zero nodes) — hence the retained `dead_code` allow.
-#[allow(dead_code)]
+/// The cursor consumer matches by variant tag only; payload fields are read by
+/// the render consumer ([`ItemRenderer`](super::ItemRenderer)) and the metadata
+/// consumer ([`MetadataVisitor`](super::MetadataVisitor)) — the latter reads
+/// `Field`'s `field_idx`/`parent_id` to rebuild `HideKey::Field`. `NoFrames` is
+/// the sole variant the walker never constructs (the flat-list consumer pushes
+/// [`RenderCursor::NoFrames`](super::super::stack_view::RenderCursor) directly
+/// when a walk yields zero nodes) — hence its variant-level `dead_code` allow.
 pub(crate) enum NodeKind<'a> {
     Frame {
         frame_id: u64,
@@ -63,9 +63,11 @@ pub(crate) enum NodeKind<'a> {
     /// `MetadataCollector` used, which the walker itself only ever held as a
     /// local (never emitted) before this enrichment (Task 4.1).
     Field(&'a FieldInfo, usize, u64),
-    StaticHeader,                 // `[static fields]` header
-    Static(&'a FieldInfo, usize), // (static field, static_idx)
-    Entry(&'a EntryInfo),         // one collection entry
+    StaticHeader, // `[static fields]` header
+    // `static_idx` is unread by every consumer (static fields have no
+    // `HideKey`); kept for symmetry with `Var`/`Field` and future metadata use.
+    Static(&'a FieldInfo, #[allow(dead_code)] usize),
+    Entry(&'a EntryInfo), // one collection entry
     ChunkHeader {
         offset: usize,
         limit: usize,
@@ -89,7 +91,10 @@ pub(crate) enum NodeKind<'a> {
         hidden: usize,
     }, // `[+N more static fields]`
     NoLocals, // `(no locals)` frame row
-    NoFrames, // empty stack
+    /// Empty stack. Never constructed by the walker — the flat-list consumer
+    /// emits the empty-stack row directly; kept for `NodeKind` completeness.
+    #[allow(dead_code)]
+    NoFrames,
 }
 
 /// Receives one callback per visited node, in traversal order.
