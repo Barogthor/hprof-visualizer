@@ -176,7 +176,8 @@ impl StackState {
         }
     }
 
-    // === node_at_cursor: O(1) reads of the memoized walk (TUI-12) ===
+    // === node_at_cursor: single-resolution reads of the memoized walk,
+    // no per-event re-walk (TUI-12) ===
 
     /// The resolved [`CursorNodeInfo`] for the row the cursor currently sits on,
     /// or `None` when the cursor matches no walked row.
@@ -218,7 +219,7 @@ impl StackState {
         }
     }
 
-    // === selected_* methods (O(1) reads of node_at_cursor) ===
+    // === selected_* methods (single node_at_cursor read, no re-walk) ===
 
     /// Returns the `object_id` if the cursor is on an `ObjectRef` var.
     pub fn selected_object_id(&self) -> Option<u64> {
@@ -1037,8 +1038,8 @@ impl StackState {
     /// The per-row [`CursorNodeInfo`] vector, index-aligned with [`flat_items`].
     ///
     /// Shares the single memoized walk with [`flat_items`]; Task 5.2 indexes it
-    /// to resolve `selected_*` in O(1).
-    #[allow(dead_code)]
+    /// to resolve `selected_*` without re-walking. Test-only accessor.
+    #[cfg(test)]
     pub(crate) fn flat_node_infos(&self) -> Vec<CursorNodeInfo> {
         self.ensure_flat_cache();
         self.flat_cache
