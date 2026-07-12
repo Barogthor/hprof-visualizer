@@ -468,9 +468,9 @@ fn app_with_manual_spawner(engine: StubEngine) -> (App<StubEngine>, Arc<ManualSp
 
 /// Deterministically drains all queued jobs and grafts every result,
 /// mirroring the `run_loop` poll sequence: release everything, poll pages
-/// and expansions, resume a `Continue`-suspended navigation, repeat until
-/// everything settles. Bounded by an iteration counter so a fixed-point
-/// bug fails loudly instead of hanging (R1, R4).
+/// and expansions, resume a `Continue`-suspended navigation, recompute the
+/// spinner, repeat until everything settles. Bounded by an iteration counter
+/// so a fixed-point bug fails loudly instead of hanging (R1, R4).
 fn drain(app: &mut App<StubEngine>, spawner: &ManualSpawner) {
     for _ in 0..1000 {
         spawner.release_all();
@@ -487,6 +487,9 @@ fn drain(app: &mut App<StubEngine>, spawner: &ManualSpawner) {
         {
             app.resume_pending_navigation(pending);
         }
+        // Mirror run_loop phase 4: the spinner is recomputed once per tick,
+        // after the polls — `recompute` is the sole writer of `spinner.state`.
+        app.update_spinner_state();
         if spawner.queued_len() == 0
             && app.pending_pages.is_empty()
             && app.pending_expansions.is_empty()
@@ -4031,8 +4034,10 @@ mod async_navigation {
             app.pending_navigation.is_some(),
             "pending_navigation must be set on deferral"
         );
+        // The spinner is derived once per tick, as `run_loop` step 4 does.
+        app.update_spinner_state();
         assert_eq!(
-            app.spinner_state,
+            app.spinner.state,
             SpinnerState::NavigatingToPin,
             "spinner must show NavigatingToPin during async wait"
         );
@@ -4147,6 +4152,10 @@ mod async_navigation {
             app.pending_navigation.is_some(),
             "must be pending before Esc"
         );
+        // Mirror run_loop phase 4: arms the spinner *and* its minimum-display
+        // timer, so the post-Escape assertions below prove an *instant* clear
+        // against a genuinely armed timer (not a spinner that was never on).
+        app.update_spinner_state();
 
         // Escape cancels navigation.
         app.handle_input(InputEvent::Escape);
@@ -4156,9 +4165,14 @@ mod async_navigation {
             "pending_navigation must be cleared"
         );
         assert_eq!(
-            app.spinner_state,
+            app.spinner.state,
             SpinnerState::Idle,
             "spinner must be idle"
+        );
+        assert!(
+            app.spinner.loading_until.is_none(),
+            "explicit cancellation must disarm the minimum-display timer, not \
+            hold a stale 'Navigating to pin' for up to 400 ms"
         );
 
         // Cursor stays at last resolved step (Var(0)).
@@ -4200,6 +4214,9 @@ mod async_navigation {
         app.focus = Focus::Favorites;
 
         app.handle_input(InputEvent::NavigateToSource);
+        // run_loop step 4 for this tick: the walk never deferred, so the
+        // recompute sees no pending work and must leave the spinner off.
+        app.update_spinner_state();
 
         // No pending navigation — walk completed synchronously.
         assert!(
@@ -4207,9 +4224,13 @@ mod async_navigation {
             "no pending_navigation when all steps are cached"
         );
         assert_eq!(
-            app.spinner_state,
+            app.spinner.state,
             SpinnerState::Idle,
             "spinner must be idle after sync completion"
+        );
+        assert!(
+            app.spinner.loading_until.is_none(),
+            "a synchronous walk must not arm the minimum-display timer"
         );
         let ss = app.stack_state.as_ref().unwrap();
         assert_eq!(
@@ -4412,16 +4433,43 @@ mod async_navigation {
         app.handle_input(InputEvent::NavigateToSource);
         assert!(app.pending_navigation.is_some(), "must defer before poll");
 
+        // run_loop step 4 of the deferring tick: the walk is pending, so the
+        // recompute turns the spinner on and arms the minimum-display timer.
+        app.update_spinner_state();
+        assert_eq!(
+            app.spinner.state,
+            SpinnerState::NavigatingToPin,
+            "deferred walk must show the navigating spinner"
+        );
+        assert!(
+            app.spinner.loading_until.is_some(),
+            "deferred walk must arm the minimum-display timer"
+        );
+
         drain(&mut app, &spawner);
 
         assert!(
             app.pending_navigation.is_none(),
             "pending_navigation must be cleared on failure"
         );
+        assert_ne!(
+            app.spinner.state,
+            SpinnerState::Idle,
+            "spinner holds for the minimum display even once the walk failed"
+        );
+
+        // Expire the minimum-display timer deterministically, then run the
+        // tick that must switch the spinner off.
+        app.spinner.loading_until = Some(Instant::now() - Duration::from_millis(1));
+        app.update_spinner_state();
         assert_eq!(
-            app.spinner_state,
+            app.spinner.state,
             SpinnerState::Idle,
             "spinner must be off after failure"
+        );
+        assert!(
+            app.spinner.loading_until.is_none(),
+            "minimum-display timer must be disarmed after failure"
         );
         assert!(
             app.ui_status
@@ -4675,7 +4723,39 @@ mod async_navigation {
         app.sync_favorites_selection();
 
         app.handle_input(InputEvent::NavigateToSource);
+        // run_loop step 4 of the deferring tick: arms the spinner + timer.
+        app.update_spinner_state();
+        assert_eq!(
+            app.spinner.state,
+            SpinnerState::NavigatingToPin,
+            "deferred walk must show the navigating spinner"
+        );
+        assert!(
+            app.spinner.loading_until.is_some(),
+            "deferred walk must arm the minimum-display timer"
+        );
+
         drain(&mut app, &spawner);
+
+        assert!(
+            app.pending_navigation.is_none(),
+            "no pending navigation after completion"
+        );
+        assert_ne!(
+            app.spinner.state,
+            SpinnerState::Idle,
+            "spinner holds for the minimum display even once the walk completed"
+        );
+
+        // Expire the minimum-display timer deterministically, then run the
+        // tick that must switch the spinner off.
+        app.spinner.loading_until = Some(Instant::now() - Duration::from_millis(1));
+        app.update_spinner_state();
+        assert_eq!(app.spinner.state, SpinnerState::Idle, "spinner must be off");
+        assert!(
+            app.spinner.loading_until.is_none(),
+            "minimum-display timer must be disarmed after completion"
+        );
 
         let ss = app.stack_state.as_ref().unwrap();
         let target = RenderCursor::At(
@@ -4684,11 +4764,6 @@ mod async_navigation {
                 .build(),
         );
         assert_eq!(ss.cursor(), &target, "cursor must be at Field(1)");
-        assert!(
-            app.pending_navigation.is_none(),
-            "no pending navigation after completion"
-        );
-        assert_eq!(app.spinner_state, SpinnerState::Idle, "spinner must be off");
 
         // Scroll offset: target is in flat_items at some index, offset ≤ index.
         let flat = ss.flat_items();
@@ -4857,7 +4932,7 @@ mod spinner_state_tests {
         app.update_spinner_state();
 
         assert_eq!(
-            app.spinner_state,
+            app.spinner.state,
             SpinnerState::Resolving,
             "spinner must stay Resolving while second op pending"
         );
@@ -4869,11 +4944,11 @@ mod spinner_state_tests {
         app.poll_expansions();
         // After minimum display time, spinner should clear.
         // Force loading_until to past.
-        app.loading_until = Some(Instant::now() - Duration::from_millis(1));
+        app.spinner.loading_until = Some(Instant::now() - Duration::from_millis(1));
         app.update_spinner_state();
 
         assert_eq!(
-            app.spinner_state,
+            app.spinner.state,
             SpinnerState::Idle,
             "spinner must be Idle when all ops complete"
         );
@@ -4912,7 +4987,7 @@ mod spinner_state_tests {
 
         app.update_spinner_state();
         assert_eq!(
-            app.spinner_state,
+            app.spinner.state,
             SpinnerState::NavigatingToPin,
             "NavigatingToPin must win over Resolving"
         );
@@ -4921,7 +4996,7 @@ mod spinner_state_tests {
         app.pending_navigation = None;
         app.update_spinner_state();
         assert_eq!(
-            app.spinner_state,
+            app.spinner.state,
             SpinnerState::Resolving,
             "without nav, should be Resolving"
         );
@@ -4948,27 +5023,27 @@ mod spinner_state_tests {
     fn spinner_tick_increments_when_not_idle() {
         let engine = StubEngine::with_threads(&["main"]);
         let mut app = App::new(engine, "t.hprof".into(), Keymap::default());
-        assert_eq!(app.spinner_tick, 0);
+        assert_eq!(app.spinner.tick, 0);
 
         // Idle — tick should not increment in render.
         // We can't call render() in tests (no terminal), but
         // we can verify the guard logic directly:
-        assert_eq!(app.spinner_state, SpinnerState::Idle);
+        assert_eq!(app.spinner.state, SpinnerState::Idle);
 
         // Set non-idle.
-        app.spinner_state = SpinnerState::Resolving;
+        app.spinner.state = SpinnerState::Resolving;
         // Simulate what render does:
-        if app.spinner_state != SpinnerState::Idle {
-            app.spinner_tick = app.spinner_tick.wrapping_add(1);
+        if app.spinner.state != SpinnerState::Idle {
+            app.spinner.tick = app.spinner.tick.wrapping_add(1);
         }
-        assert_eq!(app.spinner_tick, 1);
+        assert_eq!(app.spinner.tick, 1);
 
         // Set back to Idle — should not increment.
-        app.spinner_state = SpinnerState::Idle;
-        if app.spinner_state != SpinnerState::Idle {
-            app.spinner_tick = app.spinner_tick.wrapping_add(1);
+        app.spinner.state = SpinnerState::Idle;
+        if app.spinner.state != SpinnerState::Idle {
+            app.spinner.tick = app.spinner.tick.wrapping_add(1);
         }
-        assert_eq!(app.spinner_tick, 1, "tick must not change when Idle");
+        assert_eq!(app.spinner.tick, 1, "tick must not change when Idle");
     }
 
     // --- Task 2.11: Escape behaviour ---
@@ -4986,7 +5061,7 @@ mod spinner_state_tests {
             awaited: AwaitedResource::ObjectExpansion(42),
             prereq_expanded: vec![],
         });
-        app.spinner_state = SpinnerState::NavigatingToPin;
+        app.spinner.state = SpinnerState::NavigatingToPin;
 
         // Awaited expansion (oid=42) — will be removed on Escape.
         let (_tx1, rx1) = mpsc::channel::<Option<Vec<FieldInfo>>>();
@@ -5011,7 +5086,7 @@ mod spinner_state_tests {
             "awaited expansion must be removed on cancel"
         );
         // No other pending ops → Idle.
-        assert_eq!(app.spinner_state, SpinnerState::Idle);
+        assert_eq!(app.spinner.state, SpinnerState::Idle);
     }
 
     #[test]
@@ -5027,7 +5102,7 @@ mod spinner_state_tests {
             awaited: AwaitedResource::ObjectExpansion(42),
             prereq_expanded: vec![],
         });
-        app.spinner_state = SpinnerState::NavigatingToPin;
+        app.spinner.state = SpinnerState::NavigatingToPin;
 
         // Awaited expansion (removed on Escape).
         let (_tx1, rx1) = mpsc::channel::<Option<Vec<FieldInfo>>>();
@@ -5070,8 +5145,11 @@ mod spinner_state_tests {
             app.pending_expansions.values().any(|pe| pe.object_id == 99),
             "unrelated expansion must survive"
         );
+        // Escape clears instantly; the same tick's recompute (run_loop step 4)
+        // restores Resolving for the surviving unrelated expansion.
+        app.update_spinner_state();
         assert_eq!(
-            app.spinner_state,
+            app.spinner.state,
             SpinnerState::Resolving,
             "unrelated pending op → Resolving"
         );
@@ -5090,12 +5168,12 @@ mod spinner_state_tests {
             awaited: AwaitedResource::ObjectExpansion(42),
             prereq_expanded: vec![],
         });
-        app.spinner_state = SpinnerState::NavigatingToPin;
+        app.spinner.state = SpinnerState::NavigatingToPin;
 
         app.handle_stack_frames_input(InputEvent::Escape);
 
         assert_eq!(
-            app.spinner_state,
+            app.spinner.state,
             SpinnerState::Idle,
             "must be Idle when no pending ops"
         );
@@ -5107,10 +5185,10 @@ mod spinner_state_tests {
         let mut app = App::new(engine, "t.hprof".into(), Keymap::default());
         app.open_stack_for_selected_thread(1);
 
-        app.spinner_state = SpinnerState::Resolving;
+        app.spinner.state = SpinnerState::Resolving;
         // No pending_navigation — Escape won't trigger nav cancel.
         // It will try to collapse collection / go back to thread list.
-        let before = app.spinner_state;
+        let before = app.spinner.state;
         app.handle_stack_frames_input(InputEvent::Escape);
         // Escape did not clear the spinner (background resolution).
         // Note: Escape may change focus, but spinner_state is
@@ -5121,7 +5199,7 @@ mod spinner_state_tests {
         // falls through to collection collapse / focus change.
         // spinner_state is NOT touched.
         assert_eq!(
-            app.spinner_state, before,
+            app.spinner.state, before,
             "Resolving must not be cleared by Escape"
         );
     }
@@ -5165,8 +5243,8 @@ mod spinner_state_tests {
         let mut app = App::new(engine, "t.hprof".into(), Keymap::default());
 
         // Simulate: spinner just turned on.
-        app.spinner_state = SpinnerState::Idle;
-        app.loading_until = None;
+        app.spinner.state = SpinnerState::Idle;
+        app.spinner.loading_until = None;
 
         // Add a pending expansion that has loading_shown.
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
@@ -5185,8 +5263,8 @@ mod spinner_state_tests {
 
         // First update: Idle → Resolving, arms timer.
         app.update_spinner_state();
-        assert_eq!(app.spinner_state, SpinnerState::Resolving);
-        assert!(app.loading_until.is_some());
+        assert_eq!(app.spinner.state, SpinnerState::Resolving);
+        assert!(app.spinner.loading_until.is_some());
 
         // Now remove the pending expansion (operation completed).
         app.pending_expansions.clear();
@@ -5194,21 +5272,21 @@ mod spinner_state_tests {
         // Update again — timer not expired yet, spinner stays.
         app.update_spinner_state();
         assert_ne!(
-            app.spinner_state,
+            app.spinner.state,
             SpinnerState::Idle,
             "spinner must stay visible during minimum display"
         );
 
         // Force timer to past.
-        app.loading_until = Some(Instant::now() - Duration::from_millis(1));
+        app.spinner.loading_until = Some(Instant::now() - Duration::from_millis(1));
         app.update_spinner_state();
         assert_eq!(
-            app.spinner_state,
+            app.spinner.state,
             SpinnerState::Idle,
             "spinner must clear after minimum display expires"
         );
         assert!(
-            app.loading_until.is_none(),
+            app.spinner.loading_until.is_none(),
             "loading_until must be reset to None"
         );
     }
@@ -5217,8 +5295,8 @@ mod spinner_state_tests {
     fn navigating_to_pin_also_arms_minimum_display_timer() {
         let engine = StubEngine::with_threads(&["main"]);
         let mut app = App::new(engine, "t.hprof".into(), Keymap::default());
-        app.spinner_state = SpinnerState::Idle;
-        app.loading_until = None;
+        app.spinner.state = SpinnerState::Idle;
+        app.spinner.loading_until = None;
 
         // Simulate pending navigation.
         app.pending_navigation = Some(PendingNavigation {
@@ -5230,10 +5308,42 @@ mod spinner_state_tests {
         });
 
         app.update_spinner_state();
-        assert_eq!(app.spinner_state, SpinnerState::NavigatingToPin);
+        assert_eq!(app.spinner.state, SpinnerState::NavigatingToPin);
         assert!(
-            app.loading_until.is_some(),
+            app.spinner.loading_until.is_some(),
             "timer must arm for NavigatingToPin too"
+        );
+    }
+
+    // R3 (TUI-02) — differs from `navigating_to_pin_also_arms_minimum_display_timer`,
+    // which fakes `pending_navigation` by hand and passes today: this one drives the
+    // REAL go-to-pin walk, whose direct `spinner_state` write masked the Idle→non-Idle
+    // transition and left the minimum-display timer unarmed.
+    #[test]
+    fn navigating_spinner_arms_minimum_display_timer() {
+        let frames = vec![make_frame(10)];
+        let vars = vec![make_obj_var(0, 42)];
+        let engine = StubEngine::with_threads_and_frames(&["main"], frames).with_vars(10, vars);
+        let (mut app, _spawner) = app_with_manual_spawner(engine);
+        app.pinned
+            .push(make_field_favorite_item("main", 10, 0, vec![1]));
+        app.sync_favorites_selection();
+        app.focus = Focus::Favorites;
+
+        // Real deferred go-to-pin: defers on ObjectExpansion(42).
+        app.handle_input(InputEvent::NavigateToSource);
+        assert!(
+            app.pending_navigation.is_some(),
+            "precondition: the walk must defer"
+        );
+
+        // One tick of run_loop step 4.
+        app.update_spinner_state();
+
+        assert_eq!(app.spinner.state, SpinnerState::NavigatingToPin);
+        assert!(
+            app.spinner.loading_until.is_some(),
+            "Idle->NavigatingToPin must arm the minimum-display timer",
         );
     }
 
@@ -5256,10 +5366,10 @@ mod spinner_state_tests {
                 handle: JobHandle::detached(),
             },
         );
-        app.spinner_state = SpinnerState::Idle;
+        app.spinner.state = SpinnerState::Idle;
         app.update_spinner_state();
-        assert_eq!(app.spinner_state, SpinnerState::Resolving);
-        let timer_1 = app.loading_until;
+        assert_eq!(app.spinner.state, SpinnerState::Resolving);
+        let timer_1 = app.spinner.loading_until;
 
         // Now add a pending navigation → transition to NavigatingToPin.
         app.pending_navigation = Some(PendingNavigation {
@@ -5270,10 +5380,10 @@ mod spinner_state_tests {
             prereq_expanded: vec![],
         });
         app.update_spinner_state();
-        assert_eq!(app.spinner_state, SpinnerState::NavigatingToPin);
+        assert_eq!(app.spinner.state, SpinnerState::NavigatingToPin);
         // Timer must NOT have been reset.
         assert_eq!(
-            app.loading_until, timer_1,
+            app.spinner.loading_until, timer_1,
             "timer must not reset on Resolving → NavigatingToPin"
         );
     }

@@ -5,6 +5,7 @@
 
 pub(crate) mod cursor_command;
 mod spawner;
+mod spinner;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -24,6 +25,8 @@ use ratatui::{
     layout::{Constraint, Layout},
 };
 use spawner::{JobHandle, JobPriority, TaskSpawner, ThreadPoolSpawner};
+use spinner::Spinner;
+pub use spinner::SpinnerState;
 
 use cursor_command::{Intent, NodeCommand, classify_cursor, command_for};
 
@@ -52,11 +55,6 @@ use crate::views::stack_view::{CollectionId, EntryIdx, FieldIdx, StaticFieldIdx,
 /// Operations completing before this threshold show no spinner.
 const EXPANSION_LOADING_THRESHOLD: Duration = Duration::from_millis(200);
 
-/// Minimum time the spinner stays visible once shown, preventing
-/// sub-frame flicker for operations that complete shortly after
-/// the threshold.
-const MINIMUM_SPINNER_DURATION: Duration = Duration::from_millis(400);
-
 /// How long a transient status message (e.g. "Terminal too narrow")
 /// outranks the latest session warning on the status bar (TUI-13).
 const STATUS_TTL: Duration = Duration::from_secs(3);
@@ -65,14 +63,6 @@ const STATUS_TTL: Duration = Duration::from_secs(3);
 /// preview is actually refreshed (TUI-17). Prevents one synchronous
 /// `get_stack_frames` engine call per key repeat while holding Up/Down.
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
-
-/// Status bar spinner state — mutual exclusion by construction.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum SpinnerState {
-    Idle,
-    Resolving,
-    NavigatingToPin,
-}
 
 struct PendingExpansion {
     rx: Receiver<Option<Vec<FieldInfo>>>,
@@ -209,14 +199,10 @@ pub struct App<E: NavigationEngine> {
     show_object_ids: bool,
     /// In-progress go-to-pin navigation state (async walk deferred).
     pending_navigation: Option<PendingNavigation>,
-    /// Consolidated spinner state for the status bar.
-    spinner_state: SpinnerState,
-    /// Spinner frame counter, incremented via `wrapping_add(1)` each render.
-    spinner_tick: u8,
-    /// Earliest instant at which the spinner may be hidden after going
-    /// non-idle. Arms on `Idle → non-Idle`; resets to `None` on return
-    /// to `Idle`.
-    loading_until: Option<Instant>,
+    /// Consolidated status-bar spinner. State and timer are written only by
+    /// `update_spinner_state` (once per tick) and by the Escape nav-cancel arm
+    /// via `Spinner::clear`; `render` advances the animation frame.
+    spinner: Spinner,
     /// Earliest instant the preview may be refreshed after a selection change.
     preview_dirty_since: Option<Instant>,
     /// Active keyboard layout mapping for configurable key bindings.
@@ -282,9 +268,7 @@ impl<E: NavigationEngine> App<E> {
             show_help: false,
             show_object_ids: false,
             pending_navigation: None,
-            spinner_state: SpinnerState::Idle,
-            spinner_tick: 0,
-            loading_until: None,
+            spinner: Spinner::new(),
             preview_dirty_since: None,
             keymap,
             spawner,
@@ -518,8 +502,6 @@ impl<E: NavigationEngine> App<E> {
         if remaining.is_empty() {
             self.position_cursor_and_scroll(&materialised);
             self.pending_navigation = None;
-            self.spinner_state = SpinnerState::Idle;
-            self.spinner_tick = 0;
             return WalkOutcome::Success(NavigationPath::from_segments(materialised));
         }
 
@@ -541,7 +523,6 @@ impl<E: NavigationEngine> App<E> {
                     awaited: AwaitedResource::Continue,
                     prereq_expanded,
                 });
-                self.spinner_state = SpinnerState::NavigatingToPin;
                 return WalkOutcome::PartialAt(partial);
             }
 
@@ -600,7 +581,6 @@ impl<E: NavigationEngine> App<E> {
                             awaited: AwaitedResource::ObjectExpansion(oid),
                             prereq_expanded,
                         });
-                        self.spinner_state = SpinnerState::NavigatingToPin;
                         self.position_cursor_and_scroll(&materialised);
                         return WalkOutcome::PartialAt(partial);
                     }
@@ -630,7 +610,6 @@ impl<E: NavigationEngine> App<E> {
                             awaited: AwaitedResource::ObjectExpansion(oid),
                             prereq_expanded,
                         });
-                        self.spinner_state = SpinnerState::NavigatingToPin;
                         self.position_cursor_and_scroll(&materialised);
                         return WalkOutcome::PartialAt(partial);
                     }
@@ -679,7 +658,6 @@ impl<E: NavigationEngine> App<E> {
                             awaited: AwaitedResource::CollectionPage(cid.0),
                             prereq_expanded,
                         });
-                        self.spinner_state = SpinnerState::NavigatingToPin;
                         self.position_cursor_and_scroll(&materialised);
                         return WalkOutcome::PartialAt(partial);
                     }
@@ -694,8 +672,6 @@ impl<E: NavigationEngine> App<E> {
         let final_path = NavigationPath::from_segments(materialised.clone());
         self.position_cursor_and_scroll(&materialised);
         self.pending_navigation = None;
-        self.spinner_state = SpinnerState::Idle;
-        self.spinner_tick = 0;
         WalkOutcome::Success(final_path)
     }
 
@@ -1100,8 +1076,6 @@ impl<E: NavigationEngine> App<E> {
 
                 // Cancel any in-progress navigation before starting a new one (RT-A1).
                 self.pending_navigation = None;
-                self.spinner_state = SpinnerState::Idle;
-                self.spinner_tick = 0;
                 self.navigate_to_path(thread_id, &nav_path);
                 self.focus = Focus::StackFrames;
             }
@@ -1322,14 +1296,11 @@ impl<E: NavigationEngine> App<E> {
                         }
                         AwaitedResource::Continue => {}
                     }
-                    let has_loading = self.has_loading_shown_pending();
-                    if has_loading {
-                        self.spinner_state = SpinnerState::Resolving;
-                    } else {
-                        self.spinner_state = SpinnerState::Idle;
-                        self.spinner_tick = 0;
-                        self.loading_until = None;
-                    }
+                    // Explicit cancellation: clear instantly rather than holding
+                    // the minimum-display timer (which would read as a stuck
+                    // spinner). The same tick's `update_spinner_state` restores
+                    // `Resolving` if unrelated loads are still pending.
+                    self.spinner.clear();
                     return AppAction::Continue;
                 }
                 // Cancel any in-flight expansion of the node under the cursor,
@@ -1794,8 +1765,6 @@ impl<E: NavigationEngine> App<E> {
                         .is_some_and(|p| p.awaited == AwaitedResource::CollectionPage(cid))
                     {
                         self.pending_navigation = None;
-                        self.spinner_state = SpinnerState::Idle;
-                        self.spinner_tick = 0;
                         self.ui_status =
                             Some("Failed to navigate — object not resolvable".to_string());
                         self.ui_status_since = Some(Instant::now());
@@ -1991,8 +1960,6 @@ impl<E: NavigationEngine> App<E> {
                         .is_some_and(|p| p.awaited == AwaitedResource::ObjectExpansion(object_id))
                     {
                         self.pending_navigation = None;
-                        self.spinner_state = SpinnerState::Idle;
-                        self.spinner_tick = 0;
                         self.ui_status =
                             Some("Failed to navigate — object not resolvable".to_string());
                         self.ui_status_since = Some(Instant::now());
@@ -2075,52 +2042,9 @@ impl<E: NavigationEngine> App<E> {
         None
     }
 
-    /// Recomputes `spinner_state` from all pending operation maps and
-    /// the `loading_until` minimum-display timer. Must be called once
-    /// per tick, after `poll_expansions()` + `poll_pages()`.
-    fn update_spinner_state(&mut self) {
-        let prev = self.spinner_state;
-
-        // NavigatingToPin takes priority over Resolving.
-        let nav_active = self.pending_navigation.is_some();
-        let has_loading = self.has_loading_shown_pending();
-
-        let computed = if nav_active {
-            SpinnerState::NavigatingToPin
-        } else if has_loading {
-            SpinnerState::Resolving
-        } else {
-            SpinnerState::Idle
-        };
-
-        // Minimum display: keep spinner visible until loading_until.
-        let timer_active = self.loading_until.is_some_and(|t| Instant::now() < t);
-
-        if computed != SpinnerState::Idle {
-            // Arm the timer on Idle → non-Idle transition only.
-            if prev == SpinnerState::Idle {
-                self.loading_until = Some(Instant::now() + MINIMUM_SPINNER_DURATION);
-            }
-            self.spinner_state = computed;
-        } else if timer_active {
-            // Operations done but minimum display not expired —
-            // keep the current spinner_state visible (it may be
-            // non-Idle from a normal timer arm, or already Idle
-            // if Escape explicitly cleared it — in either case
-            // the render is correct as-is).
-        } else {
-            // Both conditions false: clear spinner.
-            self.spinner_state = SpinnerState::Idle;
-            self.loading_until = None;
-        }
-    }
-
     /// Renders the current state into a ratatui `Frame`.
     pub fn render(&mut self, frame: &mut ratatui::Frame) {
-        // Advance spinner when any spinner is active.
-        if self.spinner_state != SpinnerState::Idle {
-            self.spinner_tick = self.spinner_tick.wrapping_add(1);
-        }
+        self.spinner.advance();
         if self.last_memory_log.elapsed() >= Duration::from_secs(20) {
             #[cfg(feature = "dev-profiling")]
             {
@@ -2277,8 +2201,8 @@ impl<E: NavigationEngine> App<E> {
                 last_warning: last_warning.as_deref(),
                 file_indexed_pct,
                 pinned_hidden_count,
-                spinner_state: self.spinner_state,
-                spinner_tick: self.spinner_tick,
+                spinner_state: self.spinner.state,
+                spinner_tick: self.spinner.tick,
                 walker_info: self.current_walker_info(),
                 mem_skeleton,
                 mem_cache,
@@ -2288,7 +2212,7 @@ impl<E: NavigationEngine> App<E> {
         );
 
         if let Some(area) = help_area {
-            let ctx = if self.spinner_state != SpinnerState::Idle {
+            let ctx = if self.spinner.state != SpinnerState::Idle {
                 HelpContext::Navigating
             } else {
                 match self.focus {
