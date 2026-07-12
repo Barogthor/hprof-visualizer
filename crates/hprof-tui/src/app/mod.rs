@@ -28,7 +28,9 @@ use async_ops::{
     EXPANSION_LOADING_THRESHOLD, PendingExpansion, PendingPage, SNAPSHOT_CHUNK_PAGE_LIMIT,
 };
 use hprof_engine::NavigationEngine;
-use pin_navigation::{AwaitedResource, PendingNavigation};
+#[cfg(test)]
+use pin_navigation::AwaitedResource;
+use pin_navigation::PendingNavigation;
 use spawner::{TaskSpawner, ThreadPoolSpawner};
 use spinner::Spinner;
 pub use spinner::SpinnerState;

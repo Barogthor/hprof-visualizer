@@ -5059,17 +5059,12 @@ mod spinner_state_tests {
 
         // Set non-idle.
         app.spinner.state = SpinnerState::Resolving;
-        // Simulate what render does:
-        if app.spinner.state != SpinnerState::Idle {
-            app.spinner.tick = app.spinner.tick.wrapping_add(1);
-        }
+        app.spinner.advance();
         assert_eq!(app.spinner.tick, 1);
 
         // Set back to Idle — should not increment.
         app.spinner.state = SpinnerState::Idle;
-        if app.spinner.state != SpinnerState::Idle {
-            app.spinner.tick = app.spinner.tick.wrapping_add(1);
-        }
+        app.spinner.advance();
         assert_eq!(app.spinner.tick, 1, "tick must not change when Idle");
     }
 

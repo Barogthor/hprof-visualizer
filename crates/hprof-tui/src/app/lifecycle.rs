@@ -13,7 +13,8 @@ use crossterm::event::{self, Event, KeyEventKind};
 use hprof_engine::NavigationEngine;
 use ratatui::{Terminal, backend::CrosstermBackend};
 
-use super::{App, AppAction, AwaitedResource};
+use super::pin_navigation::AwaitedResource;
+use super::{App, AppAction};
 use crate::{input, keymap::Keymap};
 
 /// RAII guard ensuring terminal cleanup on drop, even if a panic occurs.

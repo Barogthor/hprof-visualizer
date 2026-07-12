@@ -4,8 +4,8 @@
 //! [`AsyncOps`] groups the three in-flight `pending_*` maps with the
 //! [`TaskSpawner`] that populates them. `start_object_expansion`,
 //! `start_collection_page_load` and `start_collection` are the sole
-//! producers; `poll_pages` (here) and `poll_expansions` (still in
-//! `mod.rs`) are the consumers.
+//! producers; `poll_pages` and `poll_expansions` (both here) are the
+//! consumers.
 
 use std::{
     collections::HashMap,
@@ -19,8 +19,8 @@ use std::{
 use hprof_engine::{CollectionPage, FieldInfo, NavigationEngine};
 
 use super::App;
-use super::AwaitedResource;
 use super::PendingNavigation;
+use super::pin_navigation::AwaitedResource;
 use super::spawner::{JobHandle, JobPriority, TaskSpawner};
 use crate::favorites::PinnedSnapshot;
 use crate::views::stack_view::{
@@ -245,8 +245,10 @@ impl<E: NavigationEngine> App<E> {
 
     /// Polls in-flight collection page receivers.
     ///
-    /// Handles fallback object expansions internally (no return value).
-    /// Resumes any pending navigation whose awaited `CollectionPage` just loaded.
+    /// Delegates the drain to [`Self::drain_pending_pages`] (regular pages)
+    /// and [`Self::drain_pinned_pages`] (pinned-snapshot pages). Handles
+    /// fallback object expansions internally (no return value). Resumes any
+    /// pending navigation whose awaited `CollectionPage` just loaded.
     pub(super) fn poll_pages(&mut self)
     where
         E: Send + Sync + 'static,

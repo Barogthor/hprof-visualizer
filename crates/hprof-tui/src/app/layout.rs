@@ -1,9 +1,10 @@
 //! Frame rendering: area layout, panel widgets, and status-line resolution.
 //!
 //! `App::render` is the single entry point called once per event-loop tick
-//! (see `run_loop` in `app::mod`); it owns the area/constraint math and the
-//! draw order for all panels. `resolve_status_line` and `format_memory_log`
-//! are free functions kept here alongside their only caller.
+//! (see `run_loop` in `app::lifecycle`); it owns the area/constraint math and
+//! the draw order for all panels. `resolve_status_line` and
+//! `format_memory_log` are free functions kept here alongside their only
+//! caller.
 
 use std::time::{Duration, Instant};
 

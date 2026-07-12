@@ -28,6 +28,7 @@ pub enum SpinnerState {
 /// Consolidated spinner state: displayed phase, animation frame, and the
 /// anti-flicker minimum-display timer.
 pub(crate) struct Spinner {
+    /// Current displayed phase; sole authority is [`Spinner::recompute`].
     pub(crate) state: SpinnerState,
     /// Animation frame counter, advanced once per render while non-Idle.
     pub(crate) tick: u8,

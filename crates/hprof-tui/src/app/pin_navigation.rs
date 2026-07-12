@@ -493,7 +493,7 @@ impl<E: NavigationEngine> App<E> {
         let current_object_id = self.stack_state.as_ref().and_then(|s| {
             let fields = s.object_static_fields().get(&oid)?;
             let field = fields.get(si.0)?;
-            if let hprof_engine::FieldValue::ObjectRef { id, .. } = field.value {
+            if let FieldValue::ObjectRef { id, .. } = field.value {
                 Some(id)
             } else {
                 None
@@ -633,7 +633,7 @@ impl<E: NavigationEngine> App<E> {
                         self.stack_state.as_ref().and_then(|s| {
                             let fields = s.object_static_fields().get(&oid)?;
                             let field = fields.get(si.0)?;
-                            if let hprof_engine::FieldValue::ObjectRef { id, .. } = field.value {
+                            if let FieldValue::ObjectRef { id, .. } = field.value {
                                 Some(id)
                             } else {
                                 None
