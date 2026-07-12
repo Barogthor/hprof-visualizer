@@ -250,19 +250,20 @@ pub(crate) fn walk_collection_background(
             return;
         }
     };
-    let short_name = class_name.rsplit('.').next().unwrap_or(class_name.as_str());
-
-    match short_name {
-        "HashMap" | "LinkedHashMap" => {
+    // Dispatch by the package-qualified name, exactly like `get_page` and the
+    // `collection_registry` (MAJ-1): a homonymous user class (e.g.
+    // `com.acme.HashMap`) must not be walked as its JDK namesake.
+    match class_name.as_str() {
+        "java.util.HashMap" | "java.util.LinkedHashMap" => {
             walk_hash_map(&*accessor, &raw, false, &tx, &progress, &cancel, &counter);
         }
-        "ConcurrentHashMap" => {
+        "java.util.concurrent.ConcurrentHashMap" => {
             walk_hash_map(&*accessor, &raw, true, &tx, &progress, &cancel, &counter);
         }
-        "LinkedList" => {
+        "java.util.LinkedList" => {
             walk_linked_list(&*accessor, &raw, &tx, &progress, &cancel, &counter);
         }
-        "HashSet" | "LinkedHashSet" => {
+        "java.util.HashSet" | "java.util.LinkedHashSet" => {
             walk_hash_set(&*accessor, &raw, &tx, &progress, &cancel, &counter);
         }
         _ => {
@@ -428,7 +429,7 @@ fn walk_hash_set(
 
     let concurrent = accessor
         .class_name(map_raw.class_object_id)
-        .map(|cn| cn.rsplit('.').next().unwrap_or(cn) == "ConcurrentHashMap")
+        .map(|cn| cn == "java.util.concurrent.ConcurrentHashMap")
         .unwrap_or(false);
 
     walk_hash_map(
@@ -995,6 +996,62 @@ mod tests {
         assert!(matches!(msgs.last().unwrap(), WalkMessage::Complete));
         // Only 1 entry (cycle broken by visited guard)
         assert_eq!(progress, 1);
+    }
+
+    /// MAJ-1: the background walker must dispatch by the same package-qualified
+    /// name as `get_page`/the registry, not by short name. A user class
+    /// `com.acme.HashMap` is refused by `get_page`, so the walker must not walk it
+    /// as a JDK HashMap — decoding arbitrary `table`/`next` fields and filling the
+    /// non-evictable offset cache for a collection pagination will never serve.
+    #[test]
+    fn walk_homonymous_non_jdk_hashmap_is_not_walked() {
+        let id_size: u32 = 8;
+        let (str_size, str_table, str_key, str_value, str_next) =
+            (10u64, 11u64, 12u64, 13u64, 14u64);
+        let (str_cn, str_node_cn) = (15u64, 16u64);
+
+        let mut hm_data = Vec::new();
+        hm_data.extend_from_slice(&1i32.to_be_bytes());
+        hm_data.extend_from_slice(&0x500u64.to_be_bytes());
+
+        let mut node_data = Vec::new();
+        node_data.extend_from_slice(&0x1000u64.to_be_bytes());
+        node_data.extend_from_slice(&0x2000u64.to_be_bytes());
+        node_data.extend_from_slice(&0u64.to_be_bytes());
+
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+            .add_string(str_size, "size")
+            .add_string(str_table, "table")
+            .add_string(str_key, "key")
+            .add_string(str_value, "value")
+            .add_string(str_next, "next")
+            .add_string(str_cn, "com/acme/HashMap")
+            .add_string(str_node_cn, "com/acme/HashMap$Node")
+            .add_class(1, 1000, 0, str_cn)
+            .add_class(2, 2000, 0, str_node_cn)
+            .add_class_dump(1000, 0, 4 + id_size, &[(str_size, 10), (str_table, 2)])
+            .add_class_dump(
+                2000,
+                0,
+                id_size * 3,
+                &[(str_key, 2), (str_value, 2), (str_next, 2)],
+            )
+            .add_instance(0x100, 0, 1000, &hm_data)
+            .add_object_array(0x500, 0, 2000, &[0x200u64])
+            .add_instance(0x200, 0, 2000, &node_data)
+            .build();
+
+        let hfile = hfile_from_bytes(&bytes);
+        let (_msgs, progress) = run_walk(&hfile, 0x100);
+
+        assert_eq!(
+            progress, 0,
+            "a non-JDK homonym must not be walked as a HashMap"
+        );
+        assert!(
+            !hfile.index.contains_offset(&0x200),
+            "the walker must not have decoded and cached the node's offset"
+        );
     }
 
     #[test]
