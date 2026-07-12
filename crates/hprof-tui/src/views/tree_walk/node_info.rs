@@ -9,7 +9,7 @@
 
 use hprof_engine::{FieldValue, VariableValue};
 
-use crate::views::stack_view::{NavigationPath, PathSegment, RenderCursor};
+use crate::views::stack_view::{PathSegment, RenderCursor};
 
 use super::{CursorCollector, NodeKind, TreeNode, TreeVisitor};
 
@@ -34,14 +34,9 @@ pub(crate) enum CursorNodeKind {
 }
 
 /// One resolved row: its [`CursorNodeKind`] plus the `object_id`, collection
-/// `entry_count`, `chunk` triple, and `path` that the selection-resolution
-/// logic ([`StackState::node_at_cursor`](crate::views::stack_view::StackState))
+/// `entry_count`, and `chunk` triple that the selection-resolution logic
+/// ([`StackState::node_at_cursor`](crate::views::stack_view::StackState))
 /// reads. Built index-aligned with `flat_items()` from the same walk.
-///
-/// `path` is retained as the row's semantic identity for future consumers even
-/// though the current O(1) selectors resolve purely from `kind`/`object_id`/
-/// `entry_count`/`chunk`; hence the field-level `dead_code` allowance.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct CursorNodeInfo {
     /// Kind discriminant of the row.
@@ -53,8 +48,6 @@ pub(crate) struct CursorNodeInfo {
     /// For a `ChunkHeader` row: `(collection_id, offset, limit)`, resolving
     /// `selected_chunk_info` in one read. `None` for every other kind.
     pub chunk: Option<(u64, usize, usize)>,
-    /// Semantic identity of the row (same as the aligned `RenderCursor`'s path).
-    pub path: NavigationPath,
 }
 
 impl CursorNodeInfo {
@@ -66,7 +59,6 @@ impl CursorNodeInfo {
             object_id: None,
             entry_count: None,
             chunk: None,
-            path: NavigationPath::from_segments(Vec::new()),
         }
     }
 }
@@ -109,7 +101,7 @@ fn info_of(node: &TreeNode<'_>) -> CursorNodeInfo {
         NodeKind::Var(var, _) => (CursorNodeKind::Var, var_entry_count(&var.value)),
         NodeKind::Field(field, _, _) => (CursorNodeKind::Field, field_entry_count(&field.value)),
         NodeKind::StaticHeader => (CursorNodeKind::StaticHeader, None),
-        NodeKind::Static(field, _) => (CursorNodeKind::Static, field_entry_count(&field.value)),
+        NodeKind::Static(field) => (CursorNodeKind::Static, field_entry_count(&field.value)),
         NodeKind::Entry(entry) => (CursorNodeKind::Entry, field_entry_count(&entry.value)),
         NodeKind::ChunkHeader { .. } => (CursorNodeKind::ChunkHeader, None),
         NodeKind::NoFields => (CursorNodeKind::NoFields, None),
@@ -117,14 +109,12 @@ fn info_of(node: &TreeNode<'_>) -> CursorNodeInfo {
         NodeKind::Loading => (CursorNodeKind::Loading, None),
         NodeKind::Overflow { .. } => (CursorNodeKind::Overflow, None),
         NodeKind::NoLocals => (CursorNodeKind::NoLocals, None),
-        NodeKind::NoFrames => (CursorNodeKind::NoFrames, None),
     };
     CursorNodeInfo {
         kind,
         object_id: node.object_id,
         entry_count,
         chunk: chunk_of(node),
-        path: node.path.clone(),
     }
 }
 

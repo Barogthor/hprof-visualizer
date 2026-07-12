@@ -12,9 +12,9 @@ use hprof_engine::{FieldValue, NavigationEngine, VariableValue};
 use super::App;
 use super::spawner::JobPriority;
 use crate::views::stack_view::{
-    ChunkState, CollectionChunks, CollectionId, EntryIdx, ExpansionPhase, FieldIdx, FrameId,
-    NavigationPath, NavigationPathBuilder, PathSegment, RenderCursor, StaticFieldIdx, ThreadId,
-    VarIdx, compute_chunk_ranges,
+    CollectionChunks, CollectionId, EntryIdx, ExpansionPhase, FieldIdx, FrameId, NavigationPath,
+    NavigationPathBuilder, PathSegment, RenderCursor, StaticFieldIdx, ThreadId, VarIdx,
+    compute_chunk_ranges,
 };
 
 /// Outcome of a [`App::navigate_to_path`] walk.
@@ -83,24 +83,6 @@ struct DeferCtx<'a> {
 }
 
 impl<E: NavigationEngine> App<E> {
-    #[allow(dead_code)]
-    fn expand_object_sync(&mut self, object_id: u64, path: &NavigationPath) -> bool {
-        let Some(fields) = self.engine.expand_object(object_id) else {
-            return false;
-        };
-        let static_fields = self
-            .engine
-            .class_of_object(object_id)
-            .map(|cid| self.engine.get_static_fields(cid))
-            .unwrap_or_default();
-        let Some(stack_state) = &mut self.stack_state else {
-            return false;
-        };
-        stack_state.set_expansion_done_at_path(path, object_id, fields);
-        stack_state.set_static_fields(object_id, static_fields);
-        true
-    }
-
     fn root_object_id_for_var(&self, frame_id: u64, var_idx: usize) -> Option<u64> {
         self.stack_state.as_ref().and_then(|stack_state| {
             stack_state
@@ -131,84 +113,6 @@ impl<E: NavigationEngine> App<E> {
                     }
                 })
         })
-    }
-
-    #[allow(dead_code)]
-    fn ensure_collection_entry_loaded(&mut self, collection_id: u64, entry_index: usize) -> bool {
-        let mut needs_init = false;
-        let mut total_count = 0u64;
-
-        if let Some(stack_state) = &self.stack_state {
-            if let Some(cc) = stack_state.expansion.collection_chunks.get(&collection_id) {
-                total_count = cc.total_count;
-                if cc.find_entry(entry_index).is_some() {
-                    return true;
-                }
-            } else {
-                needs_init = true;
-            }
-        } else {
-            return false;
-        }
-
-        if needs_init {
-            let Some(first_page) = self.engine.get_page(collection_id, 0, 100) else {
-                return false;
-            };
-            total_count = first_page.total_count;
-            let chunks = CollectionChunks {
-                total_count,
-                eager_page: Some(first_page),
-                chunk_pages: compute_chunk_ranges(total_count)
-                    .into_iter()
-                    .map(|(o, _)| (o, ChunkState::Collapsed))
-                    .collect(),
-            };
-            if let Some(stack_state) = &mut self.stack_state {
-                stack_state
-                    .expansion
-                    .collection_chunks
-                    .insert(collection_id, chunks);
-            }
-        }
-
-        if let Some(stack_state) = &self.stack_state
-            && let Some(cc) = stack_state.expansion.collection_chunks.get(&collection_id)
-        {
-            if cc.find_entry(entry_index).is_some() {
-                return true;
-            }
-            total_count = cc.total_count;
-        }
-
-        let (offset, limit) = if entry_index < 100 {
-            (0usize, (total_count as usize).min(100))
-        } else if let Some((offset, limit)) = compute_chunk_ranges(total_count)
-            .into_iter()
-            .find(|(offset, limit)| entry_index >= *offset && entry_index < *offset + *limit)
-        {
-            (offset, limit)
-        } else {
-            return false;
-        };
-
-        let Some(page) = self.engine.get_page(collection_id, offset, limit) else {
-            return false;
-        };
-        if let Some(stack_state) = &mut self.stack_state
-            && let Some(cc) = stack_state
-                .expansion
-                .collection_chunks
-                .get_mut(&collection_id)
-        {
-            if offset == 0 {
-                cc.eager_page = Some(page);
-            } else {
-                cc.chunk_pages.insert(offset, ChunkState::Loaded(page));
-            }
-            return cc.find_entry(entry_index).is_some();
-        }
-        false
     }
 
     fn collection_entry_object_id(&self, collection_id: u64, entry_index: usize) -> Option<u64> {

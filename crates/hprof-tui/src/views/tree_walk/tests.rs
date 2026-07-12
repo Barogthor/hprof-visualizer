@@ -71,7 +71,6 @@ enum KindTag {
     Loading,
     Overflow,
     NoLocals,
-    NoFrames,
 }
 
 fn tag_of(kind: &NodeKind<'_>) -> KindTag {
@@ -88,7 +87,6 @@ fn tag_of(kind: &NodeKind<'_>) -> KindTag {
         NodeKind::Loading => KindTag::Loading,
         NodeKind::Overflow { .. } => KindTag::Overflow,
         NodeKind::NoLocals => KindTag::NoLocals,
-        NodeKind::NoFrames => KindTag::NoFrames,
     }
 }
 

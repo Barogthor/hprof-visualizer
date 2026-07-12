@@ -52,7 +52,6 @@ impl TreeVisitor for CursorCollector {
             NodeKind::ChunkHeader { offset, .. } => {
                 RenderCursor::ChunkSection(path, ChunkOffset(*offset))
             }
-            NodeKind::NoFrames => RenderCursor::NoFrames,
         };
         self.items.push(cursor);
     }
@@ -117,7 +116,7 @@ mod tests {
             }),
             collect_one(NodeKind::Var(&var, 0)),
             collect_one(NodeKind::Field(&field, 0, 1)),
-            collect_one(NodeKind::Static(&field, 0)),
+            collect_one(NodeKind::Static(&field)),
             collect_one(NodeKind::Entry(&entry)),
             collect_one(NodeKind::NoLocals),
         ];
@@ -152,10 +151,6 @@ mod tests {
         assert!(matches!(
             collect_one(NodeKind::StaticHeader),
             RenderCursor::SectionHeader(_)
-        ));
-        assert!(matches!(
-            collect_one(NodeKind::NoFrames),
-            RenderCursor::NoFrames
         ));
     }
 

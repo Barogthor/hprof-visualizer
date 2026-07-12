@@ -203,14 +203,12 @@ impl TreeVisitor for MetadataVisitor<'_> {
             // `[static fields]` section is always omitted
             // (`WalkCtx::omit_static_section`), so `StaticHeader`/`Static`/
             // `Overflow` never fire; `Loading`/`Failed` never arise from
-            // Snapshot's phase resolution; `NoFrames` is only synthesised by
-            // the flat-list adapter, never by the walker. Kept for match
-            // exhaustiveness with the same inert, no-metadata treatment.
+            // Snapshot's phase resolution. Kept for match exhaustiveness with
+            // the same inert, no-metadata treatment.
             NodeKind::StaticHeader
             | NodeKind::Static(..)
             | NodeKind::Overflow { .. }
-            | NodeKind::Loading
-            | NodeKind::NoFrames => {
+            | NodeKind::Loading => {
                 self.push_row(None);
             }
         }

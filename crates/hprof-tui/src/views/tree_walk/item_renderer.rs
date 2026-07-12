@@ -9,11 +9,11 @@
 //! wired onto the unified walker (TUI-04/05), after
 //! [`CursorCollector`](super::CursorCollector).
 //!
-//! Scope: Live (`TreeRoot::Frame`) and Snapshot / Derived (`TreeRoot::Frame` /
-//! `TreeRoot::Subtree`) modes. Task 3.2a closed the `NodeKind::Cyclic` payload
-//! gap (the node now carries the referencing field + parent object id, so the
-//! exact `↻` marker is rendered without re-derivation) and added the Subtree
-//! synthetic-root indent offset plus the `▪ [hidden: …]` overlay. Task 3.2b
+//! Scope: Live and Snapshot (`TreeRoot::Frame` / `TreeRoot::Subtree`) modes.
+//! Task 3.2a closed the `NodeKind::Cyclic` payload gap (the node now carries
+//! the referencing field + parent object id, so the exact `↻` marker is
+//! rendered without re-derivation) and added the Subtree synthetic-root
+//! indent offset plus the `▪ [hidden: …]` overlay. Task 3.2b
 //! made `render_variable_tree` an adapter over this visitor and ported the
 //! Snapshot-only `unavailable` (`?`) row — an object ref with no captured data
 //! in any of `TreeData`'s three maps, exactly as the old `object_ref_state`
@@ -174,7 +174,7 @@ impl ItemRenderer<'_> {
             NodeKind::Frame { frame_id, expanded } => self.visit_frame(*frame_id, *expanded, &ind),
             NodeKind::Var(var, idx) => self.visit_var(var, *idx, &node.phase, &ind),
             NodeKind::Field(field, ..) => self.visit_field_row(field, &node.phase, &ind),
-            NodeKind::Static(field, _) => self.visit_field_row(field, &node.phase, &ind),
+            NodeKind::Static(field) => self.visit_field_row(field, &node.phase, &ind),
             NodeKind::StaticHeader => self.visit_static_header(node, &ind),
             NodeKind::Entry(entry) => self.visit_entry(entry, &node.phase, &ind),
             NodeKind::ChunkHeader {
@@ -194,7 +194,6 @@ impl ItemRenderer<'_> {
                 self.push_plain(&ind, &text, THEME.null_value);
             }
             NodeKind::NoLocals => self.push_plain(&ind, "(no locals)", THEME.null_value),
-            NodeKind::NoFrames => self.push_plain("", "(no frames)", THEME.null_value),
         }
     }
 
@@ -471,7 +470,7 @@ impl ItemRenderer<'_> {
                     THEME.null_value,
                 ))));
             }
-            NodeKind::Field(field, ..) | NodeKind::Static(field, _) => {
+            NodeKind::Field(field, ..) | NodeKind::Static(field) => {
                 let text = format!("{}  \u{25AA} [hidden: {}]", self.indent(node), field.name);
                 self.items.push(ListItem::new(Line::from(Span::styled(
                     text,

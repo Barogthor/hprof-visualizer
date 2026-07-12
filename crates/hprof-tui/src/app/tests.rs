@@ -1223,11 +1223,10 @@ mod object_expansion {
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let exp_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
         app.async_ops.pending_expansions.insert(
-            exp_path.clone(),
+            exp_path,
             PendingExpansion {
                 rx,
                 object_id: 42,
-                path: exp_path,
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: false,
                 handle: JobHandle::detached(),
@@ -1282,7 +1281,6 @@ mod object_expansion {
             PendingExpansion {
                 rx,
                 object_id: 42,
-                path: exp_path.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: false,
                 handle: JobHandle::detached(),
@@ -1369,11 +1367,10 @@ mod object_expansion {
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let exp_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
         app.async_ops.pending_expansions.insert(
-            exp_path.clone(),
+            exp_path,
             PendingExpansion {
                 rx,
                 object_id: 42,
-                path: exp_path,
                 started: Instant::now(),
                 loading_shown: false,
                 handle: JobHandle::detached(),
@@ -2930,11 +2927,10 @@ mod loading_and_warnings {
         drop(tx); // disconnect
         let exp_path = NavigationPathBuilder::new(FrameId(100), VarIdx(0)).build();
         app.async_ops.pending_expansions.insert(
-            exp_path.clone(),
+            exp_path,
             PendingExpansion {
                 rx,
                 object_id: 77,
-                path: exp_path,
                 started: Instant::now(),
                 loading_shown: false,
                 handle: JobHandle::detached(),
@@ -2984,7 +2980,6 @@ mod loading_and_warnings {
             PendingExpansion {
                 rx,
                 object_id: 99,
-                path: exp_path.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: false,
                 handle: JobHandle::detached(),
@@ -4700,11 +4695,10 @@ mod spinner_state_tests {
         let (tx, rx) = mpsc::channel();
         let path = NavigationPathBuilder::frame_only(FrameId(0));
         app.async_ops.pending_expansions.insert(
-            path.clone(),
+            path,
             PendingExpansion {
                 rx,
                 object_id: 1,
-                path: path.clone(),
                 started: Instant::now(),
                 loading_shown: false,
                 handle: JobHandle::detached(),
@@ -4731,7 +4725,6 @@ mod spinner_state_tests {
             PendingExpansion {
                 rx,
                 object_id: 1,
-                path: path.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: false,
                 handle: JobHandle::detached(),
@@ -4755,11 +4748,10 @@ mod spinner_state_tests {
         let (tx1, rx1) = mpsc::channel();
         let path1 = NavigationPathBuilder::frame_only(FrameId(0));
         app.async_ops.pending_expansions.insert(
-            path1.clone(),
+            path1,
             PendingExpansion {
                 rx: rx1,
                 object_id: 10,
-                path: path1.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
                 handle: JobHandle::detached(),
@@ -4769,11 +4761,10 @@ mod spinner_state_tests {
         let (_tx2, rx2) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path2 = NavigationPathBuilder::new(FrameId(0), VarIdx(0)).build();
         app.async_ops.pending_expansions.insert(
-            path2.clone(),
+            path2,
             PendingExpansion {
                 rx: rx2,
                 object_id: 20,
-                path: path2.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
                 handle: JobHandle::detached(),
@@ -4828,11 +4819,10 @@ mod spinner_state_tests {
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path = NavigationPathBuilder::frame_only(FrameId(0));
         app.async_ops.pending_expansions.insert(
-            path.clone(),
+            path,
             PendingExpansion {
                 rx,
                 object_id: 99,
-                path: path.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
                 handle: JobHandle::detached(),
@@ -4916,11 +4906,10 @@ mod spinner_state_tests {
         let (_tx1, rx1) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path1 = NavigationPathBuilder::frame_only(FrameId(0));
         app.async_ops.pending_expansions.insert(
-            path1.clone(),
+            path1,
             PendingExpansion {
                 rx: rx1,
                 object_id: 42,
-                path: path1.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
                 handle: JobHandle::detached(),
@@ -4960,11 +4949,10 @@ mod spinner_state_tests {
         let (_tx1, rx1) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path1 = NavigationPathBuilder::frame_only(FrameId(0));
         app.async_ops.pending_expansions.insert(
-            path1.clone(),
+            path1,
             PendingExpansion {
                 rx: rx1,
                 object_id: 42,
-                path: path1.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
                 handle: JobHandle::detached(),
@@ -4975,11 +4963,10 @@ mod spinner_state_tests {
         let (_tx2, rx2) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path2 = NavigationPathBuilder::new(FrameId(0), VarIdx(0)).build();
         app.async_ops.pending_expansions.insert(
-            path2.clone(),
+            path2,
             PendingExpansion {
                 rx: rx2,
                 object_id: 99,
-                path: path2.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
                 handle: JobHandle::detached(),
@@ -5075,7 +5062,6 @@ mod spinner_state_tests {
             PendingExpansion {
                 rx,
                 object_id: 1,
-                path: path.clone(),
                 started: Instant::now(),
                 loading_shown: false,
                 handle: JobHandle::detached(),
@@ -5112,11 +5098,10 @@ mod spinner_state_tests {
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path = NavigationPathBuilder::frame_only(FrameId(0));
         app.async_ops.pending_expansions.insert(
-            path.clone(),
+            path,
             PendingExpansion {
                 rx,
                 object_id: 1,
-                path: path.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
                 handle: JobHandle::detached(),
@@ -5218,11 +5203,10 @@ mod spinner_state_tests {
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path = NavigationPathBuilder::frame_only(FrameId(0));
         app.async_ops.pending_expansions.insert(
-            path.clone(),
+            path,
             PendingExpansion {
                 rx,
                 object_id: 1,
-                path: path.clone(),
                 started: Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10),
                 loading_shown: true,
                 handle: JobHandle::detached(),

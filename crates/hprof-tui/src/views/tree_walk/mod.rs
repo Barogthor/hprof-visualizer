@@ -47,10 +47,7 @@ pub(crate) struct TreeNode<'a> {
 /// The cursor consumer matches by variant tag only; payload fields are read by
 /// the render consumer ([`ItemRenderer`](super::ItemRenderer)) and the metadata
 /// consumer ([`MetadataVisitor`](super::MetadataVisitor)) — the latter reads
-/// `Field`'s `field_idx`/`parent_id` to rebuild `HideKey::Field`. `NoFrames` is
-/// the sole variant the walker never constructs (the flat-list consumer pushes
-/// [`RenderCursor::NoFrames`](super::super::stack_view::RenderCursor) directly
-/// when a walk yields zero nodes) — hence its variant-level `dead_code` allow.
+/// `Field`'s `field_idx`/`parent_id` to rebuild `HideKey::Field`.
 pub(crate) enum NodeKind<'a> {
     Frame {
         frame_id: u64,
@@ -64,9 +61,7 @@ pub(crate) enum NodeKind<'a> {
     /// local (never emitted) before this enrichment (Task 4.1).
     Field(&'a FieldInfo, usize, u64),
     StaticHeader, // `[static fields]` header
-    // `static_idx` is unread by every consumer (static fields have no
-    // `HideKey`); kept for symmetry with `Var`/`Field` and future metadata use.
-    Static(&'a FieldInfo, #[allow(dead_code)] usize),
+    Static(&'a FieldInfo),
     Entry(&'a EntryInfo), // one collection entry
     ChunkHeader {
         offset: usize,
@@ -91,10 +86,6 @@ pub(crate) enum NodeKind<'a> {
         hidden: usize,
     }, // `[+N more static fields]`
     NoLocals, // `(no locals)` frame row
-    /// Empty stack. Never constructed by the walker — the flat-list consumer
-    /// emits the empty-stack row directly; kept for `NodeKind` completeness.
-    #[allow(dead_code)]
-    NoFrames,
 }
 
 /// Receives one callback per visited node, in traversal order.
@@ -764,13 +755,7 @@ fn walk_static_rows<'a>(
             .build();
         let sid = field_object_id(&field.value);
         let phase = resolve_phase(ctx, &static_path, sid.unwrap_or(0));
-        emit(
-            v,
-            static_path.clone(),
-            NodeKind::Static(field, si),
-            phase,
-            sid,
-        );
+        emit(v, static_path.clone(), NodeKind::Static(field), phase, sid);
         walk_static_field_ref(ctx, &field.value, static_path, v, sctx);
     }
     if static_fields.len() > STATIC_FIELDS_RENDER_LIMIT {

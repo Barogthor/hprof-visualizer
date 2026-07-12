@@ -33,8 +33,6 @@ pub(super) const EXPANSION_LOADING_THRESHOLD: Duration = Duration::from_millis(2
 pub(super) struct PendingExpansion {
     pub(super) rx: Receiver<Option<Vec<FieldInfo>>>,
     pub(super) object_id: u64,
-    #[allow(dead_code)]
-    pub(super) path: NavigationPath,
     pub(super) started: Instant,
     pub(super) loading_shown: bool,
     /// Cancels the spawned job when this entry is dropped (removed from the
@@ -125,11 +123,10 @@ impl<E: NavigationEngine> App<E> {
             priority,
         );
         self.async_ops.pending_expansions.insert(
-            path.clone(),
+            path,
             PendingExpansion {
                 rx,
                 object_id,
-                path,
                 started: Instant::now(),
                 loading_shown: false,
                 handle,

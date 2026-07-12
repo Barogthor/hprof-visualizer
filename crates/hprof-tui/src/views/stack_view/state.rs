@@ -324,33 +324,6 @@ impl StackState {
         }
     }
 
-    /// Returns `(object_id, entry_count)` when on a collection-entry object field
-    /// pointing to a collection.
-    ///
-    /// The row's last segment is a `Field`, so the walk emits a `Field` node
-    /// whose resolved `object_id`/`entry_count` answer this in one read. A
-    /// navigable cyclic field (`CursorNodeKind::Cyclic`) is not a fresh
-    /// collection ref, so it resolves to `None`.
-    pub fn selected_collection_entry_obj_field_collection_info(&self) -> Option<(u64, u64)> {
-        let info = self.node_at_cursor()?;
-        match info.kind {
-            CursorNodeKind::Field => Self::collection_info_of(&info),
-            _ => None,
-        }
-    }
-
-    /// Returns the `ObjectRef` id when on a collection-entry object field.
-    ///
-    /// A navigable cyclic field (`CursorNodeKind::Cyclic`) points back to an
-    /// ancestor and is not a fresh expandable ref, so it resolves to `None`.
-    pub fn selected_collection_entry_obj_field_ref_id(&self) -> Option<u64> {
-        let info = self.node_at_cursor()?;
-        match info.kind {
-            CursorNodeKind::Field => Self::ref_id_of(&info),
-            _ => None,
-        }
-    }
-
     /// Returns the [`ChunkState`] for a specific chunk.
     pub fn chunk_state(&self, collection_id: u64, chunk_offset: usize) -> Option<&ChunkState> {
         self.expansion.chunk_state(collection_id, chunk_offset)
