@@ -3,7 +3,7 @@
 //!
 //! [`App::handle_stack_frames_input`] is the focus-scoped counterpart of
 //! `handle_thread_list_input` (in `input_thread_list`) and
-//! `handle_favorites_input` (in `mod.rs`). [`App::execute`] is the sole
+//! `handle_favorites_input` (in `input_favorites`). [`App::execute`] is the sole
 //! impure half of the `classify_cursor` → `command_for` → `execute`
 //! pipeline defined in `cursor_command`.
 

@@ -1,12 +1,12 @@
 //! Thread-list-focus input handling and the debounced stack preview it drives.
 //!
 //! [`App::handle_thread_list_input`] is the focus-scoped counterpart of
-//! `handle_stack_frames_input` / `handle_favorites_input` in `mod.rs`. This
-//! module also owns the preview-refresh debounce ([`PREVIEW_DEBOUNCE`]):
-//! selection changes mark the preview dirty immediately, but the actual
-//! `get_stack_frames` engine call is deferred until the selection has been
-//! stable for the debounce window (TUI-17) — avoiding one synchronous engine
-//! call per key repeat while holding Up/Down.
+//! `handle_stack_frames_input` (in `input_stack`) and `handle_favorites_input`
+//! (in `input_favorites`). This module also owns the preview-refresh debounce
+//! ([`PREVIEW_DEBOUNCE`]): selection changes mark the preview dirty
+//! immediately, but the actual `get_stack_frames` engine call is deferred
+//! until the selection has been stable for the debounce window (TUI-17) —
+//! avoiding one synchronous engine call per key repeat while holding Up/Down.
 
 use std::time::{Duration, Instant};
 
