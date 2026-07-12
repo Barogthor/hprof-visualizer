@@ -12,6 +12,7 @@ mod input_thread_list;
 mod layout;
 mod lifecycle;
 mod pin_navigation;
+mod session;
 mod spawner;
 mod spinner;
 

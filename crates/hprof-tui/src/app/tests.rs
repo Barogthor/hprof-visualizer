@@ -789,6 +789,36 @@ mod thread_navigation {
         assert_eq!(app.focus, Focus::ThreadList);
         assert_eq!(app.thread_list.filter(), "w");
     }
+
+    /// Les touches de navigation se comportent à l'identique que la recherche soit
+    /// active ou non — l'invariant que la dédup de `thread_list_*_input` préserve.
+    #[test]
+    fn thread_list_navigation_keys_behave_identically_in_both_modes() {
+        for search_active in [false, true] {
+            let engine = StubEngine::with_threads(&["alpha", "beta", "gamma"]);
+            let (mut app, _spawner) = app_with_manual_spawner(engine);
+            if search_active {
+                app.handle_input(InputEvent::SearchActivate);
+            }
+            app.handle_input(InputEvent::Down);
+            let after_down = app.thread_list.selected_serial();
+            app.handle_input(InputEvent::End);
+            let after_end = app.thread_list.selected_serial();
+            app.handle_input(InputEvent::Home);
+            let after_home = app.thread_list.selected_serial();
+
+            assert_ne!(
+                after_down, after_home,
+                "Down bouge (search={search_active})"
+            );
+            assert_ne!(after_end, after_home, "End bouge (search={search_active})");
+            assert_eq!(
+                after_home,
+                Some(1),
+                "Home revient au premier thread (search={search_active})"
+            );
+        }
+    }
 }
 
 mod stack_navigation {
