@@ -29,6 +29,8 @@ impl<E: NavigationEngine> App<E> {
         self.recompute_pin_metadata();
     }
 
+    /// Refreshes the favorites list's item count and clamps the selected
+    /// index (or clears it) after a pin/unpin mutates `self.pinned`.
     pub(super) fn sync_favorites_selection(&mut self) {
         self.favorites_list_state.set_items_len(self.pinned.len());
         let sel = if self.pinned.is_empty() {
