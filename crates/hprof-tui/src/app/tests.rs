@@ -5713,4 +5713,62 @@ mod dirty_flag {
         push_engine_warning(&mut app, "degraded");
         assert!(app.poll_cycle(), "an engine warning must request a redraw");
     }
+
+    /// The tick the spinner returns to Idle must repaint: nothing else in
+    /// `poll_cycle` reports it (`is_animating` is already false by then), so
+    /// without `update_spinner_state`'s `true` the last braille frame would
+    /// stay frozen on the status bar until the next key press.
+    #[test]
+    fn spinner_returning_to_idle_makes_poll_cycle_dirty() {
+        let (mut app, _spawner) = app_with_manual_spawner(StubEngine::with_threads(&["main"]));
+        app.poll_cycle(); // prime the engine status key
+        app.spinner.force_state(SpinnerState::Resolving);
+        app.spinner.expire_min_display();
+        assert!(app.poll_cycle(), "Resolving → Idle must request a redraw");
+        assert_eq!(app.spinner.state(), SpinnerState::Idle);
+        assert!(!app.poll_cycle(), "then rest is silent again");
+    }
+
+    /// The debounced preview rebuild fires on a tick with NO input: without
+    /// `maybe_refresh_preview`'s `true` the stack preview would keep showing
+    /// the previously selected thread until the next key press.
+    #[test]
+    fn debounced_preview_refresh_makes_poll_cycle_dirty() {
+        let (mut app, _spawner) = app_with_manual_spawner(StubEngine::with_threads(&["a", "b"]));
+        app.poll_cycle(); // prime the engine status key
+        app.handle_input(InputEvent::Down); // marks the preview dirty
+        app.preview_dirty_since = Some(Instant::now() - Duration::from_secs(1));
+        assert!(
+            app.poll_cycle(),
+            "the debounced preview rebuild must repaint"
+        );
+        assert!(!app.poll_cycle(), "then rest is silent again");
+    }
+
+    /// A landed collection page is a mutation of `stack_state`: without
+    /// `poll_pages`'s `true` the freshly loaded entries would not appear until
+    /// the user pressed another key.
+    #[test]
+    fn landed_collection_page_makes_poll_cycle_dirty() {
+        let mut frame = make_frame(10);
+        frame.has_variables = true;
+        let vars = vec![VariableInfo {
+            index: 0,
+            value: VariableValue::ObjectRef {
+                id: WALKED_CID,
+                class_name: "Object[]".to_string(),
+                entry_count: Some(250),
+            },
+        }];
+        let engine =
+            StubEngine::with_threads_and_frames(&["main"], vec![frame]).with_vars(10, vars);
+        let (mut app, spawner) = app_with_manual_spawner(engine);
+        app.handle_input(InputEvent::Enter); // → StackFrames
+        app.handle_input(InputEvent::Enter); // expand frame 10
+        app.handle_input(InputEvent::Down); // → OnVar{0,0} (collection)
+        app.handle_input(InputEvent::Enter); // open collection: enqueues page 0
+        app.poll_cycle(); // prime the engine status key; page still in flight
+        spawner.release_all();
+        assert!(app.poll_cycle(), "a landed collection page must repaint");
+    }
 }
