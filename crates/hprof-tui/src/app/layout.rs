@@ -143,7 +143,7 @@ impl<E: NavigationEngine> App<E> {
         let Some(area) = help_area else {
             return;
         };
-        let ctx = if self.spinner.state != SpinnerState::Idle {
+        let ctx = if self.spinner.state() != SpinnerState::Idle {
             HelpContext::Navigating
         } else {
             match self.focus {
@@ -241,8 +241,8 @@ impl<E: NavigationEngine> App<E> {
                 last_warning: last_warning.as_deref(),
                 file_indexed_pct,
                 pinned_hidden_count,
-                spinner_state: self.spinner.state,
-                spinner_tick: self.spinner.tick,
+                spinner_state: self.spinner.state(),
+                spinner_tick: self.spinner.tick(),
                 walker_info: self.current_walker_info(),
                 mem_skeleton,
                 mem_cache,

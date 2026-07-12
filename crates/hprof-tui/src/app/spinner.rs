@@ -29,13 +29,13 @@ pub enum SpinnerState {
 /// anti-flicker minimum-display timer.
 pub(crate) struct Spinner {
     /// Current displayed phase; sole authority is [`Spinner::recompute`].
-    pub(crate) state: SpinnerState,
+    state: SpinnerState,
     /// Animation frame counter, advanced once per render while non-Idle.
-    pub(crate) tick: u8,
+    tick: u8,
     /// Earliest instant at which the spinner may be hidden after going
     /// non-Idle. Armed on `Idle → non-Idle`; reset to `None` on return
     /// to `Idle`.
-    pub(crate) loading_until: Option<Instant>,
+    loading_until: Option<Instant>,
 }
 
 impl Spinner {
@@ -101,6 +101,44 @@ impl Spinner {
         self.state = SpinnerState::Idle;
         self.tick = 0;
         self.loading_until = None;
+    }
+
+    /// The currently displayed phase.
+    pub(crate) fn state(&self) -> SpinnerState {
+        self.state
+    }
+
+    /// The animation frame counter.
+    pub(crate) fn tick(&self) -> u8 {
+        self.tick
+    }
+
+    /// Whether the spinner is animating, i.e. the status bar must be repainted
+    /// every tick to advance the braille frame.
+    #[allow(dead_code)] // consumer lands in the next task (TUI-02 task 9)
+    pub(crate) fn is_animating(&self) -> bool {
+        self.state != SpinnerState::Idle
+    }
+
+    /// Forces a phase. Test-only: production state is owned by
+    /// [`Spinner::recompute`] and [`Spinner::clear`].
+    #[cfg(test)]
+    pub(crate) fn force_state(&mut self, state: SpinnerState) {
+        self.state = state;
+    }
+
+    /// Expires the minimum-display timer so the next `recompute` may hide the
+    /// spinner immediately. Test-only.
+    #[cfg(test)]
+    pub(crate) fn expire_min_display(&mut self) {
+        self.loading_until = Some(Instant::now() - Duration::from_millis(1));
+    }
+
+    /// The armed minimum-display timer, if any. Test-only: production code
+    /// never inspects the timer directly, only [`Spinner::recompute`] does.
+    #[cfg(test)]
+    pub(crate) fn loading_until(&self) -> Option<Instant> {
+        self.loading_until
     }
 }
 
