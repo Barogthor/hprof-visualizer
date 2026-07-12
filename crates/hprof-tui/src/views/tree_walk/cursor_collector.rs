@@ -116,7 +116,7 @@ mod tests {
                 expanded: true,
             }),
             collect_one(NodeKind::Var(&var, 0)),
-            collect_one(NodeKind::Field(&field, 0)),
+            collect_one(NodeKind::Field(&field, 0, 1)),
             collect_one(NodeKind::Static(&field, 0)),
             collect_one(NodeKind::Entry(&entry)),
             collect_one(NodeKind::NoLocals),

@@ -706,7 +706,10 @@ impl<'a> MetadataCollector<'a> {
     }
 }
 
-fn collect_row_metadata(item: &PinnedItem) -> RowMetadata {
+/// `pub(crate)` (not `pub`) solely so the Task 4.1 `MetadataVisitor` golden
+/// oracle test (`tree_walk::metadata_visitor`) can call it as the equality
+/// baseline; not part of any wiring change (TUI-04/05).
+pub(crate) fn collect_row_metadata(item: &PinnedItem) -> RowMetadata {
     let mut row_count = 1; // Header row.
     let mut kind_map = HashMap::new();
     let mut sentinel_map = HashMap::new();

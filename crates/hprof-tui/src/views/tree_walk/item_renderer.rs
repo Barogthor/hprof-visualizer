@@ -178,7 +178,7 @@ impl ItemRenderer<'_> {
         match &node.kind {
             NodeKind::Frame { frame_id, expanded } => self.visit_frame(*frame_id, *expanded, &ind),
             NodeKind::Var(var, idx) => self.visit_var(var, *idx, &node.phase, &ind),
-            NodeKind::Field(field, _) => self.visit_field_row(field, &node.phase, &ind),
+            NodeKind::Field(field, ..) => self.visit_field_row(field, &node.phase, &ind),
             NodeKind::Static(field, _) => self.visit_field_row(field, &node.phase, &ind),
             NodeKind::StaticHeader => self.visit_static_header(node, &ind),
             NodeKind::Entry(entry) => self.visit_entry(entry, &node.phase, &ind),
@@ -476,7 +476,7 @@ impl ItemRenderer<'_> {
                     THEME.null_value,
                 ))));
             }
-            NodeKind::Field(field, _) | NodeKind::Static(field, _) => {
+            NodeKind::Field(field, ..) | NodeKind::Static(field, _) => {
                 let text = format!("{}  \u{25AA} [hidden: {}]", self.indent(node), field.name);
                 self.items.push(ListItem::new(Line::from(Span::styled(
                     text,

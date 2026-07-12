@@ -57,7 +57,12 @@ pub(crate) enum NodeKind<'a> {
         expanded: bool,
     },
     Var(&'a VariableInfo, usize), // (var, var_idx)
-    Field(&'a FieldInfo, usize),  // (field, field_idx)
+    /// `(field, field_idx, parent_id)`. `parent_id` — the id of the object
+    /// this field belongs to — is carried only for the metadata consumer
+    /// (Phase 4): it rebuilds the exact `HideKey::Field` the legacy
+    /// `MetadataCollector` used, which the walker itself only ever held as a
+    /// local (never emitted) before this enrichment (Task 4.1).
+    Field(&'a FieldInfo, usize, u64),
     StaticHeader,                 // `[static fields]` header
     Static(&'a FieldInfo, usize), // (static field, static_idx)
     Entry(&'a EntryInfo),         // one collection entry
@@ -497,7 +502,7 @@ fn walk_fields<'a>(
                 emit_hidden(
                     v,
                     field_child_path(parent_path, idx),
-                    NodeKind::Field(field, idx),
+                    NodeKind::Field(field, idx, parent_object_id),
                 );
                 continue;
             }
@@ -545,7 +550,7 @@ fn walk_visible_field<'a>(
     emit(
         v,
         child_path.clone(),
-        NodeKind::Field(field, idx),
+        NodeKind::Field(field, idx, parent_object_id),
         phase,
         child_id,
     );
@@ -962,6 +967,12 @@ pub(crate) use cursor_collector::CursorCollector;
 
 mod item_renderer;
 pub(crate) use item_renderer::ItemRenderer;
+
+mod metadata_visitor;
+// Not yet wired into the favorites panel (Task 4.2); re-exported so Task 4.2
+// can reach it directly. Re-export unused until then.
+#[allow(unused_imports)]
+pub(crate) use metadata_visitor::MetadataVisitor;
 
 #[cfg(test)]
 mod tests;
