@@ -10,9 +10,16 @@ use rustc_hash::FxHashSet;
 
 use crate::mutex_ext::MutexExt;
 
-/// Maximum distinct runtime warnings retained before further ones are counted
-/// as suppressed. Mirrors the parser's `MAX_WARNINGS`.
+/// Maximum distinct runtime warnings retained *per category* (variant
+/// discriminant) before further ones of that category are counted as suppressed.
+/// Per-category — like the parser — so a flood of one kind (e.g. degraded
+/// collections) can never crowd out the first of a different kind (e.g. lost
+/// instance fields).
 const MAX_RUNTIME_WARNINGS: usize = 100;
+
+/// Number of [`RuntimeWarning`] variants; the width of the per-category counter.
+/// Must stay in sync with the discriminants in [`RuntimeWarning::dedup_key`].
+const RUNTIME_WARNING_CATEGORIES: usize = 6;
 
 /// A non-fatal condition detected while navigating the heap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,27 +142,34 @@ pub(crate) struct RuntimeWarningLog {
 struct RuntimeWarningState {
     warnings: Vec<RuntimeWarning>,
     seen: FxHashSet<(u8, u64)>,
+    /// Count of stored warnings per category (variant discriminant), so the cap
+    /// is enforced per category rather than across the whole log.
+    per_category: [usize; RUNTIME_WARNING_CATEGORIES],
     suppressed: u64,
 }
 
 impl RuntimeWarningLog {
-    /// Records `warning` unless its carrier was already recorded, or the cap is
-    /// reached — in which case it is counted as suppressed.
+    /// Records `warning` unless its carrier was already recorded, or its
+    /// category's cap is reached — in which case it is counted as suppressed.
     ///
     /// The dedup lookup precedes the cap check so a repeated event never
-    /// inflates the suppressed count. Keys enter `seen` only alongside a stored
-    /// warning, keeping it bounded by [`MAX_RUNTIME_WARNINGS`].
+    /// inflates the suppressed count. The cap is enforced *per category* so a
+    /// flood of one variant cannot hide the first of another. Keys enter `seen`
+    /// only alongside a stored warning, keeping it bounded by
+    /// `RUNTIME_WARNING_CATEGORIES * MAX_RUNTIME_WARNINGS`.
     pub(crate) fn push(&self, warning: RuntimeWarning) {
         let key = warning.dedup_key();
+        let category = key.0 as usize;
         let mut state = self.inner.lock_or_recover();
         if state.seen.contains(&key) {
             return;
         }
-        if state.warnings.len() >= MAX_RUNTIME_WARNINGS {
+        if state.per_category[category] >= MAX_RUNTIME_WARNINGS {
             state.suppressed += 1;
             return;
         }
         state.seen.insert(key);
+        state.per_category[category] += 1;
         state.warnings.push(warning);
     }
 
@@ -311,6 +325,23 @@ mod tests {
 
         assert_eq!(log.suppressed(), 0);
         assert_eq!(log.snapshot().len(), MAX_RUNTIME_WARNINGS);
+    }
+
+    #[test]
+    fn cap_is_per_category_not_global() {
+        // MAJ-6: saturating one category must not crowd out a different one.
+        let log = RuntimeWarningLog::default();
+        for id in 0..(MAX_RUNTIME_WARNINGS as u64 + 5) {
+            log.push(RuntimeWarning::DegradedCollection { collection_id: id });
+        }
+        log.push(RuntimeWarning::MemoryDetectionFailed { fallback_bytes: 42 });
+
+        assert!(
+            log.snapshot()
+                .iter()
+                .any(|w| matches!(w, RuntimeWarning::MemoryDetectionFailed { .. })),
+            "a saturated category must not hide a distinct one"
+        );
     }
 
     #[test]
