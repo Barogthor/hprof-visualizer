@@ -21,6 +21,12 @@ use crate::pagination::{SKIP_INTERVAL, SkipCheckpoint, SkipIndex};
 /// least-recently-used index is evicted (and its memory debited). Chosen so the
 /// worst-case footprint (cap × a large collection's checkpoints) stays well under
 /// a typical budget; skip-index memory is also visible to the counter.
+///
+/// Accepted gap (MAJ-8, 2026-07-12 review): this count cap is the *only* bound on
+/// skip-index memory. Unlike the object cache, skip-indexes are never evicted
+/// under memory pressure — the ENG-10 "weighted last-resort eviction" was not
+/// implemented. The worst case (cap × a large collection's checkpoints, ~60 MB)
+/// is bounded and deemed acceptable.
 pub(crate) const SKIP_INDEX_CACHE_CAP: usize = 256;
 
 /// Thread-safe cache mapping `collection_id` to its skip-index.
