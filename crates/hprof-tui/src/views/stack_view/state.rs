@@ -56,6 +56,16 @@ pub struct StackState {
     /// misses). Used only by the memoization tests.
     #[cfg(test)]
     walk_count: std::cell::Cell<u64>,
+    /// Memoized `build_items` output, keyed on
+    /// `(expansion.generation(), frame_epoch, show_object_ids)` — the same
+    /// generation key as `flat_cache`, plus the one render option the items
+    /// depend on. The cursor is NOT in the key: `build_items` never reads it
+    /// (it is applied through `ListState`), which is what lets a held Down key
+    /// redraw at 60 fps without re-walking the tree.
+    items_cache: RefCell<Option<ItemsCache>>,
+    /// Counts real `build_items` recomputations (cache misses). Test-only.
+    #[cfg(test)]
+    build_count: std::cell::Cell<u64>,
 }
 
 /// Cached flat list generation-keyed for staleness safety.
@@ -66,6 +76,14 @@ struct FlatCache {
     cursors: Vec<RenderCursor>,
     /// The aligned per-row node info (same length as `cursors`).
     infos: Vec<CursorNodeInfo>,
+}
+
+/// Cached `build_items` output, generation-keyed for staleness safety.
+struct ItemsCache {
+    /// `(expansion.generation(), frame_epoch, show_object_ids)` at computation.
+    key: (u64, u64, bool),
+    /// The memoized list items returned by `build_items_with_object_ids`.
+    items: Vec<ListItem<'static>>,
 }
 
 impl StackState {
@@ -88,6 +106,9 @@ impl StackState {
             flat_cache: RefCell::new(None),
             #[cfg(test)]
             walk_count: std::cell::Cell::new(0),
+            items_cache: RefCell::new(None),
+            #[cfg(test)]
+            build_count: std::cell::Cell::new(0),
         };
         let flat = out.flat_items();
         out.nav.sync(&flat);
@@ -1098,8 +1119,38 @@ impl StackState {
         self.build_items_with_object_ids(false)
     }
 
-    /// Builds list items with optional object ID display.
+    /// Builds list items with optional object ID display. Memoized: the walk
+    /// runs at most once per `(tree state, show_object_ids)`.
     pub fn build_items_with_object_ids(&self, show_object_ids: bool) -> Vec<ListItem<'static>> {
+        let key = (
+            self.expansion.generation(),
+            self.frame_epoch,
+            show_object_ids,
+        );
+        if self.items_cache.borrow().as_ref().map(|c| c.key) != Some(key) {
+            let items = self.compute_items(show_object_ids);
+            #[cfg(test)]
+            self.build_count.set(self.build_count.get() + 1);
+            *self.items_cache.borrow_mut() = Some(ItemsCache { key, items });
+        }
+        self.items_cache
+            .borrow()
+            .as_ref()
+            .expect("cache populated above")
+            .items
+            .clone()
+    }
+
+    /// Number of real `build_items` recomputations (cache misses). Test-only
+    /// oracle for the memoization.
+    #[cfg(test)]
+    pub(crate) fn debug_build_count(&self) -> u64 {
+        self.build_count.get()
+    }
+
+    /// Walks the frame/variable tree and renders it into list items. The
+    /// actual (uncached) work behind [`build_items_with_object_ids`].
+    fn compute_items(&self, show_object_ids: bool) -> Vec<ListItem<'static>> {
         use super::super::tree_render::{RenderOptions, TreeRoot, render_variable_tree};
         let mut items = Vec::new();
         for frame in &self.frames {

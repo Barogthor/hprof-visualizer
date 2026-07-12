@@ -5206,3 +5206,38 @@ fn scenario_expand_through_collection_field_into_entry_children() {
         "flat_items must contain profileSpec field"
     );
 }
+
+/// Two constructions with no intervening mutation only walk once; a
+/// mutation of the tree invalidates the memo (TUI-06).
+#[test]
+fn build_items_is_memoized_until_the_tree_changes() {
+    let mut state = StackState::new(vec![make_frame(1)]);
+    state.toggle_expand(1, vec![make_var(0, 0xAAA)]);
+
+    let first = state.build_items_with_object_ids(false);
+    let count_after_first = state.debug_build_count();
+    let second = state.build_items_with_object_ids(false);
+    assert_eq!(
+        state.debug_build_count(),
+        count_after_first,
+        "no mutation: the memo must be served"
+    );
+    assert_eq!(first.len(), second.len());
+
+    // `show_object_ids` is part of the key.
+    state.build_items_with_object_ids(true);
+    assert_eq!(
+        state.debug_build_count(),
+        count_after_first + 1,
+        "changing show_object_ids must invalidate the memo"
+    );
+
+    // A tree mutation must also invalidate (re-toggle collapses the frame).
+    state.toggle_expand(1, vec![make_var(0, 0xAAA)]);
+    state.build_items_with_object_ids(true);
+    assert_eq!(
+        state.debug_build_count(),
+        count_after_first + 2,
+        "a tree mutation must invalidate the memo"
+    );
+}
