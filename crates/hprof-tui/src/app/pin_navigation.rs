@@ -13,19 +13,8 @@ use super::App;
 use super::spawner::JobPriority;
 use crate::views::stack_view::{
     CollectionChunks, CollectionId, EntryIdx, ExpansionPhase, FieldIdx, FrameId, NavigationPath,
-    NavigationPathBuilder, PathSegment, RenderCursor, StaticFieldIdx, ThreadId, VarIdx,
-    compute_chunk_ranges,
+    PathSegment, RenderCursor, StaticFieldIdx, ThreadId, VarIdx, compute_chunk_ranges,
 };
-
-/// Outcome of a [`App::navigate_to_path`] walk.
-#[derive(Debug)]
-#[allow(dead_code)]
-pub(super) enum WalkOutcome {
-    /// All segments resolved; cursor placed at the given path.
-    Success(NavigationPath),
-    /// Walk deferred on an async operation; cursor on last resolved step.
-    PartialAt(NavigationPath),
-}
 
 /// Resource being awaited by an in-progress go-to-pin walk.
 #[derive(Debug, PartialEq)]
@@ -64,8 +53,8 @@ enum StepOutcome {
     /// finalise on the materialised prefix.
     Break,
     /// Walk suspended on an async resource. The stepper has already set
-    /// `pending_navigation`; the loop returns this outcome unchanged.
-    Deferred(WalkOutcome),
+    /// `pending_navigation`.
+    Deferred,
 }
 
 /// The walk state a stepper needs to suspend itself into a
@@ -136,16 +125,12 @@ impl<E: NavigationEngine> App<E> {
     /// calls. When a cache miss occurs the async work is spawned and the walk
     /// is suspended via [`PendingNavigation`]. Resumed by [`poll_expansions`]
     /// or [`poll_pages`] when the awaited resource is ready.
-    pub(super) fn navigate_to_path(
-        &mut self,
-        thread_id: ThreadId,
-        path: &NavigationPath,
-    ) -> WalkOutcome
+    pub(super) fn navigate_to_path(&mut self, thread_id: ThreadId, path: &NavigationPath)
     where
         E: Send + Sync + 'static,
     {
         let segs = path.segments().to_vec();
-        self.navigate_walk(thread_id.0, path.clone(), vec![], &segs, 0)
+        self.navigate_walk(thread_id.0, path.clone(), vec![], &segs, 0);
     }
 
     /// Internal incremental walker.
@@ -165,8 +150,7 @@ impl<E: NavigationEngine> App<E> {
         materialised: Vec<PathSegment>,
         remaining: &[PathSegment],
         in_frame_steps: usize,
-    ) -> WalkOutcome
-    where
+    ) where
         E: Send + Sync + 'static,
     {
         let target_serial = self
@@ -176,7 +160,7 @@ impl<E: NavigationEngine> App<E> {
             .find(|t| t.thread_serial == thread_id)
             .map(|t| t.thread_serial);
         let Some(serial) = target_serial else {
-            return WalkOutcome::PartialAt(NavigationPathBuilder::frame_only(FrameId(0)));
+            return;
         };
         let current_serial = self.thread_list.selected_serial();
         if current_serial != Some(serial) || self.stack_state.is_none() {
@@ -186,7 +170,7 @@ impl<E: NavigationEngine> App<E> {
         if remaining.is_empty() {
             self.position_cursor_and_scroll(&materialised);
             self.pending_navigation = None;
-            return WalkOutcome::Success(NavigationPath::from_segments(materialised));
+            return;
         }
 
         // Reconstruct current_object_id from already-resolved prefix.
@@ -199,7 +183,6 @@ impl<E: NavigationEngine> App<E> {
         for (i, seg) in remaining.iter().enumerate() {
             if step_count >= 10 {
                 let new_remaining = remaining[i..].to_vec();
-                let partial = NavigationPath::from_segments(materialised.clone());
                 self.pending_navigation = Some(PendingNavigation {
                     remaining_path: new_remaining,
                     original_path,
@@ -207,7 +190,7 @@ impl<E: NavigationEngine> App<E> {
                     awaited: AwaitedResource::Continue,
                     prereq_expanded,
                 });
-                return WalkOutcome::PartialAt(partial);
+                return;
             }
 
             let ctx = DeferCtx {
@@ -224,14 +207,12 @@ impl<E: NavigationEngine> App<E> {
                     step_count += 1;
                 }
                 StepOutcome::Break => break,
-                StepOutcome::Deferred(outcome) => return outcome,
+                StepOutcome::Deferred => return,
             }
         }
 
-        let final_path = NavigationPath::from_segments(materialised.clone());
         self.position_cursor_and_scroll(&materialised);
         self.pending_navigation = None;
-        WalkOutcome::Success(final_path)
     }
 
     /// Dispatches one path segment to its stepper.
@@ -329,7 +310,6 @@ impl<E: NavigationEngine> App<E> {
             let exp_path = NavigationPath::from_segments(materialised.clone());
             self.start_object_expansion(oid, exp_path, JobPriority::Interactive);
             let new_remaining = ctx.remaining_from_i.to_vec();
-            let partial = NavigationPath::from_segments(materialised.clone());
             self.pending_navigation = Some(PendingNavigation {
                 remaining_path: new_remaining,
                 original_path: ctx.original_path.clone(),
@@ -338,7 +318,7 @@ impl<E: NavigationEngine> App<E> {
                 prereq_expanded: std::mem::take(ctx.prereq),
             });
             self.position_cursor_and_scroll(materialised);
-            return StepOutcome::Deferred(WalkOutcome::PartialAt(partial));
+            return StepOutcome::Deferred;
         }
         ctx.prereq.push(mat_path);
         materialised.push(PathSegment::Field(fi));
@@ -374,7 +354,6 @@ impl<E: NavigationEngine> App<E> {
             let exp_path = NavigationPath::from_segments(materialised.clone());
             self.start_object_expansion(oid, exp_path, JobPriority::Interactive);
             let new_remaining = ctx.remaining_from_i.to_vec();
-            let partial = NavigationPath::from_segments(materialised.clone());
             self.pending_navigation = Some(PendingNavigation {
                 remaining_path: new_remaining,
                 original_path: ctx.original_path.clone(),
@@ -383,7 +362,7 @@ impl<E: NavigationEngine> App<E> {
                 prereq_expanded: std::mem::take(ctx.prereq),
             });
             self.position_cursor_and_scroll(materialised);
-            return StepOutcome::Deferred(WalkOutcome::PartialAt(partial));
+            return StepOutcome::Deferred;
         }
         if !self
             .stack_state
@@ -435,7 +414,6 @@ impl<E: NavigationEngine> App<E> {
         if !loaded {
             self.ensure_collection_initialized_async(cid.0, ei.0);
             let new_remaining = ctx.remaining_from_i.to_vec();
-            let partial = NavigationPath::from_segments(materialised.clone());
             self.pending_navigation = Some(PendingNavigation {
                 remaining_path: new_remaining,
                 original_path: ctx.original_path.clone(),
@@ -444,7 +422,7 @@ impl<E: NavigationEngine> App<E> {
                 prereq_expanded: std::mem::take(ctx.prereq),
             });
             self.position_cursor_and_scroll(materialised);
-            return StepOutcome::Deferred(WalkOutcome::PartialAt(partial));
+            return StepOutcome::Deferred;
         }
         materialised.push(PathSegment::CollectionEntry(cid, ei));
         let current_object_id = self.collection_entry_object_id(cid.0, ei.0);
