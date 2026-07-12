@@ -51,9 +51,7 @@ pub(crate) struct RenderOptions {
 /// selection is handled by the caller via `List::highlight_style` + `ListState`.
 ///
 /// Mode selection mirrors the legacy `RenderCtx::phase_for` branch priority:
-/// `expansion_phases` present → [`WalkMode::Live`]; else `local_collapsed`
-/// present → [`WalkMode::Snapshot`]; else the object-id-keyed
-/// [`WalkMode::Derived`] regime.
+/// `expansion_phases` present → [`WalkMode::Live`]; else [`WalkMode::Snapshot`].
 ///
 /// - `TreeRoot::Frame` produces the same item order as `flat_items()`'s
 ///   variable section — the leading `Frame` header row the walker emits is
@@ -67,7 +65,6 @@ pub(crate) fn render_variable_tree(
     object_fields: &HashMap<u64, Vec<FieldInfo>>,
     object_static_fields: &HashMap<u64, Vec<FieldInfo>>,
     collection_chunks: &HashMap<u64, CollectionChunks>,
-    object_phases: &HashMap<u64, ExpansionPhase>,
     object_errors: &HashMap<u64, String>,
     options: RenderOptions,
     hidden_fields: Option<&HashSet<HideKey>>,
@@ -80,28 +77,21 @@ pub(crate) fn render_variable_tree(
         object_static_fields,
         collection_chunks,
         object_errors,
-        object_phases,
     };
     let empty_hidden = HashSet::new();
     let empty_sections = HashSet::new();
+    let empty_collapsed = HashSet::new();
     let show_hidden = options.show_hidden;
-    let snapshot_mode = options.snapshot_mode;
     let mode = if let Some(expansion_phases) = expansion_phases {
         WalkMode::Live {
             expansion_phases,
             static_section_expanded: static_section_expanded.unwrap_or(&empty_sections),
         }
-    } else if let Some(local_collapsed) = local_collapsed {
-        WalkMode::Snapshot {
-            local_collapsed,
-            hidden_fields: hidden_fields.unwrap_or(&empty_hidden),
-            show_hidden,
-        }
     } else {
-        WalkMode::Derived {
+        WalkMode::Snapshot {
+            local_collapsed: local_collapsed.unwrap_or(&empty_collapsed),
             hidden_fields: hidden_fields.unwrap_or(&empty_hidden),
             show_hidden,
-            snapshot_mode,
         }
     };
     let is_frame = matches!(&root, TreeRoot::Frame { .. });

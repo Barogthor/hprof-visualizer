@@ -1078,16 +1078,11 @@ impl StackState {
     /// subtree, so the bare `Frame` row is emitted by visiting a collapsed frame
     /// node directly.
     fn compute_flat(&self) -> (Vec<RenderCursor>, Vec<CursorNodeInfo>) {
-        // The cursor consumer never reads `object_phases`, and Live mode
-        // resolves phases from `expansion_phases`; an empty map keeps the
-        // output identical while satisfying `TreeData`.
-        let object_phases = HashMap::new();
         let data = TreeData {
             object_fields: self.expansion.object_fields.as_map(),
             object_static_fields: self.expansion.object_static_fields.as_map(),
             collection_chunks: self.expansion.collection_chunks.as_map(),
             object_errors: self.expansion.object_errors.as_map(),
-            object_phases: &object_phases,
         };
         let mut collector = FlatCollector::new();
         for frame in &self.frames {
@@ -1150,7 +1145,6 @@ impl StackState {
             if is_expanded {
                 let empty = vec![];
                 let vars = self.vars.get(&frame.frame_id).unwrap_or(&empty);
-                let derived_phases = self.expansion.derive_object_phases();
                 let tree_items = render_variable_tree(
                     TreeRoot::Frame {
                         vars,
@@ -1159,7 +1153,6 @@ impl StackState {
                     self.expansion.object_fields.as_map(),
                     self.expansion.object_static_fields.as_map(),
                     self.expansion.collection_chunks.as_map(),
-                    &derived_phases,
                     self.expansion.object_errors.as_map(),
                     RenderOptions {
                         show_object_ids,

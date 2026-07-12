@@ -163,27 +163,6 @@ impl ExpansionRegistry {
         }
     }
 
-    /// Derives an `object_id → ExpansionPhase` map from data
-    /// caches and `expansion_phases`.
-    ///
-    /// Temporary compatibility bridge for `tree_render` which
-    /// still looks up phases by `object_id`.
-    ///
-    /// - `object_errors` keys → `Failed`
-    /// - `object_fields` keys → `Expanded`
-    /// - Remaining entries are inferred as `Collapsed` by the
-    ///   renderer's default.
-    pub(crate) fn derive_object_phases(&self) -> HashMap<u64, ExpansionPhase> {
-        let mut map = HashMap::new();
-        for &oid in self.object_fields.keys() {
-            map.insert(oid, ExpansionPhase::Expanded);
-        }
-        for &oid in self.object_errors.keys() {
-            map.insert(oid, ExpansionPhase::Failed);
-        }
-        map
-    }
-
     /// Toggles the `[static fields]` section for a path.
     ///
     /// Returns `true` if now expanded, `false` if now collapsed.

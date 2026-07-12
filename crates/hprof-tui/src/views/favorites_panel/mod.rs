@@ -17,7 +17,7 @@ use crate::{
     favorites::{HideKey, PinnedItem, PinnedSnapshot},
     theme::THEME,
     views::{
-        stack_view::{CollectionChunks, ExpansionPhase, NavigationPath},
+        stack_view::{CollectionChunks, NavigationPath},
         tree_render::{RenderOptions, TreeRoot, render_variable_tree},
         tree_walk::{MetadataVisitor, TreeData, WalkMode, walk_tree},
     },
@@ -277,19 +277,6 @@ impl FavoritesPanelState {
     }
 }
 
-fn object_phases_for_item(
-    object_fields: &HashMap<u64, Vec<FieldInfo>>,
-    object_static_fields: &HashMap<u64, Vec<FieldInfo>>,
-    collection_chunks: &HashMap<u64, CollectionChunks>,
-) -> HashMap<u64, ExpansionPhase> {
-    object_fields
-        .keys()
-        .chain(object_static_fields.keys())
-        .chain(collection_chunks.keys())
-        .map(|&id| (id, ExpansionPhase::Expanded))
-        .collect()
-}
-
 /// Thin metadata builder over the unified [`walk_tree`] + [`MetadataVisitor`]
 /// (TUI-04/05). Reproduces the header/truncated-prefix and trailing-separator
 /// wrapping the legacy `MetadataCollector` caller applied, so its output stays
@@ -356,13 +343,11 @@ fn walked_snapshot_metadata(
 ) -> RowMetadata {
     let start_count = 1 + usize::from(truncated);
     let errors = HashMap::new();
-    let phases = HashMap::new();
     let data = TreeData {
         object_fields,
         object_static_fields,
         collection_chunks,
         object_errors: &errors,
-        object_phases: &phases,
     };
     let mode = WalkMode::Snapshot {
         local_collapsed: &item.local_collapsed,
@@ -433,11 +418,6 @@ impl StatefulWidget for FavoritesPanel<'_> {
                             THEME.error_indicator,
                         ))));
                     }
-                    let object_phases = object_phases_for_item(
-                        object_fields,
-                        object_static_fields,
-                        collection_chunks,
-                    );
                     let tree = render_variable_tree(
                         TreeRoot::Frame {
                             vars: variables,
@@ -446,7 +426,6 @@ impl StatefulWidget for FavoritesPanel<'_> {
                         object_fields,
                         object_static_fields,
                         collection_chunks,
-                        &object_phases,
                         &HashMap::new(),
                         RenderOptions {
                             show_object_ids: self.show_object_ids,
@@ -473,17 +452,11 @@ impl StatefulWidget for FavoritesPanel<'_> {
                             THEME.error_indicator,
                         ))));
                     }
-                    let object_phases = object_phases_for_item(
-                        object_fields,
-                        object_static_fields,
-                        collection_chunks,
-                    );
                     let tree = render_variable_tree(
                         TreeRoot::Subtree { root_id: *root_id },
                         object_fields,
                         object_static_fields,
                         collection_chunks,
-                        &object_phases,
                         &HashMap::new(),
                         RenderOptions {
                             show_object_ids: self.show_object_ids,

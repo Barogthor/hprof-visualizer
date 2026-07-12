@@ -107,21 +107,16 @@ pub(crate) trait TreeVisitor {
 ///
 /// `object_errors` is read by the render consumer
 /// ([`ItemRenderer`](super::ItemRenderer)) to surface failed expansions; the
-/// cursor consumer never inspects it. `object_phases` is the object-id-keyed
-/// phase map used both by [`WalkMode::Derived`]'s phase resolution and by the
-/// render consumer's `unavailable` (`?`) predicate.
+/// cursor consumer never inspects it.
 pub(crate) struct TreeData<'a> {
     pub object_fields: &'a HashMap<u64, Vec<FieldInfo>>,
     pub object_static_fields: &'a HashMap<u64, Vec<FieldInfo>>,
     pub collection_chunks: &'a HashMap<u64, CollectionChunks>,
     pub object_errors: &'a HashMap<u64, String>,
-    pub object_phases: &'a HashMap<u64, ExpansionPhase>,
 }
 
 /// Mode-specific policy. Live drives the stack view; Snapshot the favorites
-/// panel (frozen collapse state); Derived reproduces the legacy
-/// object-id-keyed phase lookup that `render_variable_tree` used when neither
-/// path-keyed phase source was supplied.
+/// panel (frozen collapse state).
 pub(crate) enum WalkMode<'a> {
     Live {
         expansion_phases: &'a HashMap<NavigationPath, ExpansionPhase>,
@@ -131,17 +126,6 @@ pub(crate) enum WalkMode<'a> {
         local_collapsed: &'a HashSet<NavigationPath>,
         hidden_fields: &'a HashSet<HideKey>,
         show_hidden: bool,
-    },
-    /// Legacy `object_phases`-keyed regime: phase is looked up by object id in
-    /// [`TreeData::object_phases`]. `snapshot_mode` mirrors the render option —
-    /// it gates unloaded-chunk omission and forces loaded collections to
-    /// `Expanded` when off (the old `object_ref_state` collection rule). The
-    /// `[static fields]` section is always omitted (this regime never carried
-    /// live section state).
-    Derived {
-        hidden_fields: &'a HashSet<HideKey>,
-        show_hidden: bool,
-        snapshot_mode: bool,
     },
 }
 
@@ -173,23 +157,15 @@ struct WalkCtx<'a, 'b> {
 
 impl WalkCtx<'_, '_> {
     /// Whether the `[static fields]` section is omitted entirely. Live shows
-    /// it; both frozen regimes (Snapshot / Derived) drop it — neither carries
-    /// live section state.
+    /// it; Snapshot drops it — it carries no live section state.
     fn omit_static_section(&self) -> bool {
-        matches!(
-            self.mode,
-            WalkMode::Snapshot { .. } | WalkMode::Derived { .. }
-        )
+        matches!(self.mode, WalkMode::Snapshot { .. })
     }
 
     /// Whether unloaded chunk sections are omitted. Frozen snapshots cannot
-    /// fetch new pages, so they hide them; Derived mirrors the render option.
+    /// fetch new pages, so they hide them.
     fn omit_unloaded_chunks(&self) -> bool {
-        match self.mode {
-            WalkMode::Live { .. } => false,
-            WalkMode::Snapshot { .. } => true,
-            WalkMode::Derived { snapshot_mode, .. } => *snapshot_mode,
-        }
+        matches!(self.mode, WalkMode::Snapshot { .. })
     }
 }
 
@@ -261,18 +237,6 @@ fn resolve_phase(ctx: &WalkCtx, path: &NavigationPath, object_id: u64) -> Expans
                 ExpansionPhase::Collapsed
             }
         }
-        WalkMode::Derived { snapshot_mode, .. } => {
-            // Old `object_ref_state` rule: a loaded collection with the render
-            // option off is forced open regardless of its object phase.
-            if !*snapshot_mode && ctx.data.collection_chunks.contains_key(&object_id) {
-                return ExpansionPhase::Expanded;
-            }
-            ctx.data
-                .object_phases
-                .get(&object_id)
-                .cloned()
-                .unwrap_or(ExpansionPhase::Collapsed)
-        }
     }
 }
 
@@ -284,7 +248,7 @@ fn static_expanded(ctx: &WalkCtx, path: &NavigationPath) -> bool {
             static_section_expanded,
             ..
         } => static_section_expanded.contains(path),
-        WalkMode::Snapshot { .. } | WalkMode::Derived { .. } => false,
+        WalkMode::Snapshot { .. } => false,
     }
 }
 
@@ -333,11 +297,6 @@ fn hidden_state(ctx: &WalkCtx, key: HideKey) -> HiddenState {
     let (hidden_fields, show_hidden) = match ctx.mode {
         WalkMode::Live { .. } => return HiddenState::Visible,
         WalkMode::Snapshot {
-            hidden_fields,
-            show_hidden,
-            ..
-        }
-        | WalkMode::Derived {
             hidden_fields,
             show_hidden,
             ..

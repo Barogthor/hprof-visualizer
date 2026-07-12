@@ -2059,7 +2059,7 @@ mod cycle_tests {
     // --- Task 8.2: frame collapse clears nested expansion ---
 
     #[test]
-    fn toggle_expand_collapse_frame_clears_nested_object_phases() {
+    fn toggle_expand_collapse_frame_clears_nested_expansion_phases() {
         use hprof_engine::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
@@ -4496,11 +4496,6 @@ fn render_variable_tree_snapshot_static_collapsed() {
         &object_fields,
         &object_static_fields,
         &std::collections::HashMap::new(),
-        &{
-            let mut m = std::collections::HashMap::new();
-            m.insert(10, ExpansionPhase::Expanded);
-            m
-        },
         &std::collections::HashMap::new(),
         RenderOptions {
             show_object_ids: false,

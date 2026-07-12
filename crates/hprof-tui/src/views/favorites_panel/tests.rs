@@ -552,17 +552,14 @@ mod row_metadata_tests {
         else {
             panic!("expected frame snapshot");
         };
-        let object_phases =
-            object_phases_for_item(object_fields, &HashMap::new(), collection_chunks);
         let rendered = render_variable_tree(
             TreeRoot::Frame {
                 vars: variables,
-                frame_id: 100,
+                frame_id: 0,
             },
             object_fields,
             &HashMap::new(),
             collection_chunks,
-            &object_phases,
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -679,20 +676,17 @@ mod row_metadata_tests {
 
         let (row_count, _kind_map, _sentinel_map, _field_row_map, _) = collect_row_metadata(&item);
 
-        let object_phases =
-            object_phases_for_item(&object_fields, &HashMap::new(), &collection_chunks);
         let rendered = render_variable_tree(
             TreeRoot::Frame {
                 vars: match &item.snapshot {
                     PinnedSnapshot::Frame { variables, .. } => variables,
                     _ => unreachable!(),
                 },
-                frame_id: 100,
+                frame_id: 0,
             },
             &object_fields,
             &HashMap::new(),
             &collection_chunks,
-            &object_phases,
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -798,14 +792,11 @@ mod row_metadata_tests {
         else {
             panic!("expected subtree snapshot");
         };
-        let object_phases =
-            object_phases_for_item(object_fields, &HashMap::new(), collection_chunks);
         let rendered = render_variable_tree(
             TreeRoot::Subtree { root_id: *root_id },
             object_fields,
             &HashMap::new(),
             collection_chunks,
-            &object_phases,
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -1078,14 +1069,11 @@ mod hide_field_tests {
 
         // Baseline: nothing hidden.
         let (row_count_base, _, _, _, _) = collect_row_metadata(&item);
-        let object_phases_base =
-            object_phases_for_item(object_fields, object_static_fields, collection_chunks);
         let rendered_base = render_variable_tree(
             TreeRoot::Subtree { root_id: *root_id },
             object_fields,
             object_static_fields,
             collection_chunks,
-            &object_phases_base,
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -1119,7 +1107,6 @@ mod hide_field_tests {
         else {
             panic!("expected subtree");
         };
-        let object_phases_hidden = object_phases_for_item(of2, osf2, cc2);
         // show_hidden=false: field + children completely absent → row_count=2
         let hide_set = item_hidden.hidden_fields.clone();
         let rendered_hidden = render_variable_tree(
@@ -1127,7 +1114,6 @@ mod hide_field_tests {
             of2,
             osf2,
             cc2,
-            &object_phases_hidden,
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -1164,13 +1150,11 @@ mod hide_field_tests {
         else {
             panic!("expected subtree");
         };
-        let object_phases_revealed = object_phases_for_item(of3, osf3, cc3);
         let rendered_revealed = render_variable_tree(
             TreeRoot::Subtree { root_id: *root_id3 },
             of3,
             osf3,
             cc3,
-            &object_phases_revealed,
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -1316,8 +1300,6 @@ mod path_based_collapse_tests {
         else {
             panic!("expected frame snapshot");
         };
-        let object_phases =
-            object_phases_for_item(object_fields, object_static_fields, collection_chunks);
         let items = render_variable_tree(
             TreeRoot::Frame {
                 vars: variables,
@@ -1326,7 +1308,6 @@ mod path_based_collapse_tests {
             object_fields,
             object_static_fields,
             collection_chunks,
-            &object_phases,
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,

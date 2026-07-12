@@ -63,7 +63,6 @@ mod frame_rendering {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
                 snapshot_mode: false,
@@ -90,7 +89,6 @@ mod frame_rendering {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
                 snapshot_mode: false,
@@ -113,7 +111,6 @@ mod frame_rendering {
                 vars: &vars,
                 frame_id: 100,
             },
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
@@ -158,7 +155,6 @@ mod frame_rendering {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
                 snapshot_mode: false,
@@ -189,7 +185,6 @@ mod snapshot_mode {
                 vars: &vars,
                 frame_id: 100,
             },
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
@@ -250,11 +245,6 @@ mod snapshot_mode {
             },
         );
 
-        // Parent expanded; collection id absent =>
-        // collapsed in snapshot mode.
-        let mut object_phases = HashMap::new();
-        object_phases.insert(1u64, ExpansionPhase::Expanded);
-
         // Snapshot mode: a *loaded* collection is `Expanded` by `has_data`
         // unless its own path is in `local_collapsed` — force it closed here
         // (the legacy Derived regime only auto-opened loaded collections when
@@ -273,7 +263,6 @@ mod snapshot_mode {
             &object_fields,
             &HashMap::new(),
             &collection_chunks,
-            &object_phases,
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -299,6 +288,75 @@ mod snapshot_mode {
         assert!(
             !text.contains("[0] 7"),
             "collapsed collection should hide entries"
+        );
+    }
+
+    /// An object-ref in Snapshot mode whose only captured data is a loaded
+    /// collection is NOT `unavailable`: `is_unavailable` must consult
+    /// `collection_chunks` directly, as the now-removed object-id-keyed phase
+    /// parameter used to via its third disjunct (equivalence proven in the L6
+    /// spec §3.1).
+    #[test]
+    fn snapshot_ref_with_only_collection_chunks_is_not_unavailable() {
+        use crate::views::stack_view::CollectionChunks;
+
+        let vars = vec![VariableInfo {
+            index: 0,
+            value: VariableValue::ObjectRef {
+                id: 0xBBB,
+                class_name: "java.util.ArrayList".to_string(),
+                entry_count: Some(2),
+            },
+        }];
+        let mut collection_chunks = HashMap::new();
+        collection_chunks.insert(
+            0xBBBu64,
+            CollectionChunks {
+                total_count: 2,
+                eager_page: Some(hprof_engine::CollectionPage {
+                    entries: vec![
+                        EntryInfo {
+                            index: 0,
+                            key: None,
+                            value: FieldValue::Int(1),
+                        },
+                        EntryInfo {
+                            index: 1,
+                            key: None,
+                            value: FieldValue::Int(2),
+                        },
+                    ],
+                    total_count: 2,
+                    offset: 0,
+                    has_more: false,
+                }),
+                chunk_pages: HashMap::new(),
+            },
+        );
+
+        let items = render_variable_tree(
+            TreeRoot::Frame {
+                vars: &vars,
+                frame_id: 1,
+            },
+            &HashMap::new(),
+            &HashMap::new(),
+            &collection_chunks,
+            &HashMap::new(),
+            RenderOptions {
+                show_object_ids: false,
+                snapshot_mode: true,
+                show_hidden: false,
+            },
+            Some(&HashSet::new()),
+            None,
+            Some(&HashSet::new()),
+            None,
+        );
+        let text = render_items(items);
+        assert!(
+            !text.contains('?'),
+            "a loaded collection must never render the `?` unavailable toggle: {text:?}"
         );
     }
 }
@@ -337,7 +395,6 @@ mod object_display {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
             RenderOptions {
                 show_object_ids: true,
                 snapshot_mode: false,
@@ -361,7 +418,6 @@ mod object_display {
                 frame_id: 100,
             },
             &object_fields,
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
@@ -412,7 +468,6 @@ mod object_display {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
                 snapshot_mode: false,
@@ -445,7 +500,6 @@ mod object_display {
                 vars: &vars,
                 frame_id: 100,
             },
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
@@ -495,7 +549,6 @@ mod subtree_root {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
                 snapshot_mode: false,
@@ -539,7 +592,6 @@ mod subtree_root {
             &HashMap::new(),
             &HashMap::new(),
             &chunks,
-            &HashMap::new(),
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -637,7 +689,6 @@ mod subtree_root {
             &object_fields,
             &HashMap::new(),
             &collection_chunks,
-            &HashMap::new(),
             &object_errors,
             RenderOptions {
                 show_object_ids: false,
@@ -689,7 +740,6 @@ mod hidden_fields_tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
                 snapshot_mode: true,
@@ -724,7 +774,6 @@ mod hidden_fields_tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
             empty_options(),
             Some(&hidden),
             None,
@@ -745,7 +794,6 @@ mod hidden_fields_tests {
                 vars: &vars,
                 frame_id: 100,
             },
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
@@ -788,10 +836,6 @@ mod hidden_fields_tests {
                 },
             ],
         );
-        let mut object_phases = HashMap::new();
-        object_phases.insert(1u64, ExpansionPhase::Expanded);
-        object_phases.insert(2u64, ExpansionPhase::Expanded);
-
         // Baseline: no hiding — 1 ObjectRef row +
         // 2 primitive child rows = 3
         let baseline = render_variable_tree(
@@ -799,7 +843,6 @@ mod hidden_fields_tests {
             &object_fields,
             &HashMap::new(),
             &HashMap::new(),
-            &object_phases,
             &HashMap::new(),
             empty_options(),
             None,
@@ -821,7 +864,6 @@ mod hidden_fields_tests {
             &object_fields,
             &HashMap::new(),
             &HashMap::new(),
-            &object_phases,
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -844,7 +886,6 @@ mod hidden_fields_tests {
             &object_fields,
             &HashMap::new(),
             &HashMap::new(),
-            &object_phases,
             &HashMap::new(),
             empty_options(),
             Some(&hidden),
@@ -876,7 +917,6 @@ mod empty_collections {
                 vars: &vars,
                 frame_id: 100,
             },
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
@@ -929,7 +969,6 @@ mod empty_collections {
                 frame_id: 100,
             },
             &object_fields,
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
@@ -994,7 +1033,6 @@ mod live_mode_phase_lookup {
                 frame_id: 100,
             },
             &object_fields,
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),

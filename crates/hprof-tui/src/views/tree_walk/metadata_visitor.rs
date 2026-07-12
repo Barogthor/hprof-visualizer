@@ -282,13 +282,11 @@ mod tests {
     ) -> RowMetadata {
         let start_count = 1 + usize::from(truncated);
         let errors = HashMap::new();
-        let phases = HashMap::new();
         let data = TreeData {
             object_fields,
             object_static_fields,
             collection_chunks,
             object_errors: &errors,
-            object_phases: &phases,
         };
         let mode = WalkMode::Snapshot {
             local_collapsed,

@@ -15,9 +15,9 @@
 //! exact `↻` marker is rendered without re-derivation) and added the Subtree
 //! synthetic-root indent offset plus the `▪ [hidden: …]` overlay. Task 3.2b
 //! made `render_variable_tree` an adapter over this visitor and ported the
-//! Snapshot-only `unavailable` (`?`) row — an object ref with no captured data,
-//! resolved via [`TreeData::object_phases`] exactly as the old
-//! `object_ref_state` did. The `NodeKind::Frame` header row it emits is dropped
+//! Snapshot-only `unavailable` (`?`) row — an object ref with no captured data
+//! in any of `TreeData`'s three maps, exactly as the old `object_ref_state`
+//! did. The `NodeKind::Frame` header row it emits is dropped
 //! by the adapter (the stack widget renders that header itself), so its
 //! placeholder label text is outside the byte-identical oracle scope.
 
@@ -95,20 +95,15 @@ impl<'a> ItemRenderer<'a> {
     }
 
     /// Whether an object-ref renders as `unavailable` (`?`): a Snapshot-mode
-    /// ref whose target has no captured data. Ports `object_ref_state`
-    /// (`tree_render::helpers`) verbatim — empty collections and loaded
-    /// collections are never unavailable, and `object_phases` participates in
-    /// the `has_snapshot_data` test exactly as the legacy predicate did.
+    /// ref whose target has no captured data at all. Empty collections and
+    /// loaded collections are never unavailable.
     fn is_unavailable(&self, id: u64, entry_count: Option<u64>) -> bool {
         if !self.opts.snapshot_mode || entry_count == Some(0) {
             return false;
         }
-        if entry_count.is_some() && self.data.collection_chunks.contains_key(&id) {
-            return false;
-        }
         let has_snapshot_data = self.data.object_fields.contains_key(&id)
             || self.data.object_static_fields.contains_key(&id)
-            || self.data.object_phases.contains_key(&id);
+            || self.data.collection_chunks.contains_key(&id);
         !has_snapshot_data
     }
 }
@@ -590,13 +585,11 @@ mod tests {
     /// the remainder is byte-identical (content + style) to
     /// `render_variable_tree`'s current output for the same live state.
     fn assert_matches_legacy_render(state: &StackState, vars: &[VariableInfo], frame_id: u64) {
-        let derived = state.expansion.derive_object_phases();
         let data = TreeData {
             object_fields: &state.expansion.object_fields,
             object_static_fields: &state.expansion.object_static_fields,
             collection_chunks: &state.expansion.collection_chunks,
             object_errors: &state.expansion.object_errors,
-            object_phases: &derived,
         };
         let mode = super::super::WalkMode::Live {
             expansion_phases: &state.expansion.expansion_phases,
@@ -626,7 +619,6 @@ mod tests {
             &state.expansion.object_fields,
             &state.expansion.object_static_fields,
             &state.expansion.collection_chunks,
-            &derived,
             &state.expansion.object_errors,
             RenderOptions {
                 show_object_ids: false,
@@ -1021,14 +1013,12 @@ mod tests {
     ) {
         let static_fields = HashMap::new();
         let errors = HashMap::new();
-        let phases = HashMap::new();
         let collapsed: HashSet<NavigationPath> = HashSet::new();
         let data = TreeData {
             object_fields,
             object_static_fields: &static_fields,
             collection_chunks,
             object_errors: &errors,
-            object_phases: &phases,
         };
         let mode = super::super::WalkMode::Snapshot {
             local_collapsed: &collapsed,
@@ -1051,7 +1041,6 @@ mod tests {
             object_fields,
             &static_fields,
             collection_chunks,
-            &phases,
             &errors,
             RenderOptions {
                 show_object_ids: false,
@@ -1138,7 +1127,6 @@ mod tests {
     ) -> Vec<String> {
         let static_fields = HashMap::new();
         let errors = HashMap::new();
-        let phases = HashMap::new();
         let hidden: HashSet<HideKey> = HashSet::new();
         let collapsed: HashSet<NavigationPath> = HashSet::new();
         let items = render_variable_tree(
@@ -1146,7 +1134,6 @@ mod tests {
             object_fields,
             &static_fields,
             collection_chunks,
-            &phases,
             &errors,
             RenderOptions {
                 show_object_ids: false,
