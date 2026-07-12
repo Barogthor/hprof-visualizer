@@ -571,7 +571,7 @@ mod row_metadata_tests {
             },
             None,
             None,
-            None,
+            Some(&item.local_collapsed),
             None,
         );
 
@@ -701,7 +701,7 @@ mod row_metadata_tests {
             },
             None,
             None,
-            None,
+            Some(&item.local_collapsed),
             None,
         );
 
@@ -814,7 +814,7 @@ mod row_metadata_tests {
             },
             None,
             None,
-            None,
+            Some(&item.local_collapsed),
             None,
         );
 
@@ -1094,7 +1094,7 @@ mod hide_field_tests {
             },
             None,
             None,
-            None,
+            Some(&item.local_collapsed),
             None,
         );
         // header=1, ObjectRef row=1, 2 child primitives=2, separator=1 → row_count=5
@@ -1136,7 +1136,7 @@ mod hide_field_tests {
             },
             Some(&hide_set),
             None,
-            None,
+            Some(&item_hidden.local_collapsed),
             None,
         );
         assert_eq!(
@@ -1179,7 +1179,7 @@ mod hide_field_tests {
             },
             Some(&item_revealed.hidden_fields),
             None,
-            None,
+            Some(&item_revealed.local_collapsed),
             None,
         );
         assert_eq!(

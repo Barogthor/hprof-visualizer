@@ -4509,8 +4509,8 @@ fn render_variable_tree_snapshot_static_collapsed() {
         },
         None,
         None,
-        None,
-        None, // static_section_expanded = None → collapsed
+        Some(&std::collections::HashSet::new()), // local_collapsed empty => has_data
+        None,                                    // static_section_expanded = None
     );
     let texts: Vec<String> = items.into_iter().map(item_text).collect();
     // Static section not shown at all in snapshot mode

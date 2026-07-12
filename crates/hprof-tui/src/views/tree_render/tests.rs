@@ -7,7 +7,9 @@ use ratatui::{Terminal, backend::TestBackend, widgets::ListItem};
 
 use super::helpers::split_object_id_range;
 use super::{RenderOptions, TreeRoot, render_variable_tree};
-use crate::views::stack_view::ExpansionPhase;
+use crate::views::stack_view::{
+    CollectionId, EntryIdx, ExpansionPhase, FieldIdx, FrameId, NavigationPathBuilder, VarIdx,
+};
 
 fn render_items(items: Vec<ListItem<'static>>) -> String {
     use ratatui::widgets::List;
@@ -68,9 +70,9 @@ mod frame_rendering {
                 show_hidden: false,
             },
             None,
+            Some(&HashMap::new()),
             None,
-            None,
-            None,
+            Some(&HashSet::new()),
         );
         let text = render_items(items);
         assert!(text.contains("(no locals)"), "got: {text:?}");
@@ -95,9 +97,9 @@ mod frame_rendering {
                 show_hidden: false,
             },
             None,
+            Some(&HashMap::new()),
             None,
-            None,
-            None,
+            Some(&HashSet::new()),
         );
         let text = render_items(items);
         assert!(text.contains("[0] null"), "got: {text:?}");
@@ -122,9 +124,9 @@ mod frame_rendering {
                 show_hidden: false,
             },
             None,
+            Some(&HashMap::new()),
             None,
-            None,
-            None,
+            Some(&HashSet::new()),
         );
         let text = render_items(items);
         assert!(text.contains("+"), "expected + toggle, got: {text:?}");
@@ -142,8 +144,10 @@ mod frame_rendering {
                 value: FieldValue::Int(7),
             }],
         );
-        let mut object_phases = HashMap::new();
-        object_phases.insert(42u64, ExpansionPhase::Expanded);
+        // Live mode: the phase is keyed by path, not by object id.
+        let var_path = NavigationPathBuilder::new(FrameId(100), VarIdx(0)).build();
+        let mut expansion_phases = HashMap::new();
+        expansion_phases.insert(var_path, ExpansionPhase::Expanded);
 
         let items = render_variable_tree(
             TreeRoot::Frame {
@@ -153,7 +157,7 @@ mod frame_rendering {
             &object_fields,
             &HashMap::new(),
             &HashMap::new(),
-            &object_phases,
+            &HashMap::new(),
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -161,9 +165,9 @@ mod frame_rendering {
                 show_hidden: false,
             },
             None,
+            Some(&expansion_phases),
             None,
-            None,
-            None,
+            Some(&HashSet::new()),
         );
         let text = render_items(items);
         assert!(text.contains("-"), "expected - toggle, got: {text:?}");
@@ -197,7 +201,7 @@ mod snapshot_mode {
             },
             None,
             None,
-            None,
+            Some(&HashSet::new()),
             None,
         );
         let text = render_items(items);
@@ -251,6 +255,16 @@ mod snapshot_mode {
         let mut object_phases = HashMap::new();
         object_phases.insert(1u64, ExpansionPhase::Expanded);
 
+        // Snapshot mode: a *loaded* collection is `Expanded` by `has_data`
+        // unless its own path is in `local_collapsed` — force it closed here
+        // (the legacy Derived regime only auto-opened loaded collections when
+        // `snapshot_mode` was off, which does not apply to this test).
+        let items_path = NavigationPathBuilder::new(FrameId(100), VarIdx(0))
+            .field(FieldIdx(0))
+            .build();
+        let mut local_collapsed = HashSet::new();
+        local_collapsed.insert(items_path);
+
         let items = render_variable_tree(
             TreeRoot::Frame {
                 vars: &vars,
@@ -268,7 +282,7 @@ mod snapshot_mode {
             },
             None,
             None,
-            None,
+            Some(&local_collapsed),
             None,
         );
         let text = render_items(items);
@@ -310,8 +324,9 @@ mod object_display {
                 },
             }],
         );
-        let mut object_phases = HashMap::new();
-        object_phases.insert(42u64, ExpansionPhase::Expanded);
+        let var_path = NavigationPathBuilder::new(FrameId(100), VarIdx(0)).build();
+        let mut expansion_phases = HashMap::new();
+        expansion_phases.insert(var_path, ExpansionPhase::Expanded);
 
         let with_ids = render_variable_tree(
             TreeRoot::Frame {
@@ -321,7 +336,7 @@ mod object_display {
             &object_fields,
             &HashMap::new(),
             &HashMap::new(),
-            &object_phases,
+            &HashMap::new(),
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: true,
@@ -329,9 +344,9 @@ mod object_display {
                 show_hidden: false,
             },
             None,
+            Some(&expansion_phases),
             None,
-            None,
-            None,
+            Some(&HashSet::new()),
         );
         let with_ids_text = render_items(with_ids);
         assert!(
@@ -348,7 +363,7 @@ mod object_display {
             &object_fields,
             &HashMap::new(),
             &HashMap::new(),
-            &object_phases,
+            &HashMap::new(),
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -356,9 +371,9 @@ mod object_display {
                 show_hidden: false,
             },
             None,
+            Some(&expansion_phases),
             None,
-            None,
-            None,
+            Some(&HashSet::new()),
         );
         let without_ids_text = render_items(without_ids);
         assert!(
@@ -384,8 +399,9 @@ mod object_display {
                 },
             }],
         );
-        let mut object_phases = HashMap::new();
-        object_phases.insert(1u64, ExpansionPhase::Expanded);
+        let var_path = NavigationPathBuilder::new(FrameId(100), VarIdx(0)).build();
+        let mut expansion_phases = HashMap::new();
+        expansion_phases.insert(var_path, ExpansionPhase::Expanded);
 
         let items = render_variable_tree(
             TreeRoot::Frame {
@@ -395,7 +411,7 @@ mod object_display {
             &object_fields,
             &HashMap::new(),
             &HashMap::new(),
-            &object_phases,
+            &HashMap::new(),
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -403,9 +419,9 @@ mod object_display {
                 show_hidden: false,
             },
             None,
+            Some(&expansion_phases),
             None,
-            None,
-            None,
+            Some(&HashSet::new()),
         );
         let text = render_items(items);
         assert!(
@@ -417,10 +433,12 @@ mod object_display {
     #[test]
     fn failed_var_label_uses_short_class_without_local_variable_prefix() {
         let vars = vec![make_var(0, 42)];
-        let mut object_phases = HashMap::new();
-        object_phases.insert(42u64, ExpansionPhase::Failed);
         let mut object_errors = HashMap::new();
         object_errors.insert(42u64, "boom".to_string());
+
+        let var_path = NavigationPathBuilder::new(FrameId(100), VarIdx(0)).build();
+        let mut expansion_phases = HashMap::new();
+        expansion_phases.insert(var_path, ExpansionPhase::Failed);
 
         let items = render_variable_tree(
             TreeRoot::Frame {
@@ -430,7 +448,7 @@ mod object_display {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &object_phases,
+            &HashMap::new(),
             &object_errors,
             RenderOptions {
                 show_object_ids: false,
@@ -438,9 +456,9 @@ mod object_display {
                 show_hidden: false,
             },
             None,
+            Some(&expansion_phases),
             None,
-            None,
-            None,
+            Some(&HashSet::new()),
         );
         let text = render_items(items);
         assert!(text.contains("Object — boom"), "got: {text:?}");
@@ -467,15 +485,16 @@ mod subtree_root {
                 value: FieldValue::Int(42),
             }],
         );
-        let mut object_phases = HashMap::new();
-        object_phases.insert(99u64, ExpansionPhase::Expanded);
+        let root_path = NavigationPathBuilder::new(FrameId(99), VarIdx(0)).build();
+        let mut expansion_phases = HashMap::new();
+        expansion_phases.insert(root_path, ExpansionPhase::Expanded);
 
         let items = render_variable_tree(
             TreeRoot::Subtree { root_id: 99 },
             &object_fields,
             &HashMap::new(),
             &HashMap::new(),
-            &object_phases,
+            &HashMap::new(),
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -483,9 +502,9 @@ mod subtree_root {
                 show_hidden: false,
             },
             None,
+            Some(&expansion_phases),
             None,
-            None,
-            None,
+            Some(&HashSet::new()),
         );
         let text = render_items(items);
         assert!(text.contains("x"), "expected field name, got: {text:?}");
@@ -529,7 +548,7 @@ mod subtree_root {
             },
             None,
             None,
-            None,
+            Some(&HashSet::new()),
             None,
         );
         let text = render_items(items);
@@ -591,12 +610,24 @@ mod subtree_root {
             },
         );
 
-        let mut object_phases = HashMap::new();
-        object_phases.insert(1u64, ExpansionPhase::Expanded);
-        object_phases.insert(300u64, ExpansionPhase::Failed);
-
         let mut object_errors = HashMap::new();
         object_errors.insert(300u64, "entry missing".to_string());
+
+        // Live mode has no "loaded collection forces open" rule (unlike the
+        // legacy Derived regime with `snapshot_mode: false`), so the `items`
+        // field's own path must be marked Expanded to open the collection.
+        let var_path = NavigationPathBuilder::new(FrameId(100), VarIdx(0)).build();
+        let items_path = NavigationPathBuilder::new(FrameId(100), VarIdx(0))
+            .field(FieldIdx(0))
+            .build();
+        let entry_path = NavigationPathBuilder::new(FrameId(100), VarIdx(0))
+            .field(FieldIdx(0))
+            .collection_entry(CollectionId(200), EntryIdx(0))
+            .build();
+        let mut expansion_phases = HashMap::new();
+        expansion_phases.insert(var_path, ExpansionPhase::Expanded);
+        expansion_phases.insert(items_path, ExpansionPhase::Expanded);
+        expansion_phases.insert(entry_path, ExpansionPhase::Failed);
 
         let items = render_variable_tree(
             TreeRoot::Frame {
@@ -606,7 +637,7 @@ mod subtree_root {
             &object_fields,
             &HashMap::new(),
             &collection_chunks,
-            &object_phases,
+            &HashMap::new(),
             &object_errors,
             RenderOptions {
                 show_object_ids: false,
@@ -614,9 +645,9 @@ mod subtree_root {
                 show_hidden: false,
             },
             None,
+            Some(&expansion_phases),
             None,
-            None,
-            None,
+            Some(&HashSet::new()),
         );
         let text = render_items(items);
         assert!(
@@ -666,7 +697,7 @@ mod hidden_fields_tests {
             },
             Some(&hidden),
             None,
-            None,
+            Some(&HashSet::new()),
             None,
         );
         assert_eq!(items.len(), 1, "hidden var → 1 placeholder row");
@@ -697,7 +728,7 @@ mod hidden_fields_tests {
             empty_options(),
             Some(&hidden),
             None,
-            None,
+            Some(&HashSet::new()),
             None,
         );
         assert_eq!(items.len(), 0, "hidden var with show_hidden=false → no row");
@@ -722,7 +753,7 @@ mod hidden_fields_tests {
             empty_options(),
             None,
             None,
-            None,
+            Some(&HashSet::new()),
             None,
         );
         let text = render_items(items);
@@ -773,7 +804,7 @@ mod hidden_fields_tests {
             empty_options(),
             None,
             None,
-            None,
+            Some(&HashSet::new()),
             None,
         );
         assert_eq!(baseline.len(), 3, "baseline: 1 field + 2 children");
@@ -799,7 +830,7 @@ mod hidden_fields_tests {
             },
             Some(&hidden),
             None,
-            None,
+            Some(&HashSet::new()),
             None,
         );
         assert_eq!(hidden_items.len(), 1, "hidden: only 1 placeholder row");
@@ -818,7 +849,7 @@ mod hidden_fields_tests {
             empty_options(),
             Some(&hidden),
             None,
-            None,
+            Some(&HashSet::new()),
             None,
         );
         assert_eq!(hidden_absent.len(), 0, "show_hidden=false → no rows");
@@ -856,9 +887,9 @@ mod empty_collections {
                 show_hidden: false,
             },
             None,
+            Some(&HashMap::new()),
             None,
-            None,
-            None,
+            Some(&HashSet::new()),
         );
         let text = render_items(items);
         assert!(
@@ -888,8 +919,9 @@ mod empty_collections {
                 },
             }],
         );
-        let mut object_phases = HashMap::new();
-        object_phases.insert(42u64, ExpansionPhase::Expanded);
+        let var_path = NavigationPathBuilder::new(FrameId(100), VarIdx(0)).build();
+        let mut expansion_phases = HashMap::new();
+        expansion_phases.insert(var_path, ExpansionPhase::Expanded);
 
         let items = render_variable_tree(
             TreeRoot::Frame {
@@ -899,7 +931,7 @@ mod empty_collections {
             &object_fields,
             &HashMap::new(),
             &HashMap::new(),
-            &object_phases,
+            &HashMap::new(),
             &HashMap::new(),
             RenderOptions {
                 show_object_ids: false,
@@ -907,9 +939,9 @@ mod empty_collections {
                 show_hidden: false,
             },
             None,
+            Some(&expansion_phases),
             None,
-            None,
-            None,
+            Some(&HashSet::new()),
         );
         let text = render_items(items);
         assert!(
@@ -939,7 +971,6 @@ mod helpers {
 
 mod live_mode_phase_lookup {
     use super::*;
-    use crate::views::stack_view::{FrameId, NavigationPathBuilder, VarIdx};
 
     #[test]
     fn expanded_var_shows_minus_toggle_in_live_mode() {
