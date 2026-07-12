@@ -153,22 +153,16 @@ mod tests {
 
     impl HprofAccessor for TestAccessor {
         fn class_name(&self, class_object_id: u64) -> Option<&str> {
-            self.index
-                .class_names_by_id
-                .get(&class_object_id)
-                .map(|s| s.as_str())
+            self.index.get_class_name(class_object_id)
         }
         fn field_name(&self, name_string_id: u64) -> Option<&str> {
-            self.index
-                .field_names
-                .get(&name_string_id)
-                .map(|s| s.as_str())
+            self.index.get_field_name(name_string_id)
         }
         fn class_dump(&self, class_object_id: u64) -> Option<&hprof_parser::ClassDumpInfo> {
-            self.index.class_dumps.get(&class_object_id)
+            self.index.get_class_dump(class_object_id)
         }
         fn class_by_serial(&self, class_serial: u32) -> Option<&hprof_parser::ClassDef> {
-            self.index.classes.get(&class_serial)
+            self.index.get_class_def(class_serial)
         }
         fn id_size(&self) -> IdSize {
             IdSize::Eight
@@ -246,7 +240,7 @@ mod tests {
         strings: &[(u64, &str)],
     ) -> TestAccessor {
         let mut index = PreciseIndex::new();
-        index.class_dumps.insert(
+        index.insert_class_dump(
             class_id,
             ClassDumpInfo {
                 class_object_id: class_id,
@@ -267,7 +261,7 @@ mod tests {
         for &(id, val) in strings {
             let offset = buf.len() as u64;
             buf.extend_from_slice(val.as_bytes());
-            index.strings.insert(
+            index.insert_string(
                 id,
                 HprofStringRef {
                     id,
@@ -277,8 +271,8 @@ mod tests {
             );
         }
         for &(name_id, _) in fields {
-            if let Some(sref) = index.strings.get(&name_id) {
-                index.field_names.insert(name_id, sref.resolve(&buf));
+            if let Some(sref) = index.get_string(name_id) {
+                index.insert_field_name(name_id, sref.resolve_lossy(&buf));
             }
         }
         TestAccessor { index }
@@ -288,8 +282,7 @@ mod tests {
     fn decode_fields_prefers_preloaded_field_name_cache() {
         let mut acc = make_accessor(100, 0, &[(1, 10)], &[(1, "from_strings")]);
         acc.index
-            .field_names
-            .insert(1, "from_field_names_cache".to_string());
+            .insert_field_name(1, "from_field_names_cache".to_string());
         let raw = RawInstance {
             class_object_id: 100,
             data: 5i32.to_be_bytes().to_vec(),
@@ -305,7 +298,7 @@ mod tests {
     #[test]
     fn decode_fields_missing_cache_entry_uses_placeholder_without_string_fallback() {
         let mut acc = make_accessor(100, 0, &[(1, 10)], &[(1, "from_strings")]);
-        acc.index.field_names.clear();
+        acc.index.clear_field_names();
         let raw = RawInstance {
             class_object_id: 100,
             data: 9i32.to_be_bytes().to_vec(),
@@ -334,7 +327,7 @@ mod tests {
     #[test]
     fn decode_fields_inherited_field_leaf_first_order() {
         let mut index = PreciseIndex::new();
-        index.class_dumps.insert(
+        index.insert_class_dump(
             50,
             ClassDumpInfo {
                 class_object_id: 50,
@@ -348,7 +341,7 @@ mod tests {
                 partial: false,
             },
         );
-        index.class_dumps.insert(
+        index.insert_class_dump(
             100,
             ClassDumpInfo {
                 class_object_id: 100,
@@ -362,8 +355,8 @@ mod tests {
                 partial: false,
             },
         );
-        index.field_names.insert(1, "x".to_string());
-        index.field_names.insert(2, "y".to_string());
+        index.insert_field_name(1, "x".to_string());
+        index.insert_field_name(2, "y".to_string());
         let acc = TestAccessor { index };
 
         let mut data = Vec::new();

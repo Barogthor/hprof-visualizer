@@ -14,6 +14,8 @@ use std::path::Path;
 use hprof_api::{MemoryBudget, NullProgressObserver, ParseProgressObserver, ProgressNotifier};
 use memmap2::Mmap;
 
+use crate::indexer::first_pass::offset_lookup::SegmentEntryPoint;
+use crate::indexer::segment::SEGMENT_SIZE;
 use crate::indexer::{first_pass::run_first_pass, precise::PreciseIndex, segment::SegmentFilter};
 use crate::{HprofError, HprofHeader, open_readonly, parse_header};
 
@@ -23,8 +25,8 @@ use crate::{HprofError, HprofHeader, open_readonly, parse_header};
 /// and record counts used to compute the indexing ratio.
 #[derive(Debug)]
 pub struct IndexStats {
-    /// Non-fatal warnings collected during indexing (truncated payloads, etc.).
-    pub warnings: Vec<String>,
+    /// Typed non-fatal warnings collected during indexing (PAR-06).
+    pub warnings: Vec<crate::warning::ParseWarning>,
     /// Known-type records whose header and payload window were within bounds.
     pub records_attempted: u64,
     /// Records successfully parsed and inserted into the index.
@@ -61,6 +63,8 @@ pub struct HprofFile {
     pub(crate) records_start: usize,
     /// Location of every HEAP_DUMP / HEAP_DUMP_SEGMENT record.
     pub(crate) heap_record_ranges: Vec<crate::indexer::HeapRecordRange>,
+    /// Sorted first-sub-record positions per 64 MiB segment.
+    pub(crate) entry_points: Vec<SegmentEntryPoint>,
 }
 
 impl HprofFile {
@@ -83,6 +87,7 @@ impl HprofFile {
         path: &Path,
         observer: &mut dyn ParseProgressObserver,
         budget: MemoryBudget,
+        thread_field_spec: &crate::ThreadFieldSpec,
     ) -> Result<Self, HprofError> {
         let mmap = open_readonly(path)?;
         let header = parse_header(&mmap)?;
@@ -94,6 +99,7 @@ impl HprofFile {
             records_start as u64,
             &mut notifier,
             budget,
+            thread_field_spec,
         );
         Ok(Self {
             mmap,
@@ -108,6 +114,7 @@ impl HprofFile {
             segment_filters: result.segment_filters,
             records_start,
             heap_record_ranges: result.heap_record_ranges,
+            entry_points: result.entry_points,
         })
     }
 
@@ -124,7 +131,12 @@ impl HprofFile {
     /// - [`HprofError::TruncatedRecord`] — file header is
     ///   truncated.
     pub fn from_path(path: &Path) -> Result<Self, HprofError> {
-        Self::from_path_with_progress(path, &mut NullProgressObserver, MemoryBudget::Unlimited)
+        Self::from_path_with_progress(
+            path,
+            &mut NullProgressObserver,
+            MemoryBudget::Unlimited,
+            &crate::ThreadFieldSpec::default(),
+        )
     }
 
     /// Returns the raw bytes of the records section (immediately after the
@@ -139,19 +151,114 @@ impl HprofFile {
     /// The offset in `sref` is relative to the records section start.
     /// Invalid UTF-8 bytes are replaced with `\u{FFFD}`.
     pub fn resolve_string(&self, sref: &crate::HprofStringRef) -> String {
-        sref.resolve(&self.mmap[self.records_start..])
+        sref.resolve_lossy(&self.mmap[self.records_start..])
     }
 
     /// Returns the ID width declared in the file header (`4` or `8` bytes).
     pub fn id_size(&self) -> crate::IdSize {
         self.header.id_size
     }
+
+    /// See [`scan_window`]; uses this file's entry points.
+    pub(crate) fn scan_window_for(
+        &self,
+        segment_index: usize,
+        payload_start: u64,
+        payload_end: u64,
+    ) -> Option<(u64, u64)> {
+        scan_window(
+            &self.entry_points,
+            segment_index,
+            payload_start,
+            payload_end,
+        )
+    }
+}
+
+/// Byte window `[start, end)` to scan for an object whose tag
+/// lies in candidate segment `segment_index`, within a heap
+/// record payload `[payload_start, payload_end)`.
+///
+/// `None` when the payload does not overlap the segment's
+/// 64 MiB window, or nothing is left to scan. The start is the
+/// segment's entry point when it lies past `payload_start`;
+/// both are tag positions, so the scan never starts
+/// mid-record. A segment with no entry point falls back to
+/// `payload_start` — in practice unreachable, since a filter
+/// for window N implies a tag in window N, which implies an
+/// entry point for N (same extraction pass) — never to the raw
+/// window boundary, which may sit mid-record. The end is
+/// always `payload_end`: a record whose tag lies in the window
+/// may extend past the boundary, and clamping would truncate
+/// it and lose the object. `entry_points` must be sorted by
+/// `segment_index`.
+///
+/// # Returns
+/// `Option<(u64, u64)>` — absolute start and end offsets.
+fn scan_window(
+    entry_points: &[SegmentEntryPoint],
+    segment_index: usize,
+    payload_start: u64,
+    payload_end: u64,
+) -> Option<(u64, u64)> {
+    let seg_start = segment_index as u64 * SEGMENT_SIZE as u64;
+    let seg_end = seg_start + SEGMENT_SIZE as u64;
+    if payload_start >= seg_end || payload_end <= seg_start {
+        return None;
+    }
+    let start = match entry_points.binary_search_by_key(&segment_index, |ep| ep.segment_index) {
+        Ok(i) => payload_start.max(entry_points[i].scan_offset as u64),
+        Err(_) => payload_start,
+    };
+    if start >= payload_end {
+        return None;
+    }
+    Some((start, payload_end))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::indexer::first_pass::offset_lookup::SegmentEntryPoint;
+    use crate::indexer::segment::SEGMENT_SIZE;
     use std::io::Write;
+
+    #[test]
+    fn scan_window_starts_at_entry_point_and_ends_at_payload_end() {
+        let seg2 = 2 * SEGMENT_SIZE as u64;
+        let eps = vec![
+            SegmentEntryPoint {
+                segment_index: 0,
+                scan_offset: 4,
+            },
+            SegmentEntryPoint {
+                segment_index: 2,
+                scan_offset: (seg2 + 40) as usize,
+            },
+        ];
+        let payload_end = seg2 + 500;
+        // Window 2: entry point wins over the window base; the end
+        // stays payload_end — a record may straddle the boundary.
+        assert_eq!(
+            scan_window(&eps, 2, 100, payload_end),
+            Some((seg2 + 40, payload_end))
+        );
+        // Window 0: its entry point (4) is before payload_start.
+        assert_eq!(
+            scan_window(&eps, 0, 100, payload_end),
+            Some((100, payload_end))
+        );
+        // Window 1 has no entry point: fall back to payload_start
+        // (tag-aligned), never to the raw window boundary.
+        assert_eq!(
+            scan_window(&eps, 1, 100, payload_end),
+            Some((100, payload_end))
+        );
+        // No overlap: the payload ends before window 3 starts.
+        assert_eq!(scan_window(&eps, 3, 100, payload_end), None);
+        // Entry point at or past payload_end: nothing to scan.
+        assert_eq!(scan_window(&eps, 2, 100, seg2 + 10), None);
+    }
 
     #[test]
     fn from_path_non_existent_returns_mmap_failed() {
@@ -215,7 +322,13 @@ mod tests {
             call_count: 0,
             last_offset: None,
         };
-        HprofFile::from_path_with_progress(tmp.path(), &mut obs, MemoryBudget::Unlimited).unwrap();
+        HprofFile::from_path_with_progress(
+            tmp.path(),
+            &mut obs,
+            MemoryBudget::Unlimited,
+            &crate::ThreadFieldSpec::default(),
+        )
+        .unwrap();
         assert!(obs.call_count >= 1, "observer must be called at least once");
         assert_eq!(
             obs.last_offset,
@@ -394,11 +507,11 @@ mod builder_tests {
             .expect("class dump must be indexed");
         assert!(info.partial, "class dump must be marked partial");
         assert!(
-            hfile
-                .stats
-                .warnings
-                .iter()
-                .any(|w| w.contains("parsed partially") && w.contains("0x100")),
+            hfile.stats.warnings.iter().any(|w| matches!(
+                w,
+                crate::warning::ParseWarning::PartialClassDump { class_object_id, .. }
+                    if *class_object_id == 0x100
+            )),
             "partial class dump warning must be surfaced"
         );
     }

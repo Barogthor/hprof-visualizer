@@ -11,11 +11,9 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::format::IdSize;
-use crate::heap_reader::{gc_root_has_object_id, gc_root_remaining_size};
+use crate::heap_reader::{HeapSubRecord, HeapSubRecordIter};
 use crate::indexer::segment::{SEGMENT_SIZE, SegmentFilter};
-use crate::java_types::value_byte_size;
-use crate::reader::RecordReader;
-use crate::tags::HeapSubTag;
+use crate::warning::ParseWarning;
 
 /// Marks the byte position of the first sub-record tag
 /// at or after a [`SEGMENT_SIZE`] boundary.
@@ -68,11 +66,15 @@ impl EntryPointTracker {
 }
 
 /// Scans sub-records in `data[scan_offset..scan_end]`
-/// for INSTANCE_DUMP or PRIM_ARRAY_DUMP whose
-/// `object_id` is in `target_ids`.
+/// for INSTANCE_DUMP, PRIM_ARRAY_DUMP, or OBJECT_ARRAY_DUMP
+/// whose `object_id` is in `target_ids`.
 ///
-/// Returns `(object_id, tag_byte_offset)` pairs.
-/// `scan_end` is clamped to `data.len()`.
+/// A thin filter over [`HeapSubRecordIter`]: the iterator
+/// is the single decoder, this function just collects
+/// object-bearing records whose ID matches. Returns
+/// `(object_id, tag_byte_offset)` pairs, offsets absolute
+/// in the records section. `scan_end` is clamped to
+/// `data.len()`.
 pub(crate) fn scan_segment_for_objects(
     data: &[u8],
     scan_offset: usize,
@@ -84,123 +86,19 @@ pub(crate) fn scan_segment_for_objects(
     if scan_offset >= end {
         return Vec::new();
     }
-    let slice = &data[scan_offset..end];
-    let mut reader = RecordReader::new(slice, id_size);
+    let mut iter = HeapSubRecordIter::new(&data[scan_offset..end], id_size);
     let mut results = Vec::new();
-    let id_sz = id_size.as_usize();
-
-    while let Some(raw) = reader.read_u8() {
-        let tag_pos = scan_offset + reader.position() as usize - 1;
-        let sub_tag = HeapSubTag::from(raw);
-
-        match sub_tag {
-            HeapSubTag::InstanceDump => {
-                let Some(obj_id) = reader.read_id() else {
-                    break;
-                };
-                if target_ids.contains(&obj_id) {
-                    results.push((obj_id, tag_pos as u64));
-                }
-                // skip: stack_serial(4) + class_id(id)
-                //   + num_bytes(4) + field_data
-                let Some(_) = reader.read_u32() else {
-                    break;
-                };
-                if !reader.skip(id_sz) {
-                    break;
-                }
-                let Some(num_bytes) = reader.read_u32() else {
-                    break;
-                };
-                if !reader.skip(num_bytes as usize) {
-                    break;
-                }
-            }
-            HeapSubTag::PrimArrayDump => {
-                let Some(arr_id) = reader.read_id() else {
-                    break;
-                };
-                if target_ids.contains(&arr_id) {
-                    results.push((arr_id, tag_pos as u64));
-                }
-                // skip: stack_serial(4) +
-                //   num_elements(4) + elem_type(1) + data
-                if !reader.skip(4) {
-                    break;
-                }
-                let Some(num_elements) = reader.read_u32() else {
-                    break;
-                };
-                let Some(elem_type) = reader.read_u8() else {
-                    break;
-                };
-                let elem_size = value_byte_size(elem_type, id_size);
-                if elem_size == 0 {
-                    break;
-                }
-                let byte_count = (num_elements as usize).saturating_mul(elem_size);
-                if !reader.skip(byte_count) {
-                    break;
-                }
-            }
-            HeapSubTag::ObjectArrayDump => {
-                let Some(arr_id) = reader.read_id() else {
-                    break;
-                };
-                if target_ids.contains(&arr_id) {
-                    results.push((arr_id, tag_pos as u64));
-                }
-                // skip: stack_serial(4) +
-                //   num_elements(4) + class_id(id) +
-                //   elements
-                if !reader.skip(4) {
-                    break;
-                }
-                let Some(num_elements) = reader.read_u32() else {
-                    break;
-                };
-                if !reader.skip(id_sz) {
-                    break;
-                }
-                let byte_count = (num_elements as usize).saturating_mul(id_sz);
-                if !reader.skip(byte_count) {
-                    break;
-                }
-            }
-            HeapSubTag::ClassDump => {
-                if !reader.skip_class_dump_body() {
-                    break;
-                }
-            }
-            HeapSubTag::GcRootUnknown => {
-                if !reader.skip(id_sz) {
-                    break;
-                }
-            }
-            HeapSubTag::GcRootJavaFrame => {
-                // object_id + thread_serial(4) +
-                //   frame_number(4)
-                if !reader.skip(id_sz + 8) {
-                    break;
-                }
-            }
-            HeapSubTag::GcRootThreadObj => {
-                // object_id + thread_serial(4) +
-                //   stack_trace_serial(4)
-                if !reader.skip(id_sz + 8) {
-                    break;
-                }
-            }
-            t if gc_root_has_object_id(t) => {
-                let skip_after = gc_root_remaining_size(t, id_size).unwrap_or(0);
-                if !reader.skip(id_sz + skip_after) {
-                    break;
-                }
-            }
-            _ => break,
+    while let Some(record) = iter.next() {
+        let id = match record {
+            HeapSubRecord::Instance { id, .. }
+            | HeapSubRecord::PrimArray { id, .. }
+            | HeapSubRecord::ObjectArray { id, .. } => id,
+            _ => continue,
+        };
+        if target_ids.contains(&id) {
+            results.push((id, scan_offset as u64 + iter.tag_position()));
         }
     }
-
     results
 }
 
@@ -215,7 +113,9 @@ fn build_segment_range_index(
     let mut index: FxHashMap<usize, Vec<(usize, usize)>> = FxHashMap::default();
     for hr in heap_ranges {
         let ps = hr.payload_start as usize;
-        let pe = ps + hr.payload_length as usize;
+        let Some(pe) = ps.checked_add(hr.payload_length as usize) else {
+            continue;
+        };
         if pe == 0 || ps >= pe {
             continue;
         }
@@ -223,9 +123,8 @@ fn build_segment_range_index(
         let last_seg = (pe - 1) / SEGMENT_SIZE;
         for seg in first_seg..=last_seg {
             let seg_start = seg * SEGMENT_SIZE;
-            let seg_end = seg_start + SEGMENT_SIZE;
             let from = ps.max(seg_start);
-            let to = pe.min(seg_end);
+            let to = pe;
             index.entry(seg).or_default().push((from, to));
         }
     }
@@ -249,24 +148,20 @@ pub(crate) fn batch_lookup_by_filter(
     id_size: IdSize,
     target_ids: &HashSet<u64>,
     heap_ranges: &[crate::indexer::HeapRecordRange],
-) -> (FxHashMap<u64, u64>, Vec<String>) {
+) -> (FxHashMap<u64, u64>, Vec<ParseWarning>) {
     let mut result_map: FxHashMap<u64, u64> = FxHashMap::default();
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<ParseWarning> = Vec::new();
 
     if target_ids.is_empty() {
         return (result_map, warnings);
     }
 
-    // Assert filters are sorted by segment_index
-    // (ADR-4: non-monotonic = unrecoverable data error).
-    for w in filters.windows(2) {
-        assert!(
-            w[0].segment_index <= w[1].segment_index,
-            "segment filters not sorted: {} > {}",
-            w[0].segment_index,
-            w[1].segment_index,
-        );
-    }
+    // Filter order does not affect correctness here: each filter is scanned
+    // independently and entry-point lookup is a binary search over
+    // entry_points, not filters. One nuance: the merge is first-found-wins,
+    // so if a corrupt dump yields the same ID in several segments, the
+    // retained offset depends on filter order — harmless for valid dumps.
+    // A wrong order degrades nothing (PAR-11).
 
     // Pre-compute segment_index → [(range_start, range_end)]
     // so the inner loop is O(overlapping ranges per segment)
@@ -297,16 +192,26 @@ pub(crate) fn batch_lookup_by_filter(
         let scan_start = match ep_idx {
             Ok(i) => entry_points[i].scan_offset,
             Err(_) => {
-                warnings.push(format!(
-                    "no entry point for segment {}; \
-                     skipping filter lookup",
-                    filter.segment_index,
-                ));
+                warnings.push(ParseWarning::MissingSegmentEntryPoint {
+                    segment_index: filter.segment_index,
+                });
                 continue;
             }
         };
 
-        let scan_end = (filter.segment_index + 1) * SEGMENT_SIZE;
+        // Bound the window to the next entry point, not the 64 MiB
+        // boundary: a record whose tag is in this segment may have a
+        // body that crosses the boundary, and the strict iterator needs
+        // the whole record. The next entry point is the first tag of the
+        // following window, so [scan_start, scan_end) holds exactly this
+        // segment's records, straddlers included (B-1).
+        let scan_end = match ep_idx {
+            Ok(i) => entry_points
+                .get(i + 1)
+                .map(|ep| ep.scan_offset)
+                .unwrap_or(data.len()),
+            Err(_) => data.len(),
+        };
 
         if let Some(ranges) = seg_ranges.get(&filter.segment_index) {
             let clamped: Vec<(usize, usize)> = ranges
@@ -348,14 +253,22 @@ pub(crate) fn batch_lookup_by_filter(
         }
     }
 
-    // Warn about target IDs not found
+    // Aggregate missing IDs into one warning to avoid flooding the
+    // capped warning buffer (PAR-18). Report the lowest missing ID:
+    // target_ids is a HashSet, so "first seen" would be nondeterministic.
+    let mut missing_count = 0usize;
+    let mut lowest = u64::MAX;
     for id in target_ids {
         if !result_map.contains_key(id) {
-            warnings.push(format!(
-                "object ID 0x{id:X} not found in any \
-                 segment filter"
-            ));
+            missing_count += 1;
+            lowest = lowest.min(*id);
         }
+    }
+    if missing_count > 0 {
+        warnings.push(ParseWarning::ObjectIdsNotFound {
+            count: missing_count,
+            lowest,
+        });
     }
 
     (result_map, warnings)
@@ -366,6 +279,7 @@ mod tests {
     use super::*;
     use crate::indexer::HeapRecordRange;
     use crate::indexer::segment::SegmentFilterBuilder;
+    use crate::warning::ParseWarning;
 
     /// Creates a single HeapRecordRange covering
     /// [0, data_len).
@@ -427,6 +341,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn batch_lookup_finds_known_objects_id4() {
+        let id_size = IdSize::Four;
+        let mut data = Vec::new();
+        data.extend(make_instance_sub(0xA, 100, id_size));
+        let pos_b = data.len();
+        data.extend(make_instance_sub(0xB, 100, id_size));
+
+        let filters = build_filter_seg0(&[0xA, 0xB]);
+        let ep = vec![SegmentEntryPoint {
+            segment_index: 0,
+            scan_offset: 0,
+        }];
+        let target: HashSet<u64> = [0xA, 0xB].into_iter().collect();
+        let ranges = single_range(data.len());
+        let (found, _) = batch_lookup_by_filter(&filters, &ep, &data, id_size, &target, &ranges);
+
+        assert_eq!(found.get(&0xA), Some(&0), "0xA at offset 0 (id=4)");
+        assert_eq!(found.get(&0xB), Some(&(pos_b as u64)), "0xB offset (id=4)");
+    }
+
     // ── 2.5: target ID not in any segment ──
 
     #[test]
@@ -446,8 +381,33 @@ mod tests {
 
         assert!(!found.contains_key(&0xDEAD), "0xDEAD should not be found");
         assert!(
-            warns.iter().any(|w| w.contains("0xDEAD")),
+            warns
+                .iter()
+                .any(|w| matches!(w, ParseWarning::ObjectIdsNotFound { .. })),
             "must warn about missing ID"
+        );
+    }
+
+    #[test]
+    fn batch_lookup_aggregates_missing_id_warnings() {
+        let id_size = IdSize::Eight;
+        let data = make_instance_sub(0xA, 100, id_size);
+        let filters = build_filter_seg0(&[0xA]);
+        let ep = vec![SegmentEntryPoint {
+            segment_index: 0,
+            scan_offset: 0,
+        }];
+        let target: HashSet<u64> = (0..500u64).map(|i| 0x1000 + i).collect();
+        let ranges = single_range(data.len());
+        let (_found, warns) =
+            batch_lookup_by_filter(&filters, &ep, &data, id_size, &target, &ranges);
+        assert_eq!(
+            warns
+                .iter()
+                .filter(|w| matches!(w, ParseWarning::ObjectIdsNotFound { .. }))
+                .count(),
+            1,
+            "500 missing IDs must collapse to a single aggregated warning"
         );
     }
 
@@ -516,5 +476,75 @@ mod tests {
         let found = scan_segment_for_objects(&data, 0, data.len(), id_size, &target);
 
         assert!(found.is_empty());
+    }
+
+    // ── B-1: record straddling the 64 MiB segment boundary ──
+
+    #[test]
+    fn batch_lookup_finds_record_straddling_segment_boundary() {
+        let id_size = IdSize::Eight;
+        let tag_offset = SEGMENT_SIZE - 10;
+
+        // 64 MiB + 64 bytes, zeroed. The INSTANCE_DUMP tag sits at
+        // SEGMENT_SIZE - 10 (segment 0) but its 25-byte body
+        // (tag + id + stack_serial + class + num_bytes) ends at
+        // SEGMENT_SIZE + 15, past the segment-0/1 boundary.
+        let mut data = vec![0u8; SEGMENT_SIZE + 64];
+        let record = make_instance_sub(0xAA, 0x50, id_size);
+        data[tag_offset..tag_offset + record.len()].copy_from_slice(&record);
+
+        let filters = build_filter_seg0(&[0xAA]);
+        // Entry point placed at the record's tag so the scan starts
+        // right there instead of walking from offset 0 (which would
+        // parse millions of zero-byte GcRootUnknown records).
+        let entry_points = vec![SegmentEntryPoint {
+            segment_index: 0,
+            scan_offset: tag_offset,
+        }];
+        let heap_ranges = vec![HeapRecordRange {
+            payload_start: 0,
+            payload_length: (SEGMENT_SIZE + 64) as u64,
+        }];
+        let target: HashSet<u64> = [0xAA].into_iter().collect();
+
+        let (found, warns) = batch_lookup_by_filter(
+            &filters,
+            &entry_points,
+            &data,
+            id_size,
+            &target,
+            &heap_ranges,
+        );
+
+        assert_eq!(
+            found.get(&0xAA),
+            Some(&(tag_offset as u64)),
+            "straddling record must be found at its tag offset"
+        );
+        assert!(
+            !warns
+                .iter()
+                .any(|w| matches!(w, ParseWarning::ObjectIdsNotFound { .. })),
+            "no ObjectIdsNotFound warning expected, got {warns:?}"
+        );
+    }
+
+    #[test]
+    fn batch_lookup_tolerates_unsorted_filters_without_panic() {
+        // Non-monotonic segment_index must not panic in release-path logic.
+        // This test's only assertion is the absence of a panic: reaching
+        // the end of the function body is the pass condition (PAR-11).
+        let id_size = IdSize::Eight;
+        let mut b1 = SegmentFilterBuilder::new();
+        b1.add(2 * SEGMENT_SIZE, 0xA);
+        let (mut f_hi, _) = b1.finish();
+        let mut b0 = SegmentFilterBuilder::new();
+        b0.add(0, 0xB);
+        let (mut f_lo, _) = b0.finish();
+        let mut filters = Vec::new();
+        filters.append(&mut f_hi); // seg 2 first — deliberately unsorted
+        filters.append(&mut f_lo); // seg 0 second
+        let target: HashSet<u64> = [0xA].into_iter().collect();
+        let (_found, _warns) = batch_lookup_by_filter(&filters, &[], &[], id_size, &target, &[]);
     }
 }

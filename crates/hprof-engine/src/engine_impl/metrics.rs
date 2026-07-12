@@ -37,7 +37,7 @@ impl EngineMetrics for Engine {
     }
 
     fn warnings(&self) -> &[String] {
-        &self.hfile.stats.warnings
+        &self.formatted_warnings
     }
 
     fn runtime_warnings(&self) -> Vec<RuntimeWarning> {

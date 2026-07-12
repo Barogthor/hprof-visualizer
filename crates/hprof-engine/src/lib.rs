@@ -58,6 +58,17 @@ pub struct EngineConfig {
     /// Memory budget override in bytes.
     /// `None` means auto-calculate from system RAM.
     pub budget_bytes: Option<u64>,
+    /// JDK thread-field vocabulary handed to the parser
+    /// (PAR-09). Defaults to `name`/`holder` then `value`.
+    ///
+    /// Scope: this governs the parser's first-pass thread
+    /// resolution only — the offset pre-cache and the
+    /// `NoThreadFieldMatch` warning. It does **not** yet drive
+    /// the names/states the engine displays: `thread_resolver`
+    /// still reads `name`/`holder`/`value` directly, so a custom
+    /// spec suppresses the warning without changing displayed
+    /// thread names. Unifying the two is a follow-up engine story.
+    pub thread_field_spec: hprof_parser::ThreadFieldSpec,
 }
 
 impl EngineConfig {
@@ -183,6 +194,7 @@ mod tests {
     fn engine_config_effective_budget_uses_override() {
         let cfg = EngineConfig {
             budget_bytes: Some(1_000_000),
+            ..Default::default()
         };
         assert_eq!(cfg.effective_budget(), (1_000_000, None));
     }

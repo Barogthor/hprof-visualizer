@@ -54,6 +54,12 @@ pub use java_types::{
 pub mod tags;
 pub use tags::{HeapSubTag, RecordTag};
 
+pub mod warning;
+pub use warning::{ParseWarning, Severity};
+
+pub mod thread_field_spec;
+pub use thread_field_spec::ThreadFieldSpec;
+
 pub mod indexer;
 pub use indexer::HeapRecordRange;
 pub use indexer::precise::PreciseIndex;
@@ -68,3 +74,6 @@ pub use resolution::{BatchResult, ObjectArrayMeta};
 pub(crate) mod test_utils;
 #[cfg(feature = "test-utils")]
 pub use test_utils::HprofTestBuilder;
+
+#[cfg(test)]
+mod decoder_differential;

@@ -94,16 +94,6 @@ impl OffsetCache {
             .contains_key(id)
     }
 
-    /// Returns all values as a `Vec`.
-    pub(crate) fn values(&self) -> Vec<u64> {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .copied()
-            .collect()
-    }
-
     /// Returns all keys as a `Vec`.
     #[cfg(test)]
     pub(crate) fn keys(&self) -> Vec<u64> {
@@ -133,46 +123,48 @@ impl Default for OffsetCache {
 
 /// O(1) lookup index populated by a single sequential pass over an hprof file.
 ///
-/// All maps are public so callers can inspect them directly. Maps are
-/// populated by [`crate::indexer::first_pass::run_first_pass`] and are
-/// read-only after construction.
+/// The maps are `pub(crate)`: cross-crate callers read through the getters
+/// below (mirroring the `instance_offsets` façade), so the parser's internal
+/// map shapes can change without breaking the engine. Maps are populated by
+/// [`crate::indexer::first_pass::run_first_pass`] and are read-only after
+/// construction.
 #[derive(Debug)]
 pub struct PreciseIndex {
     /// `STRING_IN_UTF8` records keyed by string object ID.
-    pub strings: FxHashMap<u64, HprofStringRef>,
+    pub(crate) strings: FxHashMap<u64, HprofStringRef>,
     /// `LOAD_CLASS` records keyed by class serial number.
-    pub classes: FxHashMap<u32, ClassDef>,
+    pub(crate) classes: FxHashMap<u32, ClassDef>,
     /// `START_THREAD` records keyed by thread serial number.
-    pub threads: FxHashMap<u32, HprofThread>,
+    pub(crate) threads: FxHashMap<u32, HprofThread>,
     /// `STACK_FRAME` records keyed by frame ID.
-    pub stack_frames: FxHashMap<u64, StackFrame>,
+    pub(crate) stack_frames: FxHashMap<u64, StackFrame>,
     /// `STACK_TRACE` records keyed by stack trace serial number.
-    pub stack_traces: FxHashMap<u32, StackTrace>,
+    pub(crate) stack_traces: FxHashMap<u32, StackTrace>,
     /// GC root object IDs keyed by frame ID. Populated during first
     /// pass by correlating `GC_ROOT_JAVA_FRAME` sub-records with
     /// `STACK_TRACE` records.
     ///
     /// Key: `frame_id` (u64) — Value: Vec of object IDs rooted at
     /// that frame.
-    pub java_frame_roots: FxHashMap<u64, Vec<u64>>,
+    pub(crate) java_frame_roots: FxHashMap<u64, Vec<u64>>,
     /// `CLASS_DUMP` sub-records keyed by `class_object_id`.
-    pub class_dumps: FxHashMap<u64, ClassDumpInfo>,
+    pub(crate) class_dumps: FxHashMap<u64, ClassDumpInfo>,
     /// `ROOT_THREAD_OBJ` heap object IDs keyed by thread serial.
     /// Maps thread_serial → object_id from the heap.
-    pub thread_object_ids: FxHashMap<u32, u64>,
+    pub(crate) thread_object_ids: FxHashMap<u32, u64>,
     /// Java class names keyed by `class_object_id`.
     ///
     /// Populated from `LOAD_CLASS` records during the first pass.
     /// Binary JVM names (`java/util/HashMap`) are normalised to
     /// dot notation (`java.util.HashMap`).
-    pub class_names_by_id: FxHashMap<u64, String>,
+    pub(crate) class_names_by_id: FxHashMap<u64, String>,
     /// Field names keyed by `name_string_id`.
     ///
     /// Populated after heap extraction by resolving unique
     /// `ClassDumpInfo.instance_fields` and
     /// `ClassDumpInfo.static_fields` name IDs through
     /// `strings`.
-    pub field_names: FxHashMap<u64, String>,
+    pub(crate) field_names: FxHashMap<u64, String>,
     /// Object-ID → byte offset (relative to records section) for
     /// cached instance locations. Initially populated with
     /// thread-related objects during first pass; later extended
@@ -264,6 +256,114 @@ impl PreciseIndex {
     /// [`PreciseIndex::memory_size`] already charges for this map.
     pub fn offset_capacity(&self) -> usize {
         self.instance_offsets.capacity()
+    }
+}
+
+// ── Public read façade over the structural maps ─────────
+
+impl PreciseIndex {
+    /// Returns the `STRING_IN_UTF8` ref for `id`.
+    pub fn get_string(&self, id: u64) -> Option<&HprofStringRef> {
+        self.strings.get(&id)
+    }
+
+    /// Returns the `LOAD_CLASS` def for a class serial.
+    pub fn get_class_def(&self, class_serial: u32) -> Option<&ClassDef> {
+        self.classes.get(&class_serial)
+    }
+
+    /// Returns the `CLASS_DUMP` info for a class object ID.
+    pub fn get_class_dump(&self, class_object_id: u64) -> Option<&ClassDumpInfo> {
+        self.class_dumps.get(&class_object_id)
+    }
+
+    /// Returns the dotted class name for a class object ID.
+    pub fn get_class_name(&self, class_object_id: u64) -> Option<&str> {
+        self.class_names_by_id
+            .get(&class_object_id)
+            .map(String::as_str)
+    }
+
+    /// Returns the preloaded field name for a name string ID.
+    pub fn get_field_name(&self, name_string_id: u64) -> Option<&str> {
+        self.field_names.get(&name_string_id).map(String::as_str)
+    }
+
+    /// Returns the number of indexed threads.
+    pub fn threads_len(&self) -> usize {
+        self.threads.len()
+    }
+
+    /// Iterates `(thread_serial, thread)` pairs.
+    pub fn threads_iter(&self) -> std::collections::hash_map::Iter<'_, u32, HprofThread> {
+        self.threads.iter()
+    }
+
+    /// Returns the thread for `serial`.
+    pub fn get_thread(&self, serial: u32) -> Option<&HprofThread> {
+        self.threads.get(&serial)
+    }
+
+    /// Returns the heap object ID for a thread serial.
+    pub fn get_thread_object_id(&self, serial: u32) -> Option<u64> {
+        self.thread_object_ids.get(&serial).copied()
+    }
+
+    /// Returns the frame IDs of a stack trace serial.
+    pub fn get_stack_trace_frame_ids(&self, trace_serial: u32) -> Option<&[u64]> {
+        self.stack_traces
+            .get(&trace_serial)
+            .map(|t| t.frame_ids.as_slice())
+    }
+
+    /// Returns the stack frame for `frame_id`.
+    pub fn get_stack_frame(&self, frame_id: u64) -> Option<&StackFrame> {
+        self.stack_frames.get(&frame_id)
+    }
+
+    /// Returns `true` if the frame has local-variable roots.
+    pub fn has_java_frame_root(&self, frame_id: u64) -> bool {
+        self.java_frame_roots.contains_key(&frame_id)
+    }
+
+    /// Returns the local-variable root object IDs for `frame_id`.
+    pub fn get_java_frame_roots(&self, frame_id: u64) -> Option<&[u64]> {
+        self.java_frame_roots.get(&frame_id).map(|v| v.as_slice())
+    }
+}
+
+// ── Test-only construction mutators ─────────────────────
+
+#[cfg(feature = "test-utils")]
+impl PreciseIndex {
+    /// Inserts a `STRING_IN_UTF8` ref (test construction).
+    pub fn insert_string(&mut self, id: u64, sref: HprofStringRef) {
+        self.strings.insert(id, sref);
+    }
+
+    /// Inserts a `LOAD_CLASS` def (test construction).
+    pub fn insert_class_def(&mut self, class_serial: u32, def: ClassDef) {
+        self.classes.insert(class_serial, def);
+    }
+
+    /// Inserts a `CLASS_DUMP` info (test construction).
+    pub fn insert_class_dump(&mut self, class_object_id: u64, info: ClassDumpInfo) {
+        self.class_dumps.insert(class_object_id, info);
+    }
+
+    /// Inserts a dotted class name (test construction).
+    pub fn insert_class_name(&mut self, class_object_id: u64, name: String) {
+        self.class_names_by_id.insert(class_object_id, name);
+    }
+
+    /// Inserts a field name (test construction).
+    pub fn insert_field_name(&mut self, name_string_id: u64, name: String) {
+        self.field_names.insert(name_string_id, name);
+    }
+
+    /// Clears the field-name cache (test construction).
+    pub fn clear_field_names(&mut self) {
+        self.field_names.clear();
     }
 }
 

@@ -13,6 +13,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 hprof-parser = { path = "../crates/hprof-parser" }
 hprof-api = { path = "../crates/hprof-api" }
+tempfile = "3"
 
 [[bin]]
 name = "fuzz_parse_header"
@@ -27,4 +28,10 @@ doc = false
 [[bin]]
 name = "fuzz_string_parsing"
 path = "fuzz_targets/fuzz_string_parsing.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_resolution"
+path = "fuzz_targets/fuzz_resolution.rs"
+test = false
 doc = false

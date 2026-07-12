@@ -7,14 +7,12 @@ use hprof_api::{MemoryBudget, ProgressNotifier};
 
 use super::hprof_primitives::PARALLEL_THRESHOLD;
 use super::offset_lookup::{EntryPointTracker, SegmentEntryPoint};
-use super::{
-    ClassDumpEntry, FilterEntry, HeapExtractionOutput, RawFrameRoot, RawThreadObject,
-    push_warning_capped,
-};
+use super::{ClassDumpEntry, FilterEntry, HeapExtractionOutput, RawFrameRoot, RawThreadObject};
 use crate::format::IdSize;
 use crate::heap_reader::{HeapSubRecord, HeapSubRecordIter};
 use crate::indexer::HeapRecordRange;
 use crate::indexer::segment::SegmentFilterBuilder;
+use crate::warning::{ParseWarning, WarningSink};
 
 /// Estimated average size (in bytes) of a heap
 /// sub-record, used to pre-allocate chunk result
@@ -29,7 +27,7 @@ pub(super) struct HeapSegmentResult {
     pub(super) raw_frame_roots: Vec<RawFrameRoot>,
     pub(super) raw_thread_objects: Vec<RawThreadObject>,
     pub(super) class_dumps: Vec<ClassDumpEntry>,
-    pub(super) warnings: Vec<String>,
+    pub(super) warnings: Vec<ParseWarning>,
     /// Set when the segment had unrecognised or
     /// truncated sub-tags.
     pub(super) has_parse_anomaly: bool,
@@ -133,11 +131,10 @@ pub(super) fn extract_heap_segment(
             HeapSubRecord::ClassDump(info) => {
                 let info = *info;
                 if info.partial {
-                    result.warnings.push(format!(
-                        "CLASS_DUMP at absolute offset {tag_pos} parsed partially \
-                         for class_object_id=0x{:x}; field metadata is incomplete",
-                        info.class_object_id,
-                    ));
+                    result.warnings.push(ParseWarning::PartialClassDump {
+                        offset: tag_pos,
+                        class_object_id: info.class_object_id,
+                    });
                 }
                 result.class_dumps.push(ClassDumpEntry {
                     class_object_id: info.class_object_id,
@@ -176,12 +173,10 @@ pub(super) fn extract_heap_segment(
     let pos = iter.position() as usize;
     if pos < payload.len() {
         result.has_parse_anomaly = true;
-        result.warnings.push(format!(
-            "heap segment truncated or unknown sub-tag \
-             at absolute offset {}: {} bytes unread",
-            data_offset + pos,
-            payload.len() - pos,
-        ));
+        result.warnings.push(ParseWarning::HeapSegmentTruncated {
+            offset: data_offset + pos,
+            bytes_unread: payload.len() - pos,
+        });
     }
 
     if !result.is_empty() {
@@ -218,9 +213,7 @@ pub(super) fn merge_segment_result(
         .extend(seg_result.raw_thread_objects);
     output.class_dumps.extend(seg_result.class_dumps);
     output.has_heap_parse_anomalies |= seg_result.has_parse_anomaly;
-    for w in seg_result.warnings {
-        push_warning_capped(&mut output.warnings, &mut output.suppressed_warnings, || w);
-    }
+    output.warnings.extend(seg_result.warnings);
 }
 
 /// Minimum chunk size to avoid micro-chunking overhead.
@@ -249,7 +242,8 @@ pub(super) fn compute_batch_ranges(
     let mut batch_payload = 0u64;
 
     for (i, r) in ranges.iter().enumerate() {
-        if batch_payload + r.payload_length > max_batch_payload && batch_start < i {
+        let projected = batch_payload.saturating_add(r.payload_length);
+        if projected > max_batch_payload && batch_start < i {
             batches.push(batch_start..i);
             batch_start = i;
             batch_payload = 0;
@@ -281,8 +275,7 @@ pub(super) fn extract_all(
         raw_frame_roots: Vec::new(),
         raw_thread_objects: Vec::new(),
         class_dumps: Vec::new(),
-        warnings: Vec::new(),
-        suppressed_warnings: 0,
+        warnings: WarningSink::default(),
         has_heap_parse_anomalies: false,
     };
 
@@ -338,10 +331,15 @@ pub(super) fn extract_all(
 
             rayon::in_place_scope(|s| {
                 for r in batch {
+                    let start = r.payload_start as usize;
+                    let Some(end) = start.checked_add(r.payload_length as usize) else {
+                        continue;
+                    };
+                    if end > data.len() {
+                        continue;
+                    }
                     let tx = tx.clone();
                     s.spawn(move |_| {
-                        let start = r.payload_start as usize;
-                        let end = start + r.payload_length as usize;
                         let result = extract_heap_segment(
                             &data[start..end],
                             start,
@@ -369,7 +367,12 @@ pub(super) fn extract_all(
         let mut bytes_done: u64 = 0;
         for r in heap_record_ranges {
             let start = r.payload_start as usize;
-            let end = start + r.payload_length as usize;
+            let Some(end) = start.checked_add(r.payload_length as usize) else {
+                continue;
+            };
+            if end > data.len() {
+                continue;
+            }
             let parsing_result =
                 extract_heap_segment(&data[start..end], start, id_size, max_chunk_bytes);
             parsing_result.merge_into(&mut output);

@@ -120,6 +120,7 @@ fn tiny_budget_warns_below_skeleton_at_construction() {
         tmp.path(),
         &EngineConfig {
             budget_bytes: Some(1),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -147,6 +148,7 @@ fn zero_budget_never_warns_below_skeleton() {
         tmp.path(),
         &EngineConfig {
             budget_bytes: Some(0),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1213,7 +1215,7 @@ mod resolve_string_tests {
     #[test]
     fn cached_resolve_string_returns_same_arc() {
         let engine = make_engine_with_string(42, "hello");
-        let sref = engine.hfile.index.strings.get(&42).unwrap();
+        let sref = engine.hfile.index.get_string(42).unwrap();
 
         let a = engine.cached_resolve_string(sref);
         let b = engine.cached_resolve_string(sref);
@@ -1230,7 +1232,7 @@ mod resolve_string_tests {
         // (now out-of-lock) resolution itself may run redundantly on more
         // than one thread.
         let engine = make_engine_with_string(42, "hello");
-        let sref = engine.hfile.index.strings.get(&42).unwrap();
+        let sref = engine.hfile.index.get_string(42).unwrap();
         let baseline = engine.memory_counter.current();
 
         std::thread::scope(|s| {
@@ -1267,22 +1269,16 @@ mod collection_tests {
 
     impl HprofAccessor for TestAccessor {
         fn class_name(&self, class_object_id: u64) -> Option<&str> {
-            self.index
-                .class_names_by_id
-                .get(&class_object_id)
-                .map(|s| s.as_str())
+            self.index.get_class_name(class_object_id)
         }
         fn field_name(&self, name_string_id: u64) -> Option<&str> {
-            self.index
-                .field_names
-                .get(&name_string_id)
-                .map(|s| s.as_str())
+            self.index.get_field_name(name_string_id)
         }
         fn class_dump(&self, class_object_id: u64) -> Option<&hprof_parser::ClassDumpInfo> {
-            self.index.class_dumps.get(&class_object_id)
+            self.index.get_class_dump(class_object_id)
         }
         fn class_by_serial(&self, class_serial: u32) -> Option<&hprof_parser::ClassDef> {
-            self.index.classes.get(&class_serial)
+            self.index.get_class_def(class_serial)
         }
         fn id_size(&self) -> IdSize {
             IdSize::Eight
@@ -1354,7 +1350,7 @@ mod collection_tests {
     }
 
     fn push_string(index: &mut PreciseIndex, id: u64, value: &str) {
-        index.field_names.insert(id, value.to_string());
+        index.insert_field_name(id, value.to_string());
     }
 
     fn make_int_accessor(
@@ -1364,8 +1360,8 @@ mod collection_tests {
         type_code: u8,
     ) -> TestAccessor {
         let mut index = PreciseIndex::new();
-        index.field_names.insert(1, field_name.to_string());
-        index.class_dumps.insert(
+        index.insert_field_name(1, field_name.to_string());
+        index.insert_class_dump(
             class_id,
             ClassDumpInfo {
                 class_object_id: class_id,
@@ -1386,8 +1382,7 @@ mod collection_tests {
     fn hashmap_with_size_field_returns_entry_count() {
         let mut acc = make_int_accessor(100, 0, "size", 10);
         acc.index
-            .class_names_by_id
-            .insert(100, "java.util.HashMap".to_string());
+            .insert_class_name(100, "java.util.HashMap".to_string());
         let raw = RawInstance {
             class_object_id: 100,
             data: 524288i32.to_be_bytes().to_vec(),
@@ -1443,8 +1438,7 @@ mod collection_tests {
     fn plain_object_returns_none() {
         let mut acc = make_int_accessor(100, 0, "size", 10);
         acc.index
-            .class_names_by_id
-            .insert(100, "com.example.Foo".to_string());
+            .insert_class_name(100, "com.example.Foo".to_string());
         let raw = RawInstance {
             class_object_id: 100,
             data: 42i32.to_be_bytes().to_vec(),
@@ -1468,8 +1462,7 @@ mod collection_tests {
     fn arraylist_with_size_field_returns_entry_count() {
         let mut acc = make_int_accessor(200, 0, "size", 10);
         acc.index
-            .class_names_by_id
-            .insert(200, "java.util.ArrayList".to_string());
+            .insert_class_name(200, "java.util.ArrayList".to_string());
         let raw = RawInstance {
             class_object_id: 200,
             data: 7i32.to_be_bytes().to_vec(),
@@ -1484,8 +1477,7 @@ mod collection_tests {
         // collision) paginate to nothing under the case-sensitive dispatch.
         let mut acc = make_int_accessor(300, 0, "size", 10);
         acc.index
-            .class_names_by_id
-            .insert(300, "java.util.hashmap".to_string());
+            .insert_class_name(300, "java.util.hashmap".to_string());
         let raw = RawInstance {
             class_object_id: 300,
             data: 3i32.to_be_bytes().to_vec(),
@@ -1497,8 +1489,7 @@ mod collection_tests {
     fn negative_size_field_clamps_to_zero() {
         let mut acc = make_int_accessor(400, 0, "size", 10);
         acc.index
-            .class_names_by_id
-            .insert(400, "java.util.HashMap".to_string());
+            .insert_class_name(400, "java.util.HashMap".to_string());
         let raw = RawInstance {
             class_object_id: 400,
             data: (-1i32).to_be_bytes().to_vec(),
@@ -1531,7 +1522,7 @@ mod collection_tests {
         let abstract_map_id = 50u64;
         let hashmap_id = 100u64;
 
-        index.class_dumps.insert(
+        index.insert_class_dump(
             abstract_map_id,
             ClassDumpInfo {
                 class_object_id: abstract_map_id,
@@ -1551,7 +1542,7 @@ mod collection_tests {
                 partial: false,
             },
         );
-        index.class_dumps.insert(
+        index.insert_class_dump(
             hashmap_id,
             ClassDumpInfo {
                 class_object_id: hashmap_id,
@@ -1587,9 +1578,7 @@ mod collection_tests {
                 partial: false,
             },
         );
-        index
-            .class_names_by_id
-            .insert(hashmap_id, "java.util.HashMap".to_string());
+        index.insert_class_name(hashmap_id, "java.util.HashMap".to_string());
 
         let mut data = Vec::new();
         data.extend_from_slice(&0x10u64.to_be_bytes()); // table
@@ -1632,7 +1621,7 @@ mod collection_tests {
         let hashmap_id = 200u64;
         let linked_hashmap_id = 201u64;
 
-        index.class_dumps.insert(
+        index.insert_class_dump(
             hashmap_id,
             ClassDumpInfo {
                 class_object_id: hashmap_id,
@@ -1656,7 +1645,7 @@ mod collection_tests {
                 partial: false,
             },
         );
-        index.class_dumps.insert(
+        index.insert_class_dump(
             linked_hashmap_id,
             ClassDumpInfo {
                 class_object_id: linked_hashmap_id,
@@ -1680,9 +1669,7 @@ mod collection_tests {
                 partial: false,
             },
         );
-        index
-            .class_names_by_id
-            .insert(linked_hashmap_id, "java.util.LinkedHashMap".to_string());
+        index.insert_class_name(linked_hashmap_id, "java.util.LinkedHashMap".to_string());
 
         let mut data = Vec::new();
         // Leaf class first (LinkedHashMap)
@@ -1956,8 +1943,7 @@ mod static_fields_tests {
             .expect("engine must own a unique Arc<HprofFile> in tests");
         hfile
             .index
-            .field_names
-            .insert(1, "counter-from-cache".to_string());
+            .insert_field_name(1, "counter-from-cache".to_string());
 
         let fields = engine.get_static_fields(100);
 
@@ -2424,6 +2410,7 @@ fn memory_budget_explicit_override() {
 
     let config = EngineConfig {
         budget_bytes: Some(1_000_000),
+        ..Default::default()
     };
     let engine = Engine::from_file(tmp.path(), &config).unwrap();
     assert_eq!(engine.memory_budget(), 1_000_000);
@@ -2452,6 +2439,7 @@ mod lru_eviction_tests {
         tmp.flush().unwrap();
         let config = EngineConfig {
             budget_bytes: Some(budget),
+            ..Default::default()
         };
         Engine::from_file(tmp.path(), &config).unwrap()
     }
@@ -2477,6 +2465,7 @@ mod lru_eviction_tests {
         tmp.flush().unwrap();
         let config = EngineConfig {
             budget_bytes: Some(budget),
+            ..Default::default()
         };
         Engine::from_file(tmp.path(), &config).unwrap()
     }
@@ -2712,6 +2701,7 @@ mod lru_eviction_tests {
         tmp.flush().unwrap();
         let config = EngineConfig {
             budget_bytes: Some(budget),
+            ..Default::default()
         };
         Engine::from_file(tmp.path(), &config).unwrap()
     }
@@ -2726,6 +2716,7 @@ mod lru_eviction_tests {
         tmp.flush().unwrap();
         let config = EngineConfig {
             budget_bytes: Some(budget),
+            ..Default::default()
         };
         Engine::from_file(tmp.path(), &config).unwrap()
     }
@@ -2804,6 +2795,7 @@ fn budget_e2e_through_engine() {
 
     let config_explicit = EngineConfig {
         budget_bytes: Some(128),
+        ..Default::default()
     };
     let config_auto = EngineConfig::default();
 
@@ -3262,6 +3254,7 @@ mod walker_integration {
             tmp.path(),
             &EngineConfig {
                 budget_bytes: Some(tiny_budget),
+                ..Default::default()
             },
         )
         .unwrap();

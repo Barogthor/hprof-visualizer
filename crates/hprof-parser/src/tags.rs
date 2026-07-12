@@ -102,7 +102,8 @@ pub enum HeapSubTag {
 impl From<u8> for HeapSubTag {
     fn from(v: u8) -> Self {
         match v {
-            0x00 => Self::GcRootUnknown,
+            // Spec (HotSpot) sub-tag is 0xFF; 0x00 kept as tolerant legacy input.
+            0x00 | 0xFF => Self::GcRootUnknown,
             0x01 => Self::GcRootJniGlobal,
             0x02 => Self::GcRootJniLocal,
             0x03 => Self::GcRootJavaFrame,
@@ -111,6 +112,8 @@ impl From<u8> for HeapSubTag {
             0x06 => Self::GcRootThreadBlock,
             0x07 => Self::GcRootMonitorUsed,
             0x08 => Self::GcRootThreadObj,
+            // Non-standard on HotSpot (Android interned-string root is 0x89);
+            // retained as a tolerated extension. See PAR-01.
             0x09 => Self::GcRootInternedString,
             0x20 => Self::ClassDump,
             0x21 => Self::InstanceDump,
@@ -125,7 +128,7 @@ impl HeapSubTag {
     /// Returns the raw `u8` sub-tag value.
     pub fn as_u8(&self) -> u8 {
         match self {
-            Self::GcRootUnknown => 0x00,
+            Self::GcRootUnknown => 0xFF,
             Self::GcRootJniGlobal => 0x01,
             Self::GcRootJniLocal => 0x02,
             Self::GcRootJavaFrame => 0x03,
@@ -148,7 +151,7 @@ impl fmt::Display for HeapSubTag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::GcRootUnknown => {
-                write!(f, "GC_ROOT_UNKNOWN(0x00)")
+                write!(f, "GC_ROOT_UNKNOWN(0xFF)")
             }
             Self::GcRootJniGlobal => {
                 write!(f, "GC_ROOT_JNI_GLOBAL(0x01)")
@@ -256,7 +259,6 @@ mod tests {
     #[test]
     fn heap_sub_tag_round_trip_known_variants() {
         let cases: &[(u8, HeapSubTag)] = &[
-            (0x00, HeapSubTag::GcRootUnknown),
             (0x01, HeapSubTag::GcRootJniGlobal),
             (0x02, HeapSubTag::GcRootJniLocal),
             (0x03, HeapSubTag::GcRootJavaFrame),
@@ -270,6 +272,7 @@ mod tests {
             (0x21, HeapSubTag::InstanceDump),
             (0x22, HeapSubTag::ObjectArrayDump),
             (0x23, HeapSubTag::PrimArrayDump),
+            (0xFF, HeapSubTag::GcRootUnknown),
         ];
         for &(byte, expected) in cases {
             let tag = HeapSubTag::from(byte);
@@ -280,9 +283,24 @@ mod tests {
 
     #[test]
     fn heap_sub_tag_unknown_round_trip() {
-        let tag = HeapSubTag::from(0xFF);
-        assert_eq!(tag, HeapSubTag::Unknown(0xFF));
-        assert_eq!(tag.as_u8(), 0xFF);
+        // 0xFF is now GC_ROOT_UNKNOWN; use an unassigned byte for Unknown.
+        let tag = HeapSubTag::from(0xAB);
+        assert_eq!(tag, HeapSubTag::Unknown(0xAB));
+        assert_eq!(tag.as_u8(), 0xAB);
+    }
+
+    #[test]
+    fn gc_root_unknown_canonical_byte_is_ff() {
+        assert_eq!(HeapSubTag::from(0xFF), HeapSubTag::GcRootUnknown);
+        assert_eq!(HeapSubTag::GcRootUnknown.as_u8(), 0xFF);
+    }
+
+    #[test]
+    fn gc_root_unknown_accepts_legacy_zero_as_tolerance() {
+        // 0x00 is not a spec sub-tag; kept as tolerant input only.
+        // Round-trip is intentionally asymmetric: as_u8 canonicalises to 0xFF.
+        assert_eq!(HeapSubTag::from(0x00), HeapSubTag::GcRootUnknown);
+        assert_eq!(HeapSubTag::GcRootUnknown.as_u8(), 0xFF);
     }
 
     #[test]
@@ -292,6 +310,6 @@ mod tests {
 
     #[test]
     fn heap_sub_tag_display_unknown() {
-        assert_eq!(HeapSubTag::Unknown(0xFF).to_string(), "UNKNOWN(0xFF)");
+        assert_eq!(HeapSubTag::Unknown(0xAB).to_string(), "UNKNOWN(0xAB)");
     }
 }

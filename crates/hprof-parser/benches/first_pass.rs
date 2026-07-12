@@ -63,6 +63,7 @@ fn bench_first_pass_total(c: &mut Criterion) {
                 0,
                 &mut notifier,
                 MemoryBudget::Unlimited,
+                &hprof_parser::ThreadFieldSpec::default(),
             );
         });
     });

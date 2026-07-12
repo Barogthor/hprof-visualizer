@@ -42,6 +42,10 @@ use crate::{
 /// so the TUI frontend does not need to know about parser internals.
 pub struct Engine {
     pub(super) hfile: Arc<HprofFile>,
+    /// Parse warnings formatted to strings once at
+    /// construction, so `warnings()` keeps returning
+    /// `&[String]` unchanged for the TUI/CLI (PAR-06).
+    pub(super) formatted_warnings: Vec<String>,
     /// Pre-resolved thread metadata (serial → name + state).
     /// Built once at construction to avoid repeated heap scans.
     thread_cache: FxHashMap<u32, ThreadMetadata>,
@@ -97,6 +101,7 @@ impl Engine {
             path,
             observer,
             config.memory_budget(),
+            &config.thread_field_spec,
         )?);
         let mut notifier = ProgressNotifier::new(observer);
         let thread_cache = Self::build_thread_cache(&hfile, &mut notifier);
@@ -104,8 +109,10 @@ impl Engine {
         let counter = Arc::new(crate::cache::MemoryCounter::new(budget));
         let skeleton = Self::seed_counter(&counter, &hfile, &thread_cache);
         let skip_indexes = skip_index_cache::SkipIndexCache::new(Arc::clone(&counter));
+        let formatted_warnings = hfile.stats.warnings.iter().map(|w| w.to_string()).collect();
         let engine = Self {
             hfile,
+            formatted_warnings,
             thread_cache,
             memory_counter: counter,
             object_cache: crate::cache::ObjectCache::new(),
@@ -279,27 +286,19 @@ use crate::hprof_accessor::HprofAccessor;
 
 impl HprofAccessor for Engine {
     fn class_name(&self, class_object_id: u64) -> Option<&str> {
-        self.hfile
-            .index
-            .class_names_by_id
-            .get(&class_object_id)
-            .map(|s| s.as_str())
+        self.hfile.index.get_class_name(class_object_id)
     }
 
     fn field_name(&self, name_string_id: u64) -> Option<&str> {
-        self.hfile
-            .index
-            .field_names
-            .get(&name_string_id)
-            .map(|s| s.as_str())
+        self.hfile.index.get_field_name(name_string_id)
     }
 
     fn class_dump(&self, class_object_id: u64) -> Option<&hprof_parser::ClassDumpInfo> {
-        self.hfile.index.class_dumps.get(&class_object_id)
+        self.hfile.index.get_class_dump(class_object_id)
     }
 
     fn class_by_serial(&self, class_serial: u32) -> Option<&hprof_parser::ClassDef> {
-        self.hfile.index.classes.get(&class_serial)
+        self.hfile.index.get_class_def(class_serial)
     }
 
     fn read_instance(&self, obj_id: u64) -> Option<RawInstance> {
@@ -356,50 +355,41 @@ impl HprofAccessor for Engine {
     }
 
     fn thread_count(&self) -> usize {
-        self.hfile.index.threads.len()
+        self.hfile.index.threads_len()
     }
 
     fn threads_iter(&self) -> Box<dyn Iterator<Item = (&u32, &hprof_parser::HprofThread)> + '_> {
-        Box::new(self.hfile.index.threads.iter())
+        Box::new(self.hfile.index.threads_iter())
     }
 
     fn thread_by_serial(&self, serial: u32) -> Option<&hprof_parser::HprofThread> {
-        self.hfile.index.threads.get(&serial)
+        self.hfile.index.get_thread(serial)
     }
 
     fn thread_object_id(&self, serial: u32) -> Option<u64> {
-        self.hfile.index.thread_object_ids.get(&serial).copied()
+        self.hfile.index.get_thread_object_id(serial)
     }
 
     fn stack_trace_frame_ids(&self, trace_serial: u32) -> Option<&[u64]> {
-        self.hfile
-            .index
-            .stack_traces
-            .get(&trace_serial)
-            .map(|t| t.frame_ids.as_slice())
+        self.hfile.index.get_stack_trace_frame_ids(trace_serial)
     }
 
     fn stack_frame(&self, frame_id: u64) -> Option<&hprof_parser::StackFrame> {
-        self.hfile.index.stack_frames.get(&frame_id)
+        self.hfile.index.get_stack_frame(frame_id)
     }
 
     fn has_java_frame_roots(&self, frame_id: u64) -> bool {
-        self.hfile.index.java_frame_roots.contains_key(&frame_id)
+        self.hfile.index.has_java_frame_root(frame_id)
     }
 
     fn java_frame_roots(&self, frame_id: u64) -> Option<&[u64]> {
-        self.hfile
-            .index
-            .java_frame_roots
-            .get(&frame_id)
-            .map(|v| v.as_slice())
+        self.hfile.index.get_java_frame_roots(frame_id)
     }
 
     fn resolve_hprof_string(&self, string_id: u64) -> Option<String> {
         self.hfile
             .index
-            .strings
-            .get(&string_id)
+            .get_string(string_id)
             .map(|sref| self.cached_resolve_string(sref).to_string())
     }
 

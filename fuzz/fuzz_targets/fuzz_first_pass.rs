@@ -23,5 +23,6 @@ fuzz_target!(|data: &[u8]| {
             0,
             &mut notifier,
             hprof_api::MemoryBudget::default(),
+            &hprof_parser::ThreadFieldSpec::default(),
         );
 });
