@@ -9,15 +9,13 @@
 
 use hprof_engine::{FieldValue, VariableValue};
 
-use crate::views::stack_view::{NavigationPath, RenderCursor};
+use crate::views::stack_view::{NavigationPath, PathSegment, RenderCursor};
 
 use super::{CursorCollector, NodeKind, TreeNode, TreeVisitor};
 
 /// Payload-free discriminant of a visited row's kind, aligned 1:1 with
-/// `flat_items`. Consumed by Task 5.2's O(1) selection resolution; retained
-/// with `dead_code` until that reader lands (mirrors [`NodeKind`]'s own
-/// forward-consumer allowance).
-#[allow(dead_code)]
+/// `flat_items`. Consumed by Task 5.2's O(1) selection resolution
+/// ([`StackState::node_at_cursor`](crate::views::stack_view::StackState)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CursorNodeKind {
     Frame,
@@ -36,9 +34,13 @@ pub(crate) enum CursorNodeKind {
 }
 
 /// One resolved row: its [`CursorNodeKind`] plus the `object_id`, collection
-/// `entry_count`, and `path` the selection-resolution logic (Task 5.2) needs.
-/// Built index-aligned with `flat_items()` from the same walk. Fields are read
-/// by Task 5.2; `dead_code` is allowed until then.
+/// `entry_count`, `chunk` triple, and `path` that the selection-resolution
+/// logic ([`StackState::node_at_cursor`](crate::views::stack_view::StackState))
+/// reads. Built index-aligned with `flat_items()` from the same walk.
+///
+/// `path` is retained as the row's semantic identity for future consumers even
+/// though the current O(1) selectors resolve purely from `kind`/`object_id`/
+/// `entry_count`/`chunk`; hence the field-level `dead_code` allowance.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct CursorNodeInfo {
@@ -48,6 +50,9 @@ pub(crate) struct CursorNodeInfo {
     pub object_id: Option<u64>,
     /// Collection entry count when the row's value is a collection `ObjectRef`.
     pub entry_count: Option<u64>,
+    /// For a `ChunkHeader` row: `(collection_id, offset, limit)`, resolving
+    /// `selected_chunk_info` in one read. `None` for every other kind.
+    pub chunk: Option<(u64, usize, usize)>,
     /// Semantic identity of the row (same as the aligned `RenderCursor`'s path).
     pub path: NavigationPath,
 }
@@ -60,8 +65,22 @@ impl CursorNodeInfo {
             kind: CursorNodeKind::NoFrames,
             object_id: None,
             entry_count: None,
+            chunk: None,
             path: NavigationPath::from_segments(Vec::new()),
         }
+    }
+}
+
+/// The `(collection_id, offset, limit)` a `ChunkHeader` node resolves to: the
+/// collection id from the row's `CollectionEntry` path segment, the offset and
+/// limit from the node kind. `None` for any other kind.
+fn chunk_of(node: &TreeNode<'_>) -> Option<(u64, usize, usize)> {
+    let NodeKind::ChunkHeader { offset, limit, .. } = &node.kind else {
+        return None;
+    };
+    match node.path.segments().last() {
+        Some(PathSegment::CollectionEntry(cid, _)) => Some((cid.0, *offset, *limit)),
+        _ => None,
     }
 }
 
@@ -104,6 +123,7 @@ fn info_of(node: &TreeNode<'_>) -> CursorNodeInfo {
         kind,
         object_id: node.object_id,
         entry_count,
+        chunk: chunk_of(node),
         path: node.path.clone(),
     }
 }

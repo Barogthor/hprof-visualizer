@@ -13,14 +13,15 @@ use crate::theme::THEME;
 use crate::views::cursor::CursorState;
 
 use super::expansion::ExpansionRegistry;
-use super::format::{collect_descendants, compute_chunk_ranges, format_frame_label};
+use super::format::{collect_descendants, format_frame_label};
 use super::types::{
     ChunkState, CollectionChunks, ExpansionPhase, FrameId, NavigationPath, NavigationPathBuilder,
     PathSegment, RenderCursor,
 };
 use crate::views::tree_render::TreeRoot;
 use crate::views::tree_walk::{
-    CursorNodeInfo, FlatCollector, NodeKind, TreeData, TreeNode, TreeVisitor, WalkMode, walk_tree,
+    CursorNodeInfo, CursorNodeKind, FlatCollector, NodeKind, TreeData, TreeNode, TreeVisitor,
+    WalkMode, walk_tree,
 };
 
 /// Target for batch expansion via `c`.
@@ -217,68 +218,65 @@ impl StackState {
         Some(current)
     }
 
-    /// Given an `At(path)` cursor, resolves the object context:
-    /// `(frame_id, root_object_id, segments_after_var)` where segments_after_var
-    /// are all segments after the first two (Frame, Var).
-    fn resolve_at_path_context<'a>(
-        &self,
-        path: &'a NavigationPath,
-    ) -> Option<(u64, u64, &'a [PathSegment])> {
-        let segs = path.segments();
-        let frame_id = match segs.first()? {
-            PathSegment::Frame(fid) => fid.0,
-            _ => return None,
-        };
-        if segs.len() < 2 {
-            return None;
-        }
-        let var_idx = match &segs[1] {
-            PathSegment::Var(vi) => vi.0,
-            _ => return None,
-        };
-        let root_id = self.var_object_id(frame_id, var_idx)?;
-        Some((frame_id, root_id, &segs[2..]))
+    // === node_at_cursor: O(1) reads of the memoized walk (TUI-12) ===
+
+    /// The resolved [`CursorNodeInfo`] for the row the cursor currently sits on,
+    /// or `None` when the cursor matches no walked row.
+    ///
+    /// Indexes the [`CursorNodeInfo`] vector built alongside `flat_items` by the
+    /// single memoized walk: it rebuilds the memo only when stale (via
+    /// [`ensure_flat_cache`](Self::ensure_flat_cache)) and, when the memo is
+    /// warm, performs no walk — just a lookup of the current cursor's row.
+    /// Returns an owned clone because the info lives behind the cache `RefCell`;
+    /// [`CursorNodeInfo`] is small.
+    fn node_at_cursor(&self) -> Option<CursorNodeInfo> {
+        self.ensure_flat_cache();
+        let cache = self.flat_cache.borrow();
+        let cache = cache
+            .as_ref()
+            .expect("cache populated by ensure_flat_cache");
+        let idx = cache.cursors.iter().position(|c| c == self.nav.cursor())?;
+        cache.infos.get(idx).cloned()
     }
 
-    // === selected_* methods (derive from RenderCursor path) ===
+    /// Extracts an expandable `ObjectRef` id from resolved node info, excluding
+    /// empty collections (`entry_count == Some(0)`). Shared by the field and
+    /// static-field ref-id selectors.
+    fn ref_id_of(info: &CursorNodeInfo) -> Option<u64> {
+        match (info.object_id, info.entry_count) {
+            (Some(_), Some(0)) => None,
+            (Some(id), _) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Extracts `(collection_id, entry_count)` for a non-empty collection ref
+    /// from resolved node info. Shared by the field and static-field
+    /// collection-info selectors.
+    fn collection_info_of(info: &CursorNodeInfo) -> Option<(u64, u64)> {
+        match (info.object_id, info.entry_count) {
+            (Some(id), Some(ec)) if ec > 0 => Some((id, ec)),
+            _ => None,
+        }
+    }
+
+    // === selected_* methods (O(1) reads of node_at_cursor) ===
 
     /// Returns the `object_id` if the cursor is on an `ObjectRef` var.
     pub fn selected_object_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        let segs = path.segments();
-        if segs.len() != 2 {
-            return None;
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Var => info.object_id,
+            _ => None,
         }
-        let (frame_id, root_id, _) = self.resolve_at_path_context(path)?;
-        let _ = frame_id;
-        Some(root_id)
     }
 
     /// Returns `Some(entry_count)` if the currently selected variable is a collection.
     pub fn selected_var_entry_count(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        let segs = path.segments();
-        if segs.len() != 2 {
-            return None;
-        }
-        let frame_id = match segs[0] {
-            PathSegment::Frame(fid) => fid.0,
-            _ => return None,
-        };
-        let var_idx = match segs[1] {
-            PathSegment::Var(vi) => vi.0,
-            _ => return None,
-        };
-        let vars = self.vars.get(&frame_id)?;
-        let var = vars.get(var_idx)?;
-        if let VariableValue::ObjectRef { entry_count, .. } = &var.value {
-            *entry_count
-        } else {
-            None
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Var => info.entry_count,
+            _ => None,
         }
     }
 
@@ -317,208 +315,44 @@ impl StackState {
 
     /// Returns `(object_id, entry_count)` if cursor is on an `ObjectRef` field
     /// pointing to a collection.
+    ///
+    /// A navigable cyclic field (`CursorNodeKind::Cyclic`) carries the same
+    /// `object_id`/`entry_count` as a plain field, so both kinds resolve here.
     pub fn selected_field_collection_info(&self) -> Option<(u64, u64)> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        let segs = path.segments();
-        let last = segs.last()?;
-        let PathSegment::Field(fi) = last else {
-            return None;
-        };
-        let (_, root_id, depth_segs) = self.resolve_at_path_context(path)?;
-        let parent_segs = &depth_segs[..depth_segs.len().saturating_sub(1)];
-        let parent_id = self
-            .resolve_field_chain(root_id, parent_segs)
-            .unwrap_or(root_id);
-        let fields = self.expansion.object_fields.get(&parent_id)?;
-        let field = fields.get(fi.0)?;
-        if let FieldValue::ObjectRef {
-            id,
-            entry_count: Some(ec),
-            ..
-        } = field.value
-            && ec > 0
-        {
-            Some((id, ec))
-        } else {
-            None
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Field | CursorNodeKind::Cyclic => Self::collection_info_of(&info),
+            _ => None,
         }
     }
 
     /// Returns the `ObjectRef` id for the field under cursor if it is an
     /// expandable `ObjectRef` (excludes empty collections).
     pub fn selected_field_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        let segs = path.segments();
-        let last = segs.last()?;
-        let PathSegment::Field(fi) = last else {
-            return None;
-        };
-        let (_, root_id, depth_segs) = self.resolve_at_path_context(path)?;
-        let parent_segs = &depth_segs[..depth_segs.len().saturating_sub(1)];
-        let parent_id = self
-            .resolve_field_chain(root_id, parent_segs)
-            .unwrap_or(root_id);
-        let fields = self.expansion.object_fields.get(&parent_id)?;
-        let field = fields.get(fi.0)?;
-        match field.value {
-            FieldValue::ObjectRef {
-                entry_count: Some(0),
-                ..
-            } => None,
-            FieldValue::ObjectRef { id, .. } => Some(id),
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Field | CursorNodeKind::Cyclic => Self::ref_id_of(&info),
             _ => None,
         }
     }
 
     /// Returns `(object_id, entry_count)` when on a static field pointing to collection.
     pub fn selected_static_field_collection_info(&self) -> Option<(u64, u64)> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.static_field_value_info(path, |f| {
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(ec),
-                ..
-            } = f.value
-                && ec > 0
-            {
-                Some((id, ec))
-            } else {
-                None
-            }
-        })
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Static => Self::collection_info_of(&info),
+            _ => None,
+        }
     }
 
     /// Returns the `ObjectRef` id when cursor is on a static field
     /// pointing to an expandable object (excludes empty collections).
     pub fn selected_static_field_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.static_field_value_info(path, |f| match f.value {
-            FieldValue::ObjectRef {
-                entry_count: Some(0),
-                ..
-            } => None,
-            FieldValue::ObjectRef { id, .. } => Some(id),
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Static => Self::ref_id_of(&info),
             _ => None,
-        })
-    }
-
-    /// Resolves a static field value for an `At(path)` where the last seg is `StaticField`.
-    fn static_field_value_info<T>(
-        &self,
-        path: &NavigationPath,
-        extract: impl Fn(&FieldInfo) -> Option<T>,
-    ) -> Option<T> {
-        let segs = path.segments();
-        let last = segs.last()?;
-        let PathSegment::StaticField(si) = last else {
-            return None;
-        };
-        // Owner is the object at the parent path.
-        let (_, root_id, depth_segs) = self.resolve_at_path_context(path)?;
-        let parent_depth_segs = &depth_segs[..depth_segs.len().saturating_sub(1)];
-        let owner_id = self
-            .resolve_field_chain(root_id, parent_depth_segs)
-            .unwrap_or(root_id);
-        let static_fields = self.expansion.object_static_fields.get(&owner_id)?;
-        let field = static_fields.get(si.0)?;
-        extract(field)
-    }
-
-    /// Returns `(object_id, entry_count)` when on a static object sub-field.
-    pub fn selected_static_obj_field_collection_info(&self) -> Option<(u64, u64)> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.static_obj_field_info(path, |f| {
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(ec),
-                ..
-            } = f.value
-                && id != 0
-                && ec > 0
-            {
-                Some((id, ec))
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Returns the `ObjectRef` id when on a static object sub-field.
-    pub fn selected_static_obj_field_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.static_obj_field_info(path, |f| {
-            if let FieldValue::ObjectRef { id, .. } = f.value {
-                Some(id)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Resolves the field info for `At(path)` in the static object subtree.
-    ///
-    /// Path layout: `[Frame, Var, ...fields..., StaticField(si), ...obj_fields...]`
-    fn static_obj_field_info<T>(
-        &self,
-        path: &NavigationPath,
-        extract: impl Fn(&FieldInfo) -> Option<T>,
-    ) -> Option<T> {
-        let segs = path.segments();
-        // Find the StaticField segment and the last Field segment after it.
-        let static_pos = segs
-            .iter()
-            .rposition(|s| matches!(s, PathSegment::StaticField(_)))?;
-        let PathSegment::StaticField(si) = &segs[static_pos] else {
-            return None;
-        };
-
-        // Object that owns the static field is at segs[..static_pos].
-        let (_, root_id, depth_segs) = self.resolve_at_path_context(path)?;
-        let pre_static = if static_pos >= 2 {
-            &depth_segs[..static_pos - 2]
-        } else {
-            &[][..]
-        };
-        let static_owner_id = self
-            .resolve_field_chain(root_id, pre_static)
-            .unwrap_or(root_id);
-        let static_fields = self.expansion.object_static_fields.get(&static_owner_id)?;
-        let static_field = static_fields.get(si.0)?;
-        let FieldValue::ObjectRef {
-            id: static_root_id, ..
-        } = static_field.value
-        else {
-            return None;
-        };
-
-        // Remaining path after the static field index.
-        let obj_segs = &segs[static_pos + 1..];
-        if obj_segs.is_empty() {
-            return None;
         }
-        let parent_segs = &obj_segs[..obj_segs.len().saturating_sub(1)];
-        let parent_id = self
-            .resolve_field_chain(static_root_id, parent_segs)
-            .unwrap_or(static_root_id);
-        let last = obj_segs.last()?;
-        let PathSegment::Field(fi) = last else {
-            return None;
-        };
-        let fields = self.expansion.object_fields.get(&parent_id)?;
-        let field = fields.get(fi.0)?;
-        extract(field)
     }
 
     /// Returns `Some(entry_count)` if cursor is on a collection entry that is
@@ -541,21 +375,11 @@ impl StackState {
     }
 
     /// Returns `(collection_id, chunk_offset, chunk_limit)` if cursor is on a chunk section.
+    ///
+    /// The chunk triple is precomputed on the `ChunkHeader` row (same
+    /// `compute_chunk_ranges` the walk uses), so this is a single node read.
     pub fn selected_chunk_info(&self) -> Option<(u64, usize, usize)> {
-        let RenderCursor::ChunkSection(path, offset) = self.nav.cursor() else {
-            return None;
-        };
-        let last = path.segments().last()?;
-        let PathSegment::CollectionEntry(cid, _) = last else {
-            return None;
-        };
-        let cc = self.expansion.collection_chunks.get(&cid.0)?;
-        let ranges = compute_chunk_ranges(cc.total_count);
-        let limit = ranges
-            .iter()
-            .find(|(o, _)| *o == offset.0)
-            .map(|(_, l)| *l)?;
-        Some((cid.0, offset.0, limit))
+        self.node_at_cursor()?.chunk
     }
 
     /// Returns the `ObjectRef` id when cursor is on a
@@ -671,170 +495,6 @@ impl StackState {
             .resolve_field_chain(*entry_root, parent_segs)
             .unwrap_or(*entry_root);
         let last = obj_segs.last()?;
-        let PathSegment::Field(fi) = last else {
-            return None;
-        };
-        let fields = self.expansion.object_fields.get(&parent_id)?;
-        let field = fields.get(fi.0)?;
-        extract(field)
-    }
-
-    /// Returns `(object_id, entry_count)` when on a collection-entry static field.
-    pub fn selected_collection_entry_static_field_collection_info(&self) -> Option<(u64, u64)> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.coll_entry_static_field_info(path, |f| {
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(ec),
-                ..
-            } = f.value
-                && id != 0
-                && ec > 0
-            {
-                Some((id, ec))
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Returns the `ObjectRef` id when on a collection-entry static field.
-    pub fn selected_collection_entry_static_field_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.coll_entry_static_field_info(path, |f| {
-            if let FieldValue::ObjectRef { id, .. } = f.value {
-                Some(id)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Resolves static field info for a path that goes through CollectionEntry + StaticField.
-    fn coll_entry_static_field_info<T>(
-        &self,
-        path: &NavigationPath,
-        extract: impl Fn(&FieldInfo) -> Option<T>,
-    ) -> Option<T> {
-        let segs = path.segments();
-        let static_pos = segs
-            .iter()
-            .rposition(|s| matches!(s, PathSegment::StaticField(_)))?;
-        let PathSegment::StaticField(si) = &segs[static_pos] else {
-            return None;
-        };
-
-        // Find the CollectionEntry that precedes the StaticField.
-        let entry_pos = segs[..static_pos]
-            .iter()
-            .rposition(|s| matches!(s, PathSegment::CollectionEntry(_, _)))?;
-        let PathSegment::CollectionEntry(cid, ei) = &segs[entry_pos] else {
-            return None;
-        };
-        let cc = self.expansion.collection_chunks.get(&cid.0)?;
-        let entry = cc.find_entry(ei.0)?;
-        let FieldValue::ObjectRef { id: entry_root, .. } = &entry.value else {
-            return None;
-        };
-
-        // Walk from entry_root through obj_segs (Field segs between entry and static).
-        let obj_segs = &segs[entry_pos + 1..static_pos];
-        let owner_id = self
-            .resolve_field_chain(*entry_root, obj_segs)
-            .unwrap_or(*entry_root);
-        let static_fields = self.expansion.object_static_fields.get(&owner_id)?;
-        let field = static_fields.get(si.0)?;
-        extract(field)
-    }
-
-    /// Returns `(object_id, entry_count)` when on a collection-entry static object sub-field.
-    pub fn selected_collection_entry_static_obj_field_collection_info(&self) -> Option<(u64, u64)> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.coll_entry_static_obj_field_info(path, |f| {
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(ec),
-                ..
-            } = f.value
-                && id != 0
-                && ec > 0
-            {
-                Some((id, ec))
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Returns the `ObjectRef` id when on a collection-entry static object sub-field.
-    pub fn selected_collection_entry_static_obj_field_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.coll_entry_static_obj_field_info(path, |f| {
-            if let FieldValue::ObjectRef { id, .. } = f.value {
-                Some(id)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Resolves field info for a path through CollectionEntry + StaticField + Field.
-    fn coll_entry_static_obj_field_info<T>(
-        &self,
-        path: &NavigationPath,
-        extract: impl Fn(&FieldInfo) -> Option<T>,
-    ) -> Option<T> {
-        let segs = path.segments();
-        let static_pos = segs
-            .iter()
-            .rposition(|s| matches!(s, PathSegment::StaticField(_)))?;
-        let PathSegment::StaticField(si) = &segs[static_pos] else {
-            return None;
-        };
-
-        // Find CollectionEntry before StaticField.
-        let entry_pos = segs[..static_pos]
-            .iter()
-            .rposition(|s| matches!(s, PathSegment::CollectionEntry(_, _)))?;
-        let PathSegment::CollectionEntry(cid, ei) = &segs[entry_pos] else {
-            return None;
-        };
-        let cc = self.expansion.collection_chunks.get(&cid.0)?;
-        let entry = cc.find_entry(ei.0)?;
-        let FieldValue::ObjectRef { id: entry_root, .. } = &entry.value else {
-            return None;
-        };
-
-        let obj_segs = &segs[entry_pos + 1..static_pos];
-        let owner_id = self
-            .resolve_field_chain(*entry_root, obj_segs)
-            .unwrap_or(*entry_root);
-        let static_fields = self.expansion.object_static_fields.get(&owner_id)?;
-        let static_field = static_fields.get(si.0)?;
-        let FieldValue::ObjectRef {
-            id: static_root, ..
-        } = static_field.value
-        else {
-            return None;
-        };
-
-        let static_obj_segs = &segs[static_pos + 1..];
-        if static_obj_segs.is_empty() {
-            return None;
-        }
-        let parent_segs = &static_obj_segs[..static_obj_segs.len().saturating_sub(1)];
-        let parent_id = self
-            .resolve_field_chain(static_root, parent_segs)
-            .unwrap_or(static_root);
-        let last = static_obj_segs.last()?;
         let PathSegment::Field(fi) = last else {
             return None;
         };
@@ -1786,5 +1446,31 @@ mod memo_tests {
             "flat_items and node infos must be index-aligned (same length)"
         );
         assert!(!infos.is_empty());
+    }
+
+    #[test]
+    fn node_at_cursor_does_not_walk_when_memo_warm() {
+        let state = expanded_state();
+        // Warm the memo, then confirm two node reads add no walks.
+        let _ = state.flat_items();
+        let before = state.debug_walk_count();
+        let _ = state.node_at_cursor();
+        let _ = state.node_at_cursor();
+        assert_eq!(
+            state.debug_walk_count(),
+            before,
+            "node_at_cursor must index the warm memo without re-walking"
+        );
+    }
+
+    #[test]
+    fn node_at_cursor_indexes_the_current_row() {
+        let mut state = expanded_state();
+        let frame = state.node_at_cursor().expect("frame row");
+        assert_eq!(frame.kind, CursorNodeKind::Frame);
+        state.move_down();
+        let var = state.node_at_cursor().expect("var row");
+        assert_eq!(var.kind, CursorNodeKind::Var);
+        assert_eq!(var.object_id, Some(100));
     }
 }

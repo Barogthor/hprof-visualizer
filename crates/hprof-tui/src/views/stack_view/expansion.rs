@@ -18,6 +18,10 @@ use super::types::{ChunkState, CollectionChunks, ExpansionPhase, NavigationPath}
 /// them so a memoized `flat_items` is invalidated by any mutation. Read access
 /// stays ergonomic (via `Deref`), so the many read/test call sites are
 /// unaffected; only the mutation surface is gated.
+///
+/// Contract: never reassign or `mem::swap` these [`GenMap`]/[`GenSet`] fields —
+/// that resets the generation counter and can serve a stale memoized
+/// `flat_items`. Mutate only through their bumping methods.
 pub struct ExpansionRegistry {
     /// UI expansion phase keyed by `NavigationPath`.
     pub(crate) expansion_phases: GenMap<NavigationPath, ExpansionPhase>,
