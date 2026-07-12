@@ -164,7 +164,11 @@ pub(super) fn extract_linked_list(
         entries,
         total_count: total_reported,
         offset: page_offset,
-        has_more: !exhausted && (actual_end as u64) < total_reported,
+        // `total_reported` is already the truthful count (capped on exhaustion,
+        // read failure, or cycle), so the offset predicate alone is correct: a
+        // `!exhausted` gate would wrongly report "no more" for `limit == 0` at a
+        // node that exactly ends the chain, though `offset < total` (MAJ-9).
+        has_more: (actual_end as u64) < total_reported,
     })
 }
 

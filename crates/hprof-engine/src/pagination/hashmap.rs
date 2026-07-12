@@ -390,7 +390,11 @@ fn finish_hash_map_page(
         entries,
         total_count: total_reported,
         offset: page_offset,
-        has_more: !exhausted && (actual_end as u64) < total_reported,
+        // `total_reported` is already the truthful count (capped on exhaustion,
+        // read failure, or cycle), so the offset predicate alone is correct: a
+        // `!exhausted` gate would wrongly report "no more" for `limit == 0` at a
+        // single-node table that exactly ends, though `offset < total` (MAJ-9).
+        has_more: (actual_end as u64) < total_reported,
     })
 }
 

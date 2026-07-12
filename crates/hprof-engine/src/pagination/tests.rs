@@ -2287,6 +2287,41 @@ mod truthful_pagination {
         }
     }
 
+    /// MAJ-9: exactly one reachable entry, `limit == 0`, `offset == 0`. The lone
+    /// node's natural end makes the walk `exhausted`, but nothing was delivered
+    /// and `offset 0 < total 1` — `has_more` must stay `true` (D6). The
+    /// `total == 1` matrix cell that the 4-node fixtures never exercised.
+    #[test]
+    fn linked_list_total_one_limit_zero_reports_more() {
+        let bytes = build_linked_list_fixture_sized(1, 1);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 0, None)).unwrap();
+
+        assert!(page.entries.is_empty());
+        assert_eq!(page.total_count, 1);
+        assert!(
+            page.has_more,
+            "offset 0 < total 1: an entry remains to fetch"
+        );
+    }
+
+    /// MAJ-9, HashMap twin: single-node table, `limit == 0`, `offset == 0`.
+    #[test]
+    fn hash_map_total_one_limit_zero_reports_more() {
+        let bytes = build_hash_map_fixture_sized(1, 1);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 0, None)).unwrap();
+
+        assert!(page.entries.is_empty());
+        assert_eq!(page.total_count, 1);
+        assert!(
+            page.has_more,
+            "offset 0 < total 1: an entry remains to fetch"
+        );
+    }
+
     /// A page that fills before the walk runs out is *not* exhaustion. Declared
     /// 10 with 20 real nodes and `limit = 5`: the page fills at 5 (before the
     /// `max_iterations` cap of 10), so `has_more` stays true and nothing warns.
