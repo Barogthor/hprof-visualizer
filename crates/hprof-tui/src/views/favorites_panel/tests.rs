@@ -429,7 +429,6 @@ mod scroll_state_tests {
             vec![3, 2],
             vec![HashMap::new(), HashMap::new()],
             vec![HashMap::new(), HashMap::new()],
-            vec![HashMap::new(), HashMap::new()],
             vec![vec![], vec![]],
         );
         state.selected_item = 0;
@@ -447,7 +446,6 @@ mod scroll_state_tests {
         state.set_items_len(2);
         state.update_row_metadata(
             vec![3, 2],
-            vec![HashMap::new(), HashMap::new()],
             vec![HashMap::new(), HashMap::new()],
             vec![HashMap::new(), HashMap::new()],
             vec![vec![], vec![]],
@@ -469,7 +467,6 @@ mod scroll_state_tests {
             vec![3],
             vec![HashMap::new()],
             vec![HashMap::new()],
-            vec![HashMap::new()],
             vec![vec![]],
         );
         state.selected_item = 0;
@@ -487,7 +484,6 @@ mod scroll_state_tests {
         state.set_items_len(2);
         state.update_row_metadata(
             vec![3, 4],
-            vec![HashMap::new(), HashMap::new()],
             vec![HashMap::new(), HashMap::new()],
             vec![HashMap::new(), HashMap::new()],
             vec![vec![], vec![]],
@@ -516,14 +512,12 @@ mod scroll_state_tests {
             vec![5],
             vec![HashMap::new()],
             vec![HashMap::new()],
-            vec![HashMap::new()],
             vec![vec![]],
         );
         state.sub_row = 4;
 
         state.update_row_metadata(
             vec![2],
-            vec![HashMap::new()],
             vec![HashMap::new()],
             vec![HashMap::new()],
             vec![vec![]],
@@ -541,7 +535,7 @@ mod row_metadata_tests {
     #[test]
     fn collect_row_metadata_matches_render_count_flat() {
         let item = make_frame_with_nested_objects();
-        let (row_count, _kind_map, _sentinel_map, _field_row_map, _) = collect_row_metadata(&item);
+        let (row_count, _kind_map, _field_row_map, _) = collect_row_metadata(&item);
 
         let PinnedSnapshot::Frame {
             variables,
@@ -674,7 +668,7 @@ mod row_metadata_tests {
             },
         };
 
-        let (row_count, _kind_map, _sentinel_map, _field_row_map, _) = collect_row_metadata(&item);
+        let (row_count, _kind_map, _field_row_map, _) = collect_row_metadata(&item);
 
         let rendered = render_variable_tree(
             TreeRoot::Frame {
@@ -732,7 +726,7 @@ mod row_metadata_tests {
             },
         };
 
-        let (row_count, kind_map, _sentinel_map, _field_row_map, _) = collect_row_metadata(&item);
+        let (row_count, kind_map, _field_row_map, _) = collect_row_metadata(&item);
 
         assert_eq!(row_count, 3);
         assert!(
@@ -782,7 +776,7 @@ mod row_metadata_tests {
             },
         };
 
-        let (row_count, _kind_map, _sentinel_map, _field_row_map, _) = collect_row_metadata(&item);
+        let (row_count, _kind_map, _field_row_map, _) = collect_row_metadata(&item);
         let PinnedSnapshot::Subtree {
             root_id,
             object_fields,
@@ -867,7 +861,7 @@ mod row_metadata_tests {
             },
         };
 
-        let (row_count, _, _, _, _) = collect_row_metadata(&item);
+        let (row_count, _, _, _) = collect_row_metadata(&item);
 
         // 1 header + A-row + b-field-row + cyclic-A-row + 1 separator = 5
         assert_eq!(row_count, 5);
@@ -876,7 +870,7 @@ mod row_metadata_tests {
     #[test]
     fn collect_row_metadata_primitive_and_unexpanded_ref_row_count() {
         let primitive = make_primitive_item();
-        let (primitive_rows, _, _, _, _) = collect_row_metadata(&primitive);
+        let (primitive_rows, _, _, _) = collect_row_metadata(&primitive);
         assert_eq!(primitive_rows, 3);
 
         let unexpanded = PinnedItem {
@@ -896,7 +890,7 @@ mod row_metadata_tests {
                 nav_path: NavigationPathBuilder::new(FrameId(1), VarIdx(0)).build(),
             },
         };
-        let (unexpanded_rows, _, _, _, _) = collect_row_metadata(&unexpanded);
+        let (unexpanded_rows, _, _, _) = collect_row_metadata(&unexpanded);
         assert_eq!(unexpanded_rows, 3);
     }
 }
@@ -1023,7 +1017,7 @@ mod hide_field_tests {
     #[test]
     fn collect_row_metadata_field_row_map_populated() {
         let item = make_two_var_frame();
-        let (_row_count, _kind_map, _sentinel_map, field_row_map, _) = collect_row_metadata(&item);
+        let (_row_count, _kind_map, field_row_map, _) = collect_row_metadata(&item);
 
         assert_eq!(field_row_map.get(&1), Some(&(HideKey::Var(0), false)));
         assert_eq!(field_row_map.get(&2), Some(&(HideKey::Var(1), false)));
@@ -1038,15 +1032,14 @@ mod hide_field_tests {
 
         // show_hidden=false (default): hidden var produces no row — absent from map.
         // var[1] shifts to sub_row 1.
-        let (_row_count, _kind_map, _sentinel_map, field_row_map, _) = collect_row_metadata(&item);
+        let (_row_count, _kind_map, field_row_map, _) = collect_row_metadata(&item);
         assert_eq!(field_row_map.get(&1), Some(&(HideKey::Var(1), false)));
         assert_eq!(field_row_map.get(&2), None);
         assert_eq!(field_row_map.len(), 1);
 
         // show_hidden=true: hidden var appears as placeholder at sub_row 1 with is_hidden=true.
         item.show_hidden = true;
-        let (_row_count2, _kind_map2, _sentinel_map2, field_row_map2, _) =
-            collect_row_metadata(&item);
+        let (_row_count2, _kind_map2, field_row_map2, _) = collect_row_metadata(&item);
         assert_eq!(field_row_map2.get(&1), Some(&(HideKey::Var(0), true)));
         assert_eq!(field_row_map2.get(&2), Some(&(HideKey::Var(1), false)));
     }
@@ -1068,7 +1061,7 @@ mod hide_field_tests {
         };
 
         // Baseline: nothing hidden.
-        let (row_count_base, _, _, _, _) = collect_row_metadata(&item);
+        let (row_count_base, _, _, _) = collect_row_metadata(&item);
         let rendered_base = render_variable_tree(
             TreeRoot::Subtree { root_id: *root_id },
             object_fields,
@@ -1095,7 +1088,7 @@ mod hide_field_tests {
             parent_id: 1,
             field_idx: 0,
         });
-        let (row_count_hidden, _, _, _, _) = collect_row_metadata(&item_hidden);
+        let (row_count_hidden, _, _, _) = collect_row_metadata(&item_hidden);
 
         let PinnedSnapshot::Subtree {
             root_id: root_id2,
@@ -1138,7 +1131,7 @@ mod hide_field_tests {
             field_idx: 0,
         });
         item_revealed.show_hidden = true;
-        let (row_count_revealed, _, _, _, _) = collect_row_metadata(&item_revealed);
+        let (row_count_revealed, _, _, _) = collect_row_metadata(&item_revealed);
 
         let PinnedSnapshot::Subtree {
             root_id: root_id3,
@@ -1183,7 +1176,6 @@ mod hide_field_tests {
         state.update_row_metadata(
             vec![3],
             vec![HashMap::new()],
-            vec![HashMap::new()],
             vec![field_row_map],
             vec![vec![]],
         );
@@ -1202,7 +1194,6 @@ mod hide_field_tests {
         field_row_map.insert(1, (HideKey::Var(0), false));
         state.update_row_metadata(
             vec![3],
-            vec![HashMap::new()],
             vec![HashMap::new()],
             vec![field_row_map],
             vec![vec![]],
@@ -1223,7 +1214,7 @@ mod hide_field_tests {
         {
             *truncated = true;
         }
-        let (_row_count, _kind_map, _sentinel_map, field_row_map, _) = collect_row_metadata(&item);
+        let (_row_count, _kind_map, field_row_map, _) = collect_row_metadata(&item);
 
         // row 0 = header, row 1 = truncated-warning, row 2 = var[0], row 3 = var[1]
         assert_eq!(field_row_map.get(&2), Some(&(HideKey::Var(0), false)));
@@ -1503,8 +1494,7 @@ mod path_based_collapse_tests {
     #[test]
     fn path_map_correct_indexation() {
         let item = make_shared_object_frame();
-        let (_row_count, _kind_map, _sentinel_map, _field_row_map, path_map) =
-            collect_row_metadata(&item);
+        let (_row_count, _kind_map, _field_row_map, path_map) = collect_row_metadata(&item);
 
         // path_map[0] = header → None
         assert_eq!(path_map[0], None, "header has no path");
@@ -1530,7 +1520,7 @@ mod path_based_collapse_tests {
         item.hidden_fields.insert(HideKey::Var(0));
         item.show_hidden = true;
 
-        let (_, _, _, _, path_map) = collect_row_metadata(&item);
+        let (_, _, _, path_map) = collect_row_metadata(&item);
 
         // path_map[0] = header → None
         assert_eq!(path_map[0], None, "header has no path");
@@ -1604,7 +1594,7 @@ mod path_based_collapse_tests {
             },
         };
 
-        let (row_count, _, _, _, _) = collect_row_metadata(&item);
+        let (row_count, _, _, _) = collect_row_metadata(&item);
 
         // Without collapse: header + a + b(expanded) + c + separator = 5
         // With b collapsed: header + a + b(collapsed) + separator = 4
@@ -1624,7 +1614,7 @@ mod path_based_collapse_tests {
         // collect_row_metadata uses MetadataCollector (path-based)
         // and debug_assert_eq checks render_variable_tree parity.
         // If they disagree, this test panics (debug mode).
-        let (row_count, _, _, _, _) = collect_row_metadata(&item);
+        let (row_count, _, _, _) = collect_row_metadata(&item);
 
         // Collapsed var[0] + expanded var[1] with child x: 1
         // header=1, var0(+)=1, var1(-)=1, x:1=1, separator=1 → 5
@@ -1641,10 +1631,9 @@ mod jump_pin_tests {
         // Give each item 3 rows
         let counts = vec![3; count];
         let km = vec![HashMap::new(); count];
-        let sm = vec![HashMap::new(); count];
         let fm = vec![HashMap::new(); count];
         let pm = vec![Vec::new(); count];
-        s.update_row_metadata(counts, km, sm, fm, pm);
+        s.update_row_metadata(counts, km, fm, pm);
         s
     }
 

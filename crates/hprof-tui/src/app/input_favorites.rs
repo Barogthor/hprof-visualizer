@@ -21,7 +21,6 @@ impl<E: NavigationEngine> App<E> {
     pub(super) fn toggle_pin(&mut self, item: PinnedItem) {
         if let Some(pos) = self.pinned.iter().position(|p| p.key == item.key) {
             self.pinned.remove(pos);
-            self.async_ops.pending_pinned_pages.clear();
         } else {
             self.pinned.push(item);
         }
@@ -55,21 +54,18 @@ impl<E: NavigationEngine> App<E> {
         let len = self.pinned.len();
         let mut row_counts = Vec::with_capacity(len);
         let mut row_kind_maps = Vec::with_capacity(len);
-        let mut chunk_sentinel_maps = Vec::with_capacity(len);
         let mut field_row_maps = Vec::with_capacity(len);
         let mut path_maps = Vec::with_capacity(len);
         for item in &self.pinned {
-            let (rc, km, sm, fm, pm) = collect_row_metadata(item);
+            let (rc, km, fm, pm) = collect_row_metadata(item);
             row_counts.push(rc);
             row_kind_maps.push(km);
-            chunk_sentinel_maps.push(sm);
             field_row_maps.push(fm);
             path_maps.push(pm);
         }
         self.favorites_list_state.update_row_metadata(
             row_counts,
             row_kind_maps,
-            chunk_sentinel_maps,
             field_row_maps,
             path_maps,
         );
@@ -122,7 +118,6 @@ impl<E: NavigationEngine> App<E> {
                 return;
             };
             self.pinned.retain(|item| item.key != key);
-            self.async_ops.pending_pinned_pages.clear();
             self.sync_favorites_selection();
             self.recompute_pin_metadata();
             if self.pinned.is_empty() {

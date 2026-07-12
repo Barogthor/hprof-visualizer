@@ -1,7 +1,7 @@
 //! In-flight async job bookkeeping: pending expansions, pending page loads,
 //! and the background-job spawner.
 //!
-//! [`AsyncOps`] groups the three in-flight `pending_*` maps with the
+//! [`AsyncOps`] groups the two in-flight `pending_*` maps with the
 //! [`TaskSpawner`] that populates them. `start_object_expansion`,
 //! `start_collection_page_load` and `start_collection` are the sole
 //! producers; `poll_pages` and `poll_expansions` (both here) are the
@@ -22,7 +22,6 @@ use super::App;
 use super::PendingNavigation;
 use super::pin_navigation::AwaitedResource;
 use super::spawner::{JobHandle, JobPriority, TaskSpawner};
-use crate::favorites::PinnedSnapshot;
 use crate::views::stack_view::{
     ChunkState, CollectionChunks, ExpansionPhase, NavigationPath, StackState, compute_chunk_ranges,
 };
@@ -30,9 +29,6 @@ use crate::views::stack_view::{
 /// Delay before showing the loading spinner for expansions/page loads.
 /// Operations completing before this threshold show no spinner.
 pub(super) const EXPANSION_LOADING_THRESHOLD: Duration = Duration::from_millis(200);
-
-/// Maximum number of additional chunk pages loaded into a single pinned snapshot.
-pub(super) const SNAPSHOT_CHUNK_PAGE_LIMIT: usize = 10;
 
 pub(super) struct PendingExpansion {
     pub(super) rx: Receiver<Option<Vec<FieldInfo>>>,
@@ -78,7 +74,7 @@ struct PagesDrain {
     nav_resume_cid: Option<u64>,
 }
 
-/// In-flight async job state: the three pending-operation maps and the
+/// In-flight async job state: the two pending-operation maps and the
 /// spawner that populates them.
 pub(crate) struct AsyncOps {
     /// In-flight object expansion receivers keyed by `NavigationPath`.
@@ -86,9 +82,6 @@ pub(crate) struct AsyncOps {
     /// In-flight collection page load receivers keyed by
     /// `(collection_id, chunk_offset)`.
     pub(crate) pending_pages: HashMap<(u64, usize), PendingPage>,
-    /// In-flight collection page load receivers for pinned snapshots keyed by
-    /// `(pinned_item_idx, collection_id, chunk_offset)`.
-    pub(crate) pending_pinned_pages: HashMap<(usize, u64, usize), PendingPage>,
     /// Spawns background expansion/page jobs (pool in prod, manual in tests).
     pub(crate) spawner: Arc<dyn TaskSpawner>,
 }
@@ -102,7 +95,6 @@ impl AsyncOps {
         Self {
             pending_expansions: HashMap::new(),
             pending_pages: HashMap::new(),
-            pending_pinned_pages: HashMap::new(),
             spawner,
         }
     }
@@ -221,7 +213,7 @@ impl<E: NavigationEngine> App<E> {
     /// Returns `true` if any pending operation has crossed the
     /// loading threshold (`loading_shown == true`).
     ///
-    /// Scans all three pending HashMaps. With at most ~100 concurrent
+    /// Scans both pending HashMaps. With at most ~100 concurrent
     /// operations the O(n) scan is < 0.01ms. If Epic 11.3 introduces
     /// concurrency beyond ~1000 entries, replace with an `AtomicUsize`
     /// counter incremented when `loading_shown` is first set and
@@ -236,19 +228,13 @@ impl<E: NavigationEngine> App<E> {
                 .pending_pages
                 .values()
                 .any(|pp| pp.loading_shown)
-            || self
-                .async_ops
-                .pending_pinned_pages
-                .values()
-                .any(|pp| pp.loading_shown)
     }
 
     /// Polls in-flight collection page receivers.
     ///
-    /// Delegates the drain to [`Self::drain_pending_pages`] (regular pages)
-    /// and [`Self::drain_pinned_pages`] (pinned-snapshot pages). Handles
-    /// fallback object expansions internally (no return value). Resumes any
-    /// pending navigation whose awaited `CollectionPage` just loaded.
+    /// Delegates the drain to [`Self::drain_pending_pages`]. Handles fallback
+    /// object expansions internally (no return value). Resumes any pending
+    /// navigation whose awaited `CollectionPage` just loaded.
     pub(super) fn poll_pages(&mut self)
     where
         E: Send + Sync + 'static,
@@ -284,8 +270,6 @@ impl<E: NavigationEngine> App<E> {
                 self.start_object_expansion(cid, path, priority);
             }
         }
-
-        self.drain_pinned_pages();
     }
 
     /// Polls all in-flight expansion receivers and updates `StackState`.
@@ -470,84 +454,6 @@ impl<E: NavigationEngine> App<E> {
             done,
             fallback,
             nav_resume_cid,
-        }
-    }
-
-    /// Polls every in-flight pinned-snapshot page receiver once, applying
-    /// loaded/loading state directly to `self.pinned` and recomputing pin
-    /// metadata if any snapshot's chunk map changed.
-    ///
-    /// NOTE (R8b): this whole pinned branch is currently unreachable in
-    /// production — `pending_pinned_pages` is never inserted into (verified
-    /// in the L2 review), so no test exercises this recompute today. Wired
-    /// anyway: it is correct and future-proofs TUI-21/L6.
-    fn drain_pinned_pages(&mut self) {
-        let mut pinned_done = Vec::new();
-        let mut pinned_dirty = false;
-        for (&(item_idx, collection_id, chunk_offset), pp) in
-            self.async_ops.pending_pinned_pages.iter_mut()
-        {
-            match pp.rx.try_recv() {
-                Ok(Some(page)) => {
-                    if let Some(item) = self.pinned.get_mut(item_idx) {
-                        match &mut item.snapshot {
-                            PinnedSnapshot::Frame {
-                                collection_chunks, ..
-                            }
-                            | PinnedSnapshot::Subtree {
-                                collection_chunks, ..
-                            } => {
-                                if let Some(cc) = collection_chunks.get_mut(&collection_id)
-                                    && cc.chunk_pages.len() < SNAPSHOT_CHUNK_PAGE_LIMIT
-                                {
-                                    cc.chunk_pages
-                                        .insert(chunk_offset, ChunkState::Loaded(page));
-                                    pinned_dirty = true;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    pinned_done.push((item_idx, collection_id, chunk_offset));
-                }
-                Ok(None) => {
-                    pinned_done.push((item_idx, collection_id, chunk_offset));
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if !pp.loading_shown && pp.started.elapsed() >= EXPANSION_LOADING_THRESHOLD {
-                        if let Some(item) = self.pinned.get_mut(item_idx) {
-                            match &mut item.snapshot {
-                                PinnedSnapshot::Frame {
-                                    collection_chunks, ..
-                                }
-                                | PinnedSnapshot::Subtree {
-                                    collection_chunks, ..
-                                } => {
-                                    if let Some(cc) = collection_chunks.get_mut(&collection_id) {
-                                        cc.chunk_pages.insert(chunk_offset, ChunkState::Loading);
-                                        pinned_dirty = true;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        pp.loading_shown = true;
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.warnings.add(format!(
-                        "pinned page load failed for collection 0x{:X}",
-                        collection_id
-                    ));
-                    pinned_done.push((item_idx, collection_id, chunk_offset));
-                }
-            }
-        }
-        for key in pinned_done {
-            self.async_ops.pending_pinned_pages.remove(&key);
-        }
-        if pinned_dirty {
-            self.recompute_pin_metadata();
         }
     }
 }

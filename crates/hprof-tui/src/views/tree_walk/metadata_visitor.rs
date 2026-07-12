@@ -1,10 +1,10 @@
 //! [`MetadataVisitor`] — the metadata consumer of [`walk_tree`](super::walk_tree).
 //!
-//! Accumulates the favorites-panel `RowMetadata` — `row_count` plus the four
-//! per-row lookup maps (`kind_map`, `sentinel_map`, `field_row_map`,
-//! `path_map`) — reproducing `favorites_panel::MetadataCollector`'s output
-//! row-for-row. It is the THIRD [`TreeVisitor`] wired onto the unified
-//! walker (TUI-04/05), after [`CursorCollector`](super::CursorCollector) and
+//! Accumulates the favorites-panel `RowMetadata` — `row_count` plus the three
+//! per-row lookup maps (`kind_map`, `field_row_map`, `path_map`) —
+//! reproducing `favorites_panel::MetadataCollector`'s output row-for-row. It
+//! is the THIRD [`TreeVisitor`] wired onto the unified walker (TUI-04/05),
+//! after [`CursorCollector`](super::CursorCollector) and
 //! [`ItemRenderer`](super::ItemRenderer).
 //!
 //! Scope: `WalkMode::Snapshot` only (favorites are frozen, pinned
@@ -15,16 +15,6 @@
 //! visitor's only remaining job is bookkeeping: deciding whether a row is
 //! *toggleable* (has captured data, so it gets a path + `kind_map` entry)
 //! and reconstructing the exact `HideKey` a row corresponds to.
-//!
-//! `MetadataCollector::sentinel_map` (`ChunkSentinelMap`) is never populated
-//! by the legacy collector for any snapshot shape today — it is a stub kept
-//! for a not-yet-built chunk-continuation feature (confirmed by
-//! `app::tests::favorites_snapshot_hides_unloaded_chunk_sentinels`, which
-//! asserts `current_chunk_sentinel()` is always `None` in snapshot mode).
-//! `MetadataVisitor` mirrors that faithfully: it never inserts into
-//! `sentinel_map` either, so `NodeKind::ChunkHeader` needed no payload
-//! enrichment — the "likely payload gap" the task brief anticipated for it
-//! turned out not to exist.
 //!
 //! `NodeKind::Field` DID need enrichment: the legacy `HideKey::Field`
 //! requires `parent_id` (the id of the object owning the field list), which
@@ -48,10 +38,9 @@ use crate::views::stack_view::{ExpansionPhase, NavigationPath};
 use super::{NodeKind, TreeData, TreeNode, TreeVisitor};
 
 type RowKindMap = HashMap<usize, (u64, bool)>;
-type ChunkSentinelMap = HashMap<usize, (u64, usize)>;
 type FieldRowMap = HashMap<usize, (HideKey, bool)>;
 type PathMap = Vec<Option<NavigationPath>>;
-type RowMetadata = (usize, RowKindMap, ChunkSentinelMap, FieldRowMap, PathMap);
+type RowMetadata = (usize, RowKindMap, FieldRowMap, PathMap);
 
 /// Accumulates one favorites-panel row's worth of metadata per visited node.
 ///
@@ -65,7 +54,6 @@ pub(crate) struct MetadataVisitor<'a> {
     data: &'a TreeData<'a>,
     row_count: usize,
     kind_map: RowKindMap,
-    sentinel_map: ChunkSentinelMap,
     field_row_map: FieldRowMap,
     path_map: PathMap,
 }
@@ -77,7 +65,6 @@ impl<'a> MetadataVisitor<'a> {
             data,
             row_count: start_row,
             kind_map: HashMap::new(),
-            sentinel_map: HashMap::new(),
             field_row_map: HashMap::new(),
             path_map: Vec::new(),
         }
@@ -88,7 +75,6 @@ impl<'a> MetadataVisitor<'a> {
         (
             self.row_count,
             self.kind_map,
-            self.sentinel_map,
             self.field_row_map,
             self.path_map,
         )
@@ -295,12 +281,12 @@ mod tests {
         };
         let mut visitor = MetadataVisitor::new(&data, start_count);
         walk_tree(root, &data, mode, &mut visitor);
-        let (rc, km, sm, fm, mut pm) = visitor.into_parts();
+        let (rc, km, fm, mut pm) = visitor.into_parts();
         let mut aligned = vec![None; start_count];
         aligned.append(&mut pm);
         let row_count = rc + 1; // trailing separator row
         aligned.push(None);
-        (row_count, km, sm, fm, aligned)
+        (row_count, km, fm, aligned)
     }
 
     /// Computes `MetadataVisitor`'s output for `item`, dispatching on its
@@ -344,13 +330,9 @@ mod tests {
             ),
             // `collect_row_metadata`'s own fallback: header + one content row
             // + separator, no maps — nothing for the walker to reproduce.
-            PinnedSnapshot::Primitive { .. } | PinnedSnapshot::UnexpandedRef { .. } => (
-                3,
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-                vec![None, None, None],
-            ),
+            PinnedSnapshot::Primitive { .. } | PinnedSnapshot::UnexpandedRef { .. } => {
+                (3, HashMap::new(), HashMap::new(), vec![None, None, None])
+            }
         }
     }
 
@@ -362,9 +344,8 @@ mod tests {
         let walked = walked_metadata_for_item(item);
         assert_eq!(walked.0, legacy.0, "row_count mismatch");
         assert_eq!(walked.1, legacy.1, "kind_map mismatch");
-        assert_eq!(walked.2, legacy.2, "sentinel_map mismatch");
-        assert_eq!(walked.3, legacy.3, "field_row_map mismatch");
-        assert_eq!(walked.4, legacy.4, "path_map mismatch");
+        assert_eq!(walked.2, legacy.2, "field_row_map mismatch");
+        assert_eq!(walked.3, legacy.3, "path_map mismatch");
         assert_eq!(walked, legacy, "full RowMetadata mismatch");
     }
 

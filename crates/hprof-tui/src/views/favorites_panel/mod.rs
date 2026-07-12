@@ -24,10 +24,9 @@ use crate::{
 };
 
 type RowKindMap = HashMap<usize, (u64, bool)>;
-type ChunkSentinelMap = HashMap<usize, (u64, usize)>;
 type FieldRowMap = HashMap<usize, (HideKey, bool)>;
 type PathMap = Vec<Option<NavigationPath>>;
-type RowMetadata = (usize, RowKindMap, ChunkSentinelMap, FieldRowMap, PathMap);
+type RowMetadata = (usize, RowKindMap, FieldRowMap, PathMap);
 
 /// Render-time data for the favorites panel (non-mutable).
 pub struct FavoritesPanel<'a> {
@@ -51,8 +50,6 @@ pub struct FavoritesPanelState {
     row_counts: Vec<usize>,
     /// Per-item row-kind map: sub_row -> (object_id, is_collapsed).
     row_kind_maps: Vec<RowKindMap>,
-    /// Per-item chunk sentinel map: sub_row -> (collection_id, chunk_offset).
-    chunk_sentinel_maps: Vec<ChunkSentinelMap>,
     /// Per-item field-row map: sub_row -> (HideKey, is_hidden).
     field_row_maps: Vec<FieldRowMap>,
     /// Per-item path map: sub_row -> NavigationPath for toggleable rows.
@@ -75,7 +72,6 @@ impl FavoritesPanelState {
             self.sub_row = 0;
             self.row_counts.clear();
             self.row_kind_maps.clear();
-            self.chunk_sentinel_maps.clear();
             self.field_row_maps.clear();
             self.path_maps.clear();
             self.list_state.select(None);
@@ -85,7 +81,6 @@ impl FavoritesPanelState {
         self.selected_item = self.selected_item.min(len.saturating_sub(1));
         self.row_counts.resize(len, 1);
         self.row_kind_maps.resize_with(len, HashMap::new);
-        self.chunk_sentinel_maps.resize_with(len, HashMap::new);
         self.field_row_maps.resize_with(len, HashMap::new);
         self.path_maps.resize_with(len, Vec::new);
         self.clamp_sub_row();
@@ -121,7 +116,6 @@ impl FavoritesPanelState {
         &mut self,
         row_counts: Vec<usize>,
         row_kind_maps: Vec<RowKindMap>,
-        chunk_sentinel_maps: Vec<ChunkSentinelMap>,
         field_row_maps: Vec<FieldRowMap>,
         path_maps: Vec<PathMap>,
     ) {
@@ -136,11 +130,6 @@ impl FavoritesPanelState {
             "row_kind_maps length mismatch"
         );
         debug_assert_eq!(
-            chunk_sentinel_maps.len(),
-            self.items_len,
-            "chunk_sentinel_maps length mismatch"
-        );
-        debug_assert_eq!(
             field_row_maps.len(),
             self.items_len,
             "field_row_maps length mismatch"
@@ -149,7 +138,6 @@ impl FavoritesPanelState {
 
         self.row_counts = row_counts;
         self.row_kind_maps = row_kind_maps;
-        self.chunk_sentinel_maps = chunk_sentinel_maps;
         self.field_row_maps = field_row_maps;
         self.path_maps = path_maps;
         self.clamp_sub_row();
@@ -224,13 +212,6 @@ impl FavoritesPanelState {
             .get(self.selected_item)?
             .get(self.sub_row)?
             .as_ref()
-    }
-
-    pub fn current_chunk_sentinel(&self) -> Option<(u64, usize)> {
-        self.chunk_sentinel_maps
-            .get(self.selected_item)?
-            .get(&self.sub_row)
-            .copied()
     }
 
     /// Returns the `HideKey` and hidden status for the row currently under the
@@ -318,13 +299,9 @@ pub(crate) fn collect_row_metadata(item: &PinnedItem) -> RowMetadata {
             *truncated,
         ),
         // Header + one content row + separator, no maps.
-        PinnedSnapshot::Primitive { .. } | PinnedSnapshot::UnexpandedRef { .. } => (
-            3,
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            vec![None, None, None],
-        ),
+        PinnedSnapshot::Primitive { .. } | PinnedSnapshot::UnexpandedRef { .. } => {
+            (3, HashMap::new(), HashMap::new(), vec![None, None, None])
+        }
     }
 }
 
@@ -356,11 +333,11 @@ fn walked_snapshot_metadata(
     };
     let mut visitor = MetadataVisitor::new(&data, start_count);
     walk_tree(root, &data, mode, &mut visitor);
-    let (rc, km, sm, fm, mut pm) = visitor.into_parts();
+    let (rc, km, fm, mut pm) = visitor.into_parts();
     let mut aligned = vec![None; start_count];
     aligned.append(&mut pm);
     aligned.push(None); // trailing separator row
-    (rc + 1, km, sm, fm, aligned)
+    (rc + 1, km, fm, aligned)
 }
 
 impl StatefulWidget for FavoritesPanel<'_> {
