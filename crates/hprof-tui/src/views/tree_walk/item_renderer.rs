@@ -30,6 +30,7 @@ use ratatui::{
 use hprof_engine::{EntryInfo, FieldInfo, FieldValue, VariableInfo, VariableValue};
 
 use crate::app::cursor_command::ChunkKind;
+use crate::messages;
 use crate::theme::THEME;
 use crate::views::stack_view::{
     ExpansionPhase, NavigationPath, PathSegment, StackState, field_value_style,
@@ -182,18 +183,20 @@ impl ItemRenderer<'_> {
                 limit,
                 state,
             } => self.visit_chunk_header(*offset, *limit, state, &ind),
-            NodeKind::NoFields => self.push_plain(&ind, "(no fields)", THEME.null_value),
+            NodeKind::NoFields => self.push_plain(&ind, messages::NO_FIELDS, THEME.null_value),
             NodeKind::Cyclic {
                 field,
                 parent_object_id,
                 ..
             } => self.visit_cyclic(field, *parent_object_id, &ind),
-            NodeKind::Loading => self.push_plain(&ind, "~ Loading...", THEME.loading_indicator),
+            NodeKind::Loading => {
+                self.push_plain(&ind, messages::LOADING_ROW, THEME.loading_indicator)
+            }
             NodeKind::Overflow { hidden } => {
                 let text = format!("[+{hidden} more static fields]");
                 self.push_plain(&ind, &text, THEME.null_value);
             }
-            NodeKind::NoLocals => self.push_plain(&ind, "(no locals)", THEME.null_value),
+            NodeKind::NoLocals => self.push_plain(&ind, messages::NO_LOCALS, THEME.null_value),
         }
     }
 
@@ -259,7 +262,7 @@ impl ItemRenderer<'_> {
                 .object_errors
                 .get(id)
                 .map(String::as_str)
-                .unwrap_or("Failed to resolve object");
+                .unwrap_or(messages::FAILED_TO_RESOLVE_OBJECT);
             (
                 THEME.error_indicator,
                 format!("[{idx}] {}", format_failed_label(class_name, err)),
@@ -317,7 +320,7 @@ impl ItemRenderer<'_> {
                     .object_errors
                     .get(id)
                     .map(String::as_str)
-                    .unwrap_or("Failed to resolve object");
+                    .unwrap_or(messages::FAILED_TO_RESOLVE_OBJECT);
                 format_failed_label(class_name, err)
             } else {
                 format_field_value_display(&field.value, eff.as_ref(), self.opts.show_object_ids)
@@ -371,7 +374,7 @@ impl ItemRenderer<'_> {
                     .object_errors
                     .get(id)
                     .map(String::as_str)
-                    .unwrap_or("Failed to resolve object");
+                    .unwrap_or(messages::FAILED_TO_RESOLVE_OBJECT);
                 let failed = format_failed_label(class_name, err);
                 match &entry.key {
                     Some(key) => {

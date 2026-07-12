@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use hprof_engine::{EntryInfo, FieldInfo, FieldValue, FrameInfo, LineNumber};
 use ratatui::style::Style;
 
+use crate::messages;
 use crate::theme::THEME;
 
 use super::types::ExpansionPhase;
@@ -82,7 +83,7 @@ pub(crate) fn format_object_ref_collapsed(
     object_id: u64,
 ) -> String {
     let display_name = if class_name.is_empty() {
-        "Object"
+        messages::UNKNOWN_CLASS
     } else {
         class_name
     };
@@ -117,7 +118,7 @@ pub(crate) fn format_field_value_display(
             let base = match phase {
                 Some(ExpansionPhase::Expanded) | Some(ExpansionPhase::Loading) => {
                     let display_name = if class_name.is_empty() {
-                        "Object"
+                        messages::UNKNOWN_CLASS
                     } else {
                         class_name
                     };
@@ -160,7 +161,7 @@ pub(crate) fn format_entry_value_text(v: &FieldValue, show_object_ids: bool) -> 
             inline_value,
         } => {
             let display_name = if class_name.is_empty() {
-                "Object"
+                messages::UNKNOWN_CLASS
             } else {
                 class_name
             };

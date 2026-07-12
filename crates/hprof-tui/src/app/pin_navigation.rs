@@ -11,6 +11,7 @@ use hprof_engine::{FieldValue, NavigationEngine, VariableValue};
 
 use super::App;
 use super::spawner::JobPriority;
+use crate::messages;
 use crate::views::stack_view::{
     CollectionChunks, CollectionId, EntryIdx, ExpansionPhase, FieldIdx, FrameId, NavigationPath,
     PathSegment, RenderCursor, StaticFieldIdx, ThreadId, VarIdx, compute_chunk_ranges,
@@ -465,7 +466,7 @@ impl<E: NavigationEngine> App<E> {
                 .is_some_and(|s| s.expansion_state_for_path(p) != ExpansionPhase::Expanded)
         });
         if stale {
-            self.set_status("Pin context changed, retrying...".to_string());
+            self.set_status(messages::PIN_CONTEXT_CHANGED.to_string());
             let original = pending.original_path.clone();
             let segs = original.segments().to_vec();
             self.navigate_walk(pending.thread_id, original, vec![], &segs, 0);

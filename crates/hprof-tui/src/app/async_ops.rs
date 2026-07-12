@@ -22,6 +22,7 @@ use super::App;
 use super::PendingNavigation;
 use super::pin_navigation::AwaitedResource;
 use super::spawner::{JobHandle, JobPriority, TaskSpawner};
+use crate::messages;
 use crate::views::stack_view::{
     ChunkState, CollectionChunks, ExpansionPhase, NavigationPath, StackState, compute_chunk_ranges,
 };
@@ -347,7 +348,11 @@ impl<E: NavigationEngine> App<E> {
                 Ok(None) => {
                     dbg_log!("expand_object(0x{:X}) → None", object_id);
                     if let Some(s) = &mut self.stack_state {
-                        s.set_expansion_failed(path, object_id, "Failed to resolve object".into());
+                        s.set_expansion_failed(
+                            path,
+                            object_id,
+                            messages::FAILED_TO_RESOLVE_OBJECT.into(),
+                        );
                     }
                     if self
                         .pending_navigation
@@ -355,8 +360,7 @@ impl<E: NavigationEngine> App<E> {
                         .is_some_and(|p| p.awaited == AwaitedResource::ObjectExpansion(object_id))
                     {
                         self.pending_navigation = None;
-                        self.ui_status =
-                            Some("Failed to navigate — object not resolvable".to_string());
+                        self.ui_status = Some(messages::FAILED_TO_NAVIGATE.to_string());
                         self.ui_status_since = Some(Instant::now());
                     }
                     self.warnings
@@ -377,7 +381,7 @@ impl<E: NavigationEngine> App<E> {
                         s.set_expansion_failed(
                             path,
                             object_id,
-                            "Worker thread disconnected".into(),
+                            messages::WORKER_DISCONNECTED.into(),
                         );
                     }
                     self.warnings
@@ -434,8 +438,7 @@ impl<E: NavigationEngine> App<E> {
                         .is_some_and(|p| p.awaited == AwaitedResource::CollectionPage(cid))
                     {
                         self.pending_navigation = None;
-                        self.ui_status =
-                            Some("Failed to navigate — object not resolvable".to_string());
+                        self.ui_status = Some(messages::FAILED_TO_NAVIGATE.to_string());
                         self.ui_status_since = Some(Instant::now());
                     }
                     fallback.push((cid, pp.parent_path.clone(), pp.priority));

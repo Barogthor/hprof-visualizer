@@ -10,6 +10,7 @@ use ratatui::{
     widgets::{ListItem, ListState},
 };
 
+use crate::messages;
 use crate::theme::THEME;
 use crate::views::cursor::CursorState;
 
@@ -1198,7 +1199,7 @@ impl StackState {
         }
         if items.is_empty() {
             items.push(ListItem::new(Line::from(Span::styled(
-                "(no frames)",
+                messages::NO_FRAMES,
                 THEME.null_value,
             ))));
         }

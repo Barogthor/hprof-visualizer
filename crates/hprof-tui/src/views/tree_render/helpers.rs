@@ -11,6 +11,7 @@ use ratatui::{
     widgets::ListItem,
 };
 
+use crate::messages;
 use crate::theme::THEME;
 
 use super::super::stack_view::FAILED_LABEL_SEP;
@@ -45,7 +46,7 @@ pub(super) fn spans_with_dimmed_object_id(text: String, base_style: Style) -> Ve
 /// `ShortClass — error message`.
 pub(crate) fn format_failed_label(class_name: &str, err: &str) -> String {
     let short = if class_name.is_empty() {
-        "Object"
+        messages::UNKNOWN_CLASS
     } else {
         class_name.rsplit('.').next().unwrap_or(class_name)
     };

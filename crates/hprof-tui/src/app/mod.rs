@@ -112,7 +112,7 @@ pub struct App<E: NavigationEngine> {
     favorites_list_state: FavoritesPanelState,
     /// Focus before entering `Focus::Favorites`, restored on `Esc` / `F`.
     prev_focus: Focus,
-    /// Transient status bar message (e.g. "Terminal trop étroit").
+    /// Transient status bar message (e.g. "Terminal too narrow").
     ui_status: Option<String>,
     /// When `ui_status` was last set — drives transient-status expiry.
     ui_status_since: Option<Instant>,

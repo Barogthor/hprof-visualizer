@@ -15,6 +15,7 @@ use ratatui::{
 
 use crate::{
     favorites::{HideKey, PinnedItem, PinnedSnapshot},
+    messages,
     theme::THEME,
     views::{
         stack_view::{CollectionChunks, NavigationPath},
@@ -391,7 +392,7 @@ impl StatefulWidget for FavoritesPanel<'_> {
                 } => {
                     if *truncated {
                         items.push(ListItem::new(Line::from(Span::styled(
-                            "  [!] snapshot partiel — trop d'objets",
+                            messages::PARTIAL_SNAPSHOT,
                             THEME.error_indicator,
                         ))));
                     }
@@ -425,7 +426,7 @@ impl StatefulWidget for FavoritesPanel<'_> {
                 } => {
                     if *truncated {
                         items.push(ListItem::new(Line::from(Span::styled(
-                            "  [!] snapshot partiel — trop d'objets",
+                            messages::PARTIAL_SNAPSHOT,
                             THEME.error_indicator,
                         ))));
                     }
@@ -471,7 +472,7 @@ impl StatefulWidget for FavoritesPanel<'_> {
 
         if items.is_empty() {
             items.push(ListItem::new(Line::from(Span::styled(
-                "(no favorites)",
+                messages::NO_FAVORITES,
                 THEME.null_value,
             ))));
         }

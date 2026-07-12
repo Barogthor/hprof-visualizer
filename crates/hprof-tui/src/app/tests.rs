@@ -807,8 +807,8 @@ mod thread_navigation {
         assert_eq!(app.thread_list.filter(), "w");
     }
 
-    /// Les touches de navigation se comportent à l'identique que la recherche soit
-    /// active ou non — l'invariant que la dédup de `thread_list_*_input` préserve.
+    /// Navigation keys behave identically whether search is active or not — the
+    /// invariant that `thread_list_*_input`'s dedup preserves.
     #[test]
     fn thread_list_navigation_keys_behave_identically_in_both_modes() {
         for search_active in [false, true] {

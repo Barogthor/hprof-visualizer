@@ -16,6 +16,7 @@ use super::spawner::JobPriority;
 use super::{App, AppAction, Focus};
 use crate::favorites::snapshot_from_cursor;
 use crate::input::InputEvent;
+use crate::messages;
 use crate::views::stack_view::{ChunkState, ExpandTarget, PathSegment, RenderCursor, ThreadId};
 
 use super::cursor_command::{Intent, NodeCommand, classify_cursor, command_for};
@@ -89,7 +90,7 @@ impl<E: NavigationEngine> App<E> {
                     self.prev_focus = self.focus;
                     self.focus = Focus::Favorites;
                 } else if !self.pinned.is_empty() {
-                    self.set_status("Terminal trop étroit (< 120 cols)".to_string());
+                    self.set_status(messages::TERMINAL_TOO_NARROW.to_string());
                 }
             }
             InputEvent::Tab => {

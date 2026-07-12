@@ -9,6 +9,7 @@ use hprof_engine::NavigationEngine;
 
 use super::{App, AppAction, Focus};
 use crate::input::InputEvent;
+use crate::messages;
 
 impl<E: NavigationEngine> App<E> {
     /// Handles an input event while the thread list holds focus.
@@ -121,7 +122,7 @@ impl<E: NavigationEngine> App<E> {
                     self.prev_focus = self.focus;
                     self.focus = Focus::Favorites;
                 } else if !self.pinned.is_empty() {
-                    self.set_status("Terminal trop étroit (< 120 cols)".to_string());
+                    self.set_status(messages::TERMINAL_TOO_NARROW.to_string());
                 }
             }
             InputEvent::Tab => {
