@@ -176,48 +176,6 @@ impl StackState {
         }
     }
 
-    /// Resolves the root object_id for a Var segment.
-    fn var_object_id(&self, frame_id: u64, var_idx: usize) -> Option<u64> {
-        let vars = self.vars.get(&frame_id)?;
-        let var = vars.get(var_idx)?;
-        if let VariableValue::ObjectRef { id, .. } = var.value {
-            Some(id)
-        } else {
-            None
-        }
-    }
-
-    /// Resolves the `object_id` at the end of `field_segs` starting from `root_id`.
-    ///
-    /// Walks field indices through `object_fields`.
-    fn resolve_field_chain(&self, root_id: u64, field_segs: &[PathSegment]) -> Option<u64> {
-        let mut current = root_id;
-        for seg in field_segs {
-            match seg {
-                PathSegment::Field(fi) => {
-                    let fields = self.expansion.object_fields.get(&current)?;
-                    let field = fields.get(fi.0)?;
-                    if let FieldValue::ObjectRef { id, .. } = field.value {
-                        current = id;
-                    } else {
-                        return None;
-                    }
-                }
-                PathSegment::CollectionEntry(cid, ei) => {
-                    let cc = self.expansion.collection_chunks.get(&cid.0)?;
-                    let entry = cc.find_entry(ei.0)?;
-                    if let FieldValue::ObjectRef { id, .. } = &entry.value {
-                        current = *id;
-                    } else {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
-        }
-        Some(current)
-    }
-
     // === node_at_cursor: O(1) reads of the memoized walk (TUI-12) ===
 
     /// The resolved [`CursorNodeInfo`] for the row the cursor currently sits on,
@@ -280,37 +238,18 @@ impl StackState {
         }
     }
 
-    /// Returns the object_id if the cursor is on a loading/failed/empty pseudo-node.
+    /// Returns the object_id if the cursor is on a loading pseudo-node.
+    ///
+    /// A [`RenderCursor::LoadingNode`] row is emitted by the walk carrying the
+    /// loading object's id, so this is a single node read. (`FailedNode` is
+    /// never a walked row — a failed object emits no child rows — so it resolves
+    /// to `None` here, matching production reachability.)
     pub fn selected_loading_object_id(&self) -> Option<u64> {
-        let path = match self.nav.cursor() {
-            RenderCursor::LoadingNode(p) => p,
-            RenderCursor::FailedNode(p) => p,
-            _ => return None,
-        };
-        self.object_id_from_last_segment(path)
-    }
-
-    /// Resolves the object_id associated with the deepest object-reference segment.
-    fn object_id_from_last_segment(&self, path: &NavigationPath) -> Option<u64> {
-        let segs = path.segments();
-        let frame_id = match segs.first()? {
-            PathSegment::Frame(fid) => fid.0,
-            _ => return None,
-        };
-        if segs.len() < 2 {
-            return None;
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Loading => info.object_id,
+            _ => None,
         }
-        let var_idx = match &segs[1] {
-            PathSegment::Var(vi) => vi.0,
-            _ => return None,
-        };
-        let root_id = self.var_object_id(frame_id, var_idx)?;
-        if segs.len() == 2 {
-            return Some(root_id);
-        }
-        // Walk up to the parent of the last segment to find the owning object.
-        let parent_segs = &segs[2..segs.len().saturating_sub(1)];
-        self.resolve_field_chain(root_id, parent_segs)
     }
 
     /// Returns `(object_id, entry_count)` if cursor is on an `ObjectRef` field
@@ -358,19 +297,10 @@ impl StackState {
     /// Returns `Some(entry_count)` if cursor is on a collection entry that is
     /// itself a collection.
     pub fn selected_collection_entry_count(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        let last = path.segments().last()?;
-        let PathSegment::CollectionEntry(cid, ei) = last else {
-            return None;
-        };
-        let cc = self.expansion.collection_chunks.get(&cid.0)?;
-        let entry = cc.find_entry(ei.0)?;
-        if let FieldValue::ObjectRef { entry_count, .. } = &entry.value {
-            *entry_count
-        } else {
-            None
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Entry => info.entry_count,
+            _ => None,
         }
     }
 
@@ -386,121 +316,38 @@ impl StackState {
     /// `CollectionEntry` with an expandable `ObjectRef`
     /// (excludes empty collections).
     pub fn selected_collection_entry_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        let last = path.segments().last()?;
-        let PathSegment::CollectionEntry(cid, ei) = last else {
-            return None;
-        };
-        let cc = self.expansion.collection_chunks.get(&cid.0)?;
-        let entry = cc.find_entry(ei.0)?;
-        match &entry.value {
-            FieldValue::ObjectRef {
-                entry_count: Some(0),
-                ..
-            } => None,
-            FieldValue::ObjectRef { id, .. } => Some(*id),
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Entry => Self::ref_id_of(&info),
             _ => None,
         }
     }
 
     /// Returns `(object_id, entry_count)` when on a collection-entry object field
     /// pointing to a collection.
+    ///
+    /// The row's last segment is a `Field`, so the walk emits a `Field` node
+    /// whose resolved `object_id`/`entry_count` answer this in one read. A
+    /// navigable cyclic field (`CursorNodeKind::Cyclic`) is not a fresh
+    /// collection ref, so it resolves to `None`.
     pub fn selected_collection_entry_obj_field_collection_info(&self) -> Option<(u64, u64)> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.coll_entry_obj_field_info(path, |f| {
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(ec),
-                ..
-            } = f.value
-                && id != 0
-                && ec > 0
-            {
-                Some((id, ec))
-            } else {
-                None
-            }
-        })
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Field => Self::collection_info_of(&info),
+            _ => None,
+        }
     }
 
     /// Returns the `ObjectRef` id when on a collection-entry object field.
-    pub fn selected_collection_entry_obj_field_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.coll_entry_obj_field_info(path, |f| {
-            if let FieldValue::ObjectRef { id, .. } = f.value {
-                // Detect cycle: field points to an ancestor object in this path.
-                if self.coll_entry_path_contains_object(path, id) {
-                    None
-                } else {
-                    Some(id)
-                }
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Returns true if `object_id` appears in any `CollectionEntry` or root Var
-    /// ancestor of `path`, indicating a cycle.
-    fn coll_entry_path_contains_object(&self, path: &NavigationPath, object_id: u64) -> bool {
-        let segs = path.segments();
-        // Check each CollectionEntry's entry object in the path.
-        for seg in segs.iter() {
-            if let PathSegment::CollectionEntry(cid, ei) = seg
-                && let Some(cc) = self.expansion.collection_chunks.get(&cid.0)
-                && let Some(entry) = cc.find_entry(ei.0)
-                && let FieldValue::ObjectRef { id: eid, .. } = entry.value
-                && eid == object_id
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Resolves field info for `At(path)` where the path goes through a
-    /// `CollectionEntry` and then `Field` segments.
     ///
-    /// Path layout: `[Frame, Var, ...fields..., CollectionEntry(cid, ei), ...obj_fields...]`
-    fn coll_entry_obj_field_info<T>(
-        &self,
-        path: &NavigationPath,
-        extract: impl Fn(&FieldInfo) -> Option<T>,
-    ) -> Option<T> {
-        let segs = path.segments();
-        let entry_pos = segs
-            .iter()
-            .rposition(|s| matches!(s, PathSegment::CollectionEntry(_, _)))?;
-        let PathSegment::CollectionEntry(cid, ei) = &segs[entry_pos] else {
-            return None;
-        };
-        let cc = self.expansion.collection_chunks.get(&cid.0)?;
-        let entry = cc.find_entry(ei.0)?;
-        let FieldValue::ObjectRef { id: entry_root, .. } = &entry.value else {
-            return None;
-        };
-
-        let obj_segs = &segs[entry_pos + 1..];
-        if obj_segs.is_empty() {
-            return None;
+    /// A navigable cyclic field (`CursorNodeKind::Cyclic`) points back to an
+    /// ancestor and is not a fresh expandable ref, so it resolves to `None`.
+    pub fn selected_collection_entry_obj_field_ref_id(&self) -> Option<u64> {
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Field => Self::ref_id_of(&info),
+            _ => None,
         }
-        let parent_segs = &obj_segs[..obj_segs.len().saturating_sub(1)];
-        let parent_id = self
-            .resolve_field_chain(*entry_root, parent_segs)
-            .unwrap_or(*entry_root);
-        let last = obj_segs.last()?;
-        let PathSegment::Field(fi) = last else {
-            return None;
-        };
-        let fields = self.expansion.object_fields.get(&parent_id)?;
-        let field = fields.get(fi.0)?;
-        extract(field)
     }
 
     /// Returns the [`ChunkState`] for a specific chunk.

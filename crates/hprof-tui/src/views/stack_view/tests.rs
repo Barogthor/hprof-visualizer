@@ -44,6 +44,19 @@ fn make_var_object_ref(index: usize, object_id: u64) -> VariableInfo {
     }
 }
 
+/// A collection-typed local variable (`ObjectRef` carrying `entry_count`), used
+/// to build a walker-visible collection whose entry/field rows are emitted.
+fn make_collection_var(index: usize, object_id: u64, entry_count: u64) -> VariableInfo {
+    VariableInfo {
+        index,
+        value: VariableValue::ObjectRef {
+            id: object_id,
+            class_name: "Object[]".to_string(),
+            entry_count: Some(entry_count),
+        },
+    }
+}
+
 // --- Helper constructors for RenderCursor ---
 
 fn rc_frame(frame_id: u64) -> RenderCursor {
@@ -2516,10 +2529,16 @@ mod collection_tests {
 
     #[test]
     fn selected_collection_entry_count_returns_some_for_nested_array_entry() {
+        // setup rebuilt to a walker-visible tree (Option A, L4 Task 5.2) — the old
+        // detached-cursor state is unreachable in production.
         let coll_id = 0xC011u64;
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
-        state.toggle_expand(10, vec![make_var_object_ref(0, 0xA00)]);
+        state.toggle_expand(10, vec![make_collection_var(0, coll_id, 1)]);
+        state.expansion.expansion_phases.insert(
+            NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build(),
+            ExpansionPhase::Expanded,
+        );
         state.expansion.collection_chunks.insert(
             coll_id,
             CollectionChunks {
@@ -2542,17 +2561,23 @@ mod collection_tests {
                 chunk_pages: std::collections::HashMap::new(),
             },
         );
-        // cursor: var[0] of frame 10, no field path, collection entry 0
+        // cursor: entry 0 of the expanded collection var[0] (a walked row)
         state.set_cursor(rc_coll_entry(10, 0, &[], coll_id, 0));
         assert_eq!(state.selected_collection_entry_count(), Some(3));
     }
 
     #[test]
     fn selected_collection_entry_count_returns_none_when_entry_not_collection() {
+        // setup rebuilt to a walker-visible tree (Option A, L4 Task 5.2) — the old
+        // detached-cursor state is unreachable in production.
         let coll_id = 0xC012u64;
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
-        state.toggle_expand(10, vec![make_var_object_ref(0, 0xA00)]);
+        state.toggle_expand(10, vec![make_collection_var(0, coll_id, 1)]);
+        state.expansion.expansion_phases.insert(
+            NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build(),
+            ExpansionPhase::Expanded,
+        );
         state.expansion.collection_chunks.insert(
             coll_id,
             CollectionChunks {
@@ -2588,10 +2613,16 @@ mod collection_tests {
 
     #[test]
     fn selected_collection_entry_obj_field_collection_info_returns_some_for_array_field() {
+        // setup rebuilt to a walker-visible tree (Option A, L4 Task 5.2) — the old
+        // detached-cursor state is unreachable in production.
         let coll_id = 0xC100u64;
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
-        state.toggle_expand(10, vec![make_var_object_ref(0, 0xA00)]);
+        state.toggle_expand(10, vec![make_collection_var(0, coll_id, 1)]);
+        state.expansion.expansion_phases.insert(
+            NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build(),
+            ExpansionPhase::Expanded,
+        );
         state.expansion.collection_chunks.insert(
             coll_id,
             CollectionChunks {
@@ -2636,10 +2667,16 @@ mod collection_tests {
 
     #[test]
     fn selected_collection_entry_obj_field_collection_info_returns_none_without_entry_count() {
+        // setup rebuilt to a walker-visible tree (Option A, L4 Task 5.2) — the old
+        // detached-cursor state is unreachable in production.
         let coll_id = 0xC101u64;
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
-        state.toggle_expand(10, vec![make_var_object_ref(0, 0xA00)]);
+        state.toggle_expand(10, vec![make_collection_var(0, coll_id, 1)]);
+        state.expansion.expansion_phases.insert(
+            NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build(),
+            ExpansionPhase::Expanded,
+        );
         state.expansion.collection_chunks.insert(
             coll_id,
             CollectionChunks {
@@ -2910,9 +2947,11 @@ mod collection_tests {
 
     #[test]
     fn left_on_collection_entry_obj_field_with_open_collection_detects_collapse() {
+        // setup rebuilt to a walker-visible tree (Option A, L4 Task 5.2) — the old
+        // detached-cursor state is unreachable in production.
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
-        state.toggle_expand(10, vec![make_var_object_ref(0, 0xAB)]);
+        state.toggle_expand(10, vec![make_collection_var(0, 0xAA, 1)]);
         state.expansion.expansion_phases.insert(
             NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build(),
             ExpansionPhase::Expanded,
