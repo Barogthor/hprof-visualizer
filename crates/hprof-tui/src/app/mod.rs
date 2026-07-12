@@ -3,28 +3,29 @@
 //! `App` owns the navigation engine and all UI state. `run_tui` sets up
 //! the terminal and drives the 16ms event loop (60 fps target, NFR4).
 
+mod async_ops;
 pub(crate) mod cursor_command;
 mod spawner;
 mod spinner;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io,
-    sync::{
-        Arc,
-        mpsc::{self, Receiver},
-    },
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
+use async_ops::{AsyncOps, EXPANSION_LOADING_THRESHOLD, SNAPSHOT_CHUNK_PAGE_LIMIT};
+#[cfg(test)]
+use async_ops::{PendingExpansion, PendingPage};
 use crossterm::event::{self, Event, KeyEventKind};
-use hprof_engine::{CollectionPage, FieldInfo, FieldValue, NavigationEngine, VariableValue};
+use hprof_engine::{FieldValue, NavigationEngine, VariableValue};
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Layout},
 };
-use spawner::{JobHandle, JobPriority, TaskSpawner, ThreadPoolSpawner};
+use spawner::{JobPriority, TaskSpawner, ThreadPoolSpawner};
 use spinner::Spinner;
 pub use spinner::SpinnerState;
 
@@ -51,10 +52,6 @@ use crate::{
 #[cfg(test)]
 use crate::views::stack_view::{CollectionId, EntryIdx, FieldIdx, StaticFieldIdx, VarIdx};
 
-/// Delay before showing the loading spinner for expansions/page loads.
-/// Operations completing before this threshold show no spinner.
-const EXPANSION_LOADING_THRESHOLD: Duration = Duration::from_millis(200);
-
 /// How long a transient status message (e.g. "Terminal too narrow")
 /// outranks the latest session warning on the status bar (TUI-13).
 const STATUS_TTL: Duration = Duration::from_secs(3);
@@ -64,41 +61,8 @@ const STATUS_TTL: Duration = Duration::from_secs(3);
 /// `get_stack_frames` engine call per key repeat while holding Up/Down.
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
 
-struct PendingExpansion {
-    rx: Receiver<Option<Vec<FieldInfo>>>,
-    object_id: u64,
-    #[allow(dead_code)]
-    path: NavigationPath,
-    pub(super) started: Instant,
-    loading_shown: bool,
-    /// Cancels the spawned job when this entry is dropped (removed from the
-    /// pending map on completion or teardown). Never read directly — its
-    /// effect is entirely through `Drop`.
-    #[allow(dead_code)]
-    handle: JobHandle,
-}
-
-struct PendingPage {
-    rx: Receiver<Option<CollectionPage>>,
-    pub(super) started: Instant,
-    loading_shown: bool,
-    /// Path of the collection node (set for offset-0 eager loads
-    /// so the node can be marked Loading after threshold).
-    parent_path: Option<NavigationPath>,
-    /// Cancels the spawned job when this entry is dropped. Never read
-    /// directly — its effect is entirely through `Drop`.
-    #[allow(dead_code)]
-    handle: JobHandle,
-    /// Priority the page was submitted at; the `poll_pages` fallback
-    /// resubmission inherits it (a batch retry must not jump its own batch).
-    priority: JobPriority,
-}
-
 /// Minimum terminal width to show the favorites panel.
 const MIN_WIDTH_FAVORITES_PANEL: u16 = 120;
-
-/// Maximum number of additional chunk pages loaded into a single pinned snapshot.
-const SNAPSHOT_CHUNK_PAGE_LIMIT: usize = 10;
 
 /// Which panel currently holds keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,14 +133,9 @@ pub struct App<E: NavigationEngine> {
     stack_state: Option<StackState>,
     /// Serial of the thread whose stack is in `stack_state`.
     stack_thread_serial: Option<u32>,
-    /// In-flight object expansion receivers keyed by `NavigationPath`.
-    pending_expansions: HashMap<NavigationPath, PendingExpansion>,
-    /// In-flight collection page load receivers keyed by
-    /// `(collection_id, chunk_offset)`.
-    pending_pages: HashMap<(u64, usize), PendingPage>,
-    /// In-flight collection page load receivers for pinned snapshots keyed by
-    /// `(pinned_item_idx, collection_id, chunk_offset)`.
-    pending_pinned_pages: HashMap<(usize, u64, usize), PendingPage>,
+    /// In-flight async job state: pending expansions, pending page loads
+    /// (both regular and pinned-snapshot), and the background-job spawner.
+    async_ops: AsyncOps,
     /// Warnings accumulated during the session (e.g. unresolved string backing arrays).
     warnings: WarningLog,
     /// Timestamp of the last periodic memory log emission.
@@ -207,8 +166,6 @@ pub struct App<E: NavigationEngine> {
     preview_dirty_since: Option<Instant>,
     /// Active keyboard layout mapping for configurable key bindings.
     keymap: Keymap,
-    /// Spawns background expansion/page jobs (pool in prod, manual in tests).
-    spawner: Arc<dyn TaskSpawner>,
 }
 
 impl<E: NavigationEngine> App<E> {
@@ -254,9 +211,7 @@ impl<E: NavigationEngine> App<E> {
             preview_stack_state,
             stack_state: None,
             stack_thread_serial: None,
-            pending_expansions: HashMap::new(),
-            pending_pages: HashMap::new(),
-            pending_pinned_pages: HashMap::new(),
+            async_ops: AsyncOps::new(spawner),
             warnings: WarningLog::default(),
             last_memory_log: Instant::now(),
             pinned: Vec::new(),
@@ -271,7 +226,6 @@ impl<E: NavigationEngine> App<E> {
             spinner: Spinner::new(),
             preview_dirty_since: None,
             keymap,
-            spawner,
         }
     }
 
@@ -300,8 +254,8 @@ impl<E: NavigationEngine> App<E> {
         }
         // Discard in-flight work from the previous thread to
         // prevent stale results from polluting the new state.
-        self.pending_expansions.clear();
-        self.pending_pages.clear();
+        self.async_ops.pending_expansions.clear();
+        self.async_ops.pending_pages.clear();
         let frames = self.engine.get_stack_frames(serial);
         let mut stack_state = StackState::new(frames);
         stack_state.set_visible_height(0);
@@ -908,7 +862,7 @@ impl<E: NavigationEngine> App<E> {
     fn toggle_pin(&mut self, item: PinnedItem) {
         if let Some(pos) = self.pinned.iter().position(|p| p.key == item.key) {
             self.pinned.remove(pos);
-            self.pending_pinned_pages.clear();
+            self.async_ops.pending_pinned_pages.clear();
         } else {
             self.pinned.push(item);
         }
@@ -1036,7 +990,7 @@ impl<E: NavigationEngine> App<E> {
                         return AppAction::Continue;
                     };
                     self.pinned.retain(|item| item.key != key);
-                    self.pending_pinned_pages.clear();
+                    self.async_ops.pending_pinned_pages.clear();
                     self.sync_favorites_selection();
                     self.recompute_pin_metadata();
                     if self.pinned.is_empty() {
@@ -1289,10 +1243,12 @@ impl<E: NavigationEngine> App<E> {
                     // is discarded (the node won't expand).
                     match nav.awaited {
                         AwaitedResource::ObjectExpansion(oid) => {
-                            self.pending_expansions.retain(|_, pe| pe.object_id != oid);
+                            self.async_ops
+                                .pending_expansions
+                                .retain(|_, pe| pe.object_id != oid);
                         }
                         AwaitedResource::CollectionPage(cid) => {
-                            self.pending_pages.retain(|&(id, _), _| id != cid);
+                            self.async_ops.pending_pages.retain(|&(id, _), _| id != cid);
                         }
                         AwaitedResource::Continue => {}
                     }
@@ -1314,16 +1270,18 @@ impl<E: NavigationEngine> App<E> {
                         _ => return None,
                     };
                     let oid = s.selected_loading_object_id();
-                    let pending = self.pending_expansions.contains_key(&path)
+                    let pending = self.async_ops.pending_expansions.contains_key(&path)
                         || oid.is_some_and(|id| {
-                            self.pending_expansions
+                            self.async_ops
+                                .pending_expansions
                                 .values()
                                 .any(|pe| pe.object_id == id)
                         });
                     pending.then_some((path, oid))
                 });
                 if let Some((path, oid)) = cancel {
-                    self.pending_expansions
+                    self.async_ops
+                        .pending_expansions
                         .retain(|p, pe| p != &path && oid != Some(pe.object_id));
                     if let Some(s) = &mut self.stack_state {
                         s.cancel_expansion(&path);
@@ -1443,6 +1401,7 @@ impl<E: NavigationEngine> App<E> {
                             .unwrap_or_default();
                         let mut seen_oids = HashSet::new();
                         let pending_oids: HashSet<u64> = self
+                            .async_ops
                             .pending_expansions
                             .values()
                             .map(|pe| pe.object_id)
@@ -1506,115 +1465,6 @@ impl<E: NavigationEngine> App<E> {
         AppAction::Continue
     }
 
-    /// Spawns a worker thread to expand `object_id` and registers a receiver.
-    ///
-    /// If the same path is already pending, this is a no-op. Keyed by path
-    /// so the same object can be expanded at different paths concurrently.
-    fn start_object_expansion(
-        &mut self,
-        object_id: u64,
-        path: NavigationPath,
-        priority: JobPriority,
-    ) where
-        E: Send + Sync + 'static,
-    {
-        if self.pending_expansions.contains_key(&path) {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        let engine = Arc::clone(&self.engine);
-        let handle = self.spawner.spawn(
-            Box::new(move || {
-                let _ = tx.send(engine.expand_object(object_id));
-            }),
-            priority,
-        );
-        self.pending_expansions.insert(
-            path.clone(),
-            PendingExpansion {
-                rx,
-                object_id,
-                path,
-                started: Instant::now(),
-                loading_shown: false,
-                handle,
-            },
-        );
-    }
-
-    /// Spawns a worker to load a collection page.
-    ///
-    /// If the `(collection_id, offset)` key is already
-    /// pending, this is a no-op. The loading indicator is
-    /// deferred until [`EXPANSION_LOADING_THRESHOLD`] elapses.
-    fn start_collection_page_load(
-        &mut self,
-        collection_id: u64,
-        offset: usize,
-        limit: usize,
-        parent_path: Option<NavigationPath>,
-        priority: JobPriority,
-    ) where
-        E: Send + Sync + 'static,
-    {
-        let key = (collection_id, offset);
-        if self.pending_pages.contains_key(&key) {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        let engine = Arc::clone(&self.engine);
-        let handle = self.spawner.spawn(
-            Box::new(move || {
-                let _ = tx.send(engine.get_page(collection_id, offset, limit));
-            }),
-            priority,
-        );
-        self.pending_pages.insert(
-            key,
-            PendingPage {
-                rx,
-                started: Instant::now(),
-                loading_shown: false,
-                parent_path,
-                handle,
-                priority,
-            },
-        );
-    }
-
-    /// Begins an async expansion of collection `cid` (`entry_count` entries)
-    /// rooted at `parent_path`: seeds the chunk map, marks the parent node
-    /// `Expanded`, enqueues page 0 (carrying `parent_path`), and spawns the
-    /// entry walker. Single source of truth for the three interactive/batch
-    /// collection-expand sites.
-    fn start_collection(
-        &mut self,
-        cid: u64,
-        entry_count: u64,
-        parent_path: NavigationPath,
-        priority: JobPriority,
-    ) where
-        E: Send + Sync + 'static,
-    {
-        let limit = (entry_count as usize).min(100);
-        let chunks = CollectionChunks {
-            total_count: entry_count,
-            eager_page: None,
-            chunk_pages: compute_chunk_ranges(entry_count)
-                .into_iter()
-                .map(|(o, _)| (o, ChunkState::Collapsed))
-                .collect(),
-        };
-        if let Some(s) = &mut self.stack_state {
-            s.expansion.insert_collection_chunk(cid, chunks);
-            s.expansion
-                .expansion_phases
-                .insert(parent_path.clone(), ExpansionPhase::Expanded);
-        }
-        self.start_collection_page_load(cid, 0, limit, Some(parent_path), priority);
-        self.engine.spawn_walker(cid);
-    }
-
     /// Performs a resolved [`NodeCommand`]. The only impure half of the
     /// classify → command_for → execute pipeline (engine calls, spawns,
     /// pending-map mutations).
@@ -1643,12 +1493,16 @@ impl<E: NavigationEngine> App<E> {
                 recursive,
             } => {
                 if recursive {
-                    self.pending_expansions.retain(|p, _| !p.starts_with(&path));
+                    self.async_ops
+                        .pending_expansions
+                        .retain(|p, _| !p.starts_with(&path));
                     if let Some(s) = &mut self.stack_state {
                         s.collapse_object_recursive(&path);
                     }
                 } else {
-                    self.pending_expansions.retain(|_, pe| pe.object_id != oid);
+                    self.async_ops
+                        .pending_expansions
+                        .retain(|_, pe| pe.object_id != oid);
                     if let Some(s) = &mut self.stack_state {
                         s.collapse_object(&path);
                     }
@@ -1667,7 +1521,7 @@ impl<E: NavigationEngine> App<E> {
                     s.expansion.remove_collection_chunk(cid);
                     s.expansion.collapse_at_path(&path);
                 }
-                self.pending_pages.retain(|&(id, _), _| id != cid);
+                self.async_ops.pending_pages.retain(|&(id, _), _| id != cid);
             }
             NodeCommand::LoadChunk { cid, offset, limit } => {
                 self.start_collection_page_load(cid, offset, limit, None, JobPriority::Interactive);
@@ -1704,7 +1558,7 @@ impl<E: NavigationEngine> App<E> {
         let mut done = Vec::new();
         let mut fallback: Vec<(u64, Option<NavigationPath>, JobPriority)> = Vec::new();
         let mut nav_resume_cid: Option<u64> = None;
-        for (&(cid, offset), pp) in self.pending_pages.iter_mut() {
+        for (&(cid, offset), pp) in self.async_ops.pending_pages.iter_mut() {
             match pp.rx.try_recv() {
                 Ok(Some(page)) => {
                     dbg_log!(
@@ -1802,7 +1656,7 @@ impl<E: NavigationEngine> App<E> {
             }
         }
         for key in done {
-            self.pending_pages.remove(&key);
+            self.async_ops.pending_pages.remove(&key);
         }
 
         // Resume pending navigation if the awaited collection page just loaded (1.6).
@@ -1836,7 +1690,9 @@ impl<E: NavigationEngine> App<E> {
         // this recompute today. Wired anyway: it is correct and future-proofs
         // TUI-21/L6.
         let mut pinned_dirty = false;
-        for (&(item_idx, collection_id, chunk_offset), pp) in self.pending_pinned_pages.iter_mut() {
+        for (&(item_idx, collection_id, chunk_offset), pp) in
+            self.async_ops.pending_pinned_pages.iter_mut()
+        {
             match pp.rx.try_recv() {
                 Ok(Some(page)) => {
                     if let Some(item) = self.pinned.get_mut(item_idx) {
@@ -1894,7 +1750,7 @@ impl<E: NavigationEngine> App<E> {
             }
         }
         for key in pinned_done {
-            self.pending_pinned_pages.remove(&key);
+            self.async_ops.pending_pinned_pages.remove(&key);
         }
         if pinned_dirty {
             self.recompute_pin_metadata();
@@ -1913,7 +1769,7 @@ impl<E: NavigationEngine> App<E> {
     {
         let mut done: Vec<NavigationPath> = Vec::new();
         let mut nav_resume_oid: Option<u64> = None;
-        for (path, pe) in self.pending_expansions.iter_mut() {
+        for (path, pe) in self.async_ops.pending_expansions.iter_mut() {
             let object_id = pe.object_id;
             match pe.rx.try_recv() {
                 Ok(Some(fields)) => {
@@ -1991,7 +1847,7 @@ impl<E: NavigationEngine> App<E> {
             }
         }
         for path in &done {
-            self.pending_expansions.remove(path);
+            self.async_ops.pending_expansions.remove(path);
         }
 
         // Resume navigation after expansion completed (1.7).
@@ -2005,23 +1861,6 @@ impl<E: NavigationEngine> App<E> {
                 self.resume_pending_navigation(pending);
             }
         }
-    }
-
-    /// Returns `true` if any pending operation has crossed the
-    /// loading threshold (`loading_shown == true`).
-    ///
-    /// Scans all three pending HashMaps. With at most ~100 concurrent
-    /// operations the O(n) scan is < 0.01ms. If Epic 11.3 introduces
-    /// concurrency beyond ~1000 entries, replace with an `AtomicUsize`
-    /// counter incremented when `loading_shown` is first set and
-    /// decremented when the pending entry is removed.
-    fn has_loading_shown_pending(&self) -> bool {
-        self.pending_expansions.values().any(|pe| pe.loading_shown)
-            || self.pending_pages.values().any(|pp| pp.loading_shown)
-            || self
-                .pending_pinned_pages
-                .values()
-                .any(|pp| pp.loading_shown)
     }
 
     /// Returns walker progress for the first active

@@ -491,8 +491,8 @@ fn drain(app: &mut App<StubEngine>, spawner: &ManualSpawner) {
         // after the polls — `recompute` is the sole writer of `spinner.state`.
         app.update_spinner_state();
         if spawner.queued_len() == 0
-            && app.pending_pages.is_empty()
-            && app.pending_expansions.is_empty()
+            && app.async_ops.pending_pages.is_empty()
+            && app.async_ops.pending_expansions.is_empty()
             && !app
                 .pending_navigation
                 .as_ref()
@@ -550,14 +550,14 @@ fn manual_spawner_gates_object_expansion_until_released() {
     app.start_object_expansion(oid, path.clone(), JobPriority::Interactive);
     app.poll_expansions();
     assert!(
-        app.pending_expansions.contains_key(&path),
+        app.async_ops.pending_expansions.contains_key(&path),
         "expansion stays pending until the manual spawner releases it"
     );
 
     assert!(spawner.release_next(), "one job was queued");
     app.poll_expansions();
     assert!(
-        !app.pending_expansions.contains_key(&path),
+        !app.async_ops.pending_expansions.contains_key(&path),
         "expansion completes after release + poll"
     );
 }
@@ -953,12 +953,12 @@ mod stack_navigation {
         app.handle_input(InputEvent::BatchExpand); // expand frame
         assert!(app.stack_state.as_ref().unwrap().is_expanded(10));
         app.handle_input(InputEvent::Down); // cursor → Frame(10)/Var(0)
-        app.pending_expansions.clear(); // clear any from prior expand
+        app.async_ops.pending_expansions.clear(); // clear any from prior expand
 
         app.handle_input(InputEvent::BatchExpand); // expand ObjectRef
 
         assert!(
-            !app.pending_expansions.is_empty(),
+            !app.async_ops.pending_expansions.is_empty(),
             "c on a collapsed ObjectRef var should trigger pending expansion"
         );
     }
@@ -981,7 +981,10 @@ mod object_expansion {
         app.handle_input(InputEvent::Down); // → OnVar{0,0} (ObjectRef 42)
         app.handle_input(InputEvent::Enter); // start_object_expansion(42), loading indicator is NOT shown yet.
         assert!(
-            app.pending_expansions.values().any(|pe| pe.object_id == 42),
+            app.async_ops
+                .pending_expansions
+                .values()
+                .any(|pe| pe.object_id == 42),
             "pending expansion must be registered"
         );
         let p = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
@@ -1042,7 +1045,8 @@ mod object_expansion {
         app.handle_input(InputEvent::Down); // → OnObjectField{0,0,[1]} (field "child" = ObjectRef 999)
         app.handle_input(InputEvent::Enter); // start nested expansion of 999; loading not shown before threshold.
         assert!(
-            app.pending_expansions
+            app.async_ops
+                .pending_expansions
                 .values()
                 .any(|pe| pe.object_id == 999),
             "pending expansion for 999 must be registered"
@@ -1176,7 +1180,8 @@ mod object_expansion {
 
         app.handle_input(InputEvent::Enter); // expand static object ref 777
         assert!(
-            app.pending_expansions
+            app.async_ops
+                .pending_expansions
                 .values()
                 .any(|pe| pe.object_id == 777),
             "pending expansion for static object 777 must be registered"
@@ -1217,7 +1222,7 @@ mod object_expansion {
         // Inject a still-pending expansion to avoid races with fast worker completion.
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let exp_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             exp_path.clone(),
             PendingExpansion {
                 rx,
@@ -1272,7 +1277,7 @@ mod object_expansion {
         // arrive later.
         let (tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let exp_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             exp_path.clone(),
             PendingExpansion {
                 rx,
@@ -1308,7 +1313,8 @@ mod object_expansion {
         if let Some(s) = &mut app.stack_state {
             s.expansion.collapse_at_path(&exp_path);
         }
-        app.pending_expansions
+        app.async_ops
+            .pending_expansions
             .retain(|p, _| !p.starts_with(&exp_path));
         assert_eq!(
             app.stack_state
@@ -1362,7 +1368,7 @@ mod object_expansion {
         // simulating a fast in-flight request).
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let exp_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             exp_path.clone(),
             PendingExpansion {
                 rx,
@@ -1373,7 +1379,7 @@ mod object_expansion {
                 handle: JobHandle::detached(),
             },
         );
-        assert_eq!(app.pending_expansions.len(), 1);
+        assert_eq!(app.async_ops.pending_expansions.len(), 1);
 
         // Esc back to ThreadList.
         app.handle_input(InputEvent::Escape);
@@ -1386,7 +1392,7 @@ mod object_expansion {
 
         // Pending expansions from thread 1 must be cleared.
         assert!(
-            app.pending_expansions.is_empty(),
+            app.async_ops.pending_expansions.is_empty(),
             "switching threads must flush pending_expansions \
              from the previous thread"
         );
@@ -1404,7 +1410,7 @@ mod object_expansion {
         let oid = 42u64;
         let path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
         app.start_object_expansion(oid, path.clone(), JobPriority::Interactive);
-        assert!(app.pending_expansions.contains_key(&path));
+        assert!(app.async_ops.pending_expansions.contains_key(&path));
 
         // User escapes before the 200ms spinner threshold — the job is still
         // queued and the node is still RenderCursor::At (loading_shown == false).
@@ -1415,7 +1421,7 @@ mod object_expansion {
         app.poll_expansions();
 
         assert!(
-            !app.pending_expansions.contains_key(&path),
+            !app.async_ops.pending_expansions.contains_key(&path),
             "the pending entry is gone after Escape"
         );
         let expanded = app
@@ -1451,7 +1457,7 @@ mod object_expansion {
             .field(FieldIdx(1))
             .build();
         app.start_object_expansion(child_oid, child_path.clone(), JobPriority::Interactive);
-        assert!(app.pending_expansions.contains_key(&child_path));
+        assert!(app.async_ops.pending_expansions.contains_key(&child_path));
 
         // Cursor back on the parent, then recursively collapse it.
         app.handle_input(InputEvent::Up); // → field[0]
@@ -1459,7 +1465,7 @@ mod object_expansion {
         app.handle_input(InputEvent::Left); // recursive collapse of the parent
 
         assert!(
-            !app.pending_expansions.contains_key(&child_path),
+            !app.async_ops.pending_expansions.contains_key(&child_path),
             "collapsing an ancestor purges descendant in-flight expansions"
         );
 
@@ -1532,7 +1538,7 @@ mod object_expansion {
         spawner.release_next();
         app.poll_expansions();
         assert!(
-            !app.pending_expansions.contains_key(&path),
+            !app.async_ops.pending_expansions.contains_key(&path),
             "interactive expansion was served first"
         );
         assert_eq!(
@@ -1683,11 +1689,12 @@ mod collection_paging {
         // Should have pending_pages, not pending_expansions
         // for collection 888.
         assert!(
-            !app.pending_pages.is_empty(),
+            !app.async_ops.pending_pages.is_empty(),
             "collection load should be pending"
         );
         assert!(
-            !app.pending_expansions
+            !app.async_ops
+                .pending_expansions
                 .values()
                 .any(|pe| pe.object_id == 888),
             "should NOT use expand_object for collection"
@@ -1774,7 +1781,7 @@ mod collection_paging {
         // Enter on chunk → LoadChunk(888, 100, 100).
         app.handle_input(InputEvent::Enter);
         assert!(
-            app.pending_pages.contains_key(&(888, 100)),
+            app.async_ops.pending_pages.contains_key(&(888, 100)),
             "chunk load should be pending"
         );
         drain(&mut app, &spawner);
@@ -1807,7 +1814,7 @@ mod collection_paging {
             );
         }
         // Simulate threshold elapsed.
-        if let Some(pp) = app.pending_pages.get_mut(&(888, 100)) {
+        if let Some(pp) = app.async_ops.pending_pages.get_mut(&(888, 100)) {
             pp.started = Instant::now() - EXPANSION_LOADING_THRESHOLD - Duration::from_millis(10);
         }
         // Poll once — threshold triggers ChunkState::Loading.
@@ -1827,7 +1834,7 @@ mod collection_paging {
         // Manually inject a PendingPage with an unsent channel so try_recv()
         // returns Empty (no real thread spawned that would return immediately).
         let (_tx, rx) = mpsc::channel::<Option<CollectionPage>>();
-        app.pending_pages.insert(
+        app.async_ops.pending_pages.insert(
             (888, 0),
             PendingPage {
                 rx,
@@ -1840,7 +1847,11 @@ mod collection_paging {
         );
         // Before polling: loading_shown must be false.
         assert!(
-            !app.pending_pages.get(&(888, 0)).unwrap().loading_shown,
+            !app.async_ops
+                .pending_pages
+                .get(&(888, 0))
+                .unwrap()
+                .loading_shown,
             "before poll, loading_shown must be false"
         );
         // One poll — threshold exceeded → loading_shown set.
@@ -1848,7 +1859,11 @@ mod collection_paging {
         // ExpansionPhase, for the loading indicator.
         app.poll_pages();
         assert!(
-            app.pending_pages.get(&(888, 0)).unwrap().loading_shown,
+            app.async_ops
+                .pending_pages
+                .get(&(888, 0))
+                .unwrap()
+                .loading_shown,
             "after threshold, loading_shown must be true"
         );
     }
@@ -1907,7 +1922,11 @@ mod collection_paging {
             1,
             "exactly one walker spawned"
         );
-        let pending = app.pending_pages.get(&(888, 0)).expect("page 0 pending");
+        let pending = app
+            .async_ops
+            .pending_pages
+            .get(&(888, 0))
+            .expect("page 0 pending");
         assert_eq!(pending.parent_path.as_ref(), Some(&cursor_path));
     }
 
@@ -1989,11 +2008,12 @@ mod collection_paging {
         app.handle_input(InputEvent::Down); // → OnVar{0,0}
         app.handle_input(InputEvent::Enter); // must start collection paging, not expand_object
         assert!(
-            app.pending_pages.contains_key(&(888, 0)),
+            app.async_ops.pending_pages.contains_key(&(888, 0)),
             "prim array var with entry_count must trigger collection paging"
         );
         assert!(
-            !app.pending_expansions
+            !app.async_ops
+                .pending_expansions
                 .values()
                 .any(|pe| pe.object_id == 888),
             "prim array var must not call expand_object"
@@ -2186,7 +2206,8 @@ mod collection_paging {
         app.handle_input(InputEvent::Enter);
         // pending_expansions should contain ObjectRef id 700 (entry 0's value).
         assert!(
-            app.pending_expansions
+            app.async_ops
+                .pending_expansions
                 .values()
                 .any(|pe| pe.object_id == 700),
             "entering on ObjectRef entry should start expansion of id 700"
@@ -2237,11 +2258,12 @@ mod collection_paging {
 
         app.handle_input(InputEvent::Enter); // must StartCollection(888), not StartEntryObj(888)
         assert!(
-            app.pending_pages.contains_key(&(888, 0)),
+            app.async_ops.pending_pages.contains_key(&(888, 0)),
             "nested collection field must trigger collection paging"
         );
         assert!(
-            !app.pending_expansions
+            !app.async_ops
+                .pending_expansions
                 .values()
                 .any(|pe| pe.object_id == 888),
             "nested collection field must not call expand_object on collection id"
@@ -2281,11 +2303,12 @@ mod collection_paging {
 
         app.handle_input(InputEvent::Enter); // must StartCollection(888), not StartEntryObj(888)
         assert!(
-            app.pending_pages.contains_key(&(888, 0)),
+            app.async_ops.pending_pages.contains_key(&(888, 0)),
             "nested collection entry must trigger collection paging"
         );
         assert!(
-            !app.pending_expansions
+            !app.async_ops
+                .pending_expansions
                 .values()
                 .any(|pe| pe.object_id == 888),
             "nested collection entry must not call expand_object on collection id"
@@ -2317,11 +2340,12 @@ mod collection_paging {
         app.handle_input(InputEvent::Right); // must mirror Enter and StartCollection(888)
 
         assert!(
-            app.pending_pages.contains_key(&(888, 0)),
+            app.async_ops.pending_pages.contains_key(&(888, 0)),
             "Right on nested collection entry must trigger collection paging"
         );
         assert!(
-            !app.pending_expansions
+            !app.async_ops
+                .pending_expansions
                 .values()
                 .any(|pe| pe.object_id == 888),
             "Right on nested collection entry must not call expand_object on collection id"
@@ -2343,11 +2367,12 @@ mod collection_paging {
         app.handle_input(InputEvent::Right); // must mirror Enter and StartCollection(888)
 
         assert!(
-            app.pending_pages.contains_key(&(888, 0)),
+            app.async_ops.pending_pages.contains_key(&(888, 0)),
             "Right on collection-entry object field must trigger collection paging"
         );
         assert!(
-            !app.pending_expansions
+            !app.async_ops
+                .pending_expansions
                 .values()
                 .any(|pe| pe.object_id == 888),
             "Right on collection-entry object field must not call expand_object on collection id"
@@ -2421,11 +2446,11 @@ mod collection_paging {
         app.handle_input(InputEvent::Enter); // should be no-op
 
         assert!(
-            app.pending_expansions.is_empty(),
+            app.async_ops.pending_expansions.is_empty(),
             "Enter on Object[0] must not start object expansion"
         );
         assert!(
-            app.pending_pages.is_empty(),
+            app.async_ops.pending_pages.is_empty(),
             "Enter on Object[0] must not start collection page load"
         );
     }
@@ -2439,11 +2464,11 @@ mod collection_paging {
         app.handle_input(InputEvent::Right); // should be no-op
 
         assert!(
-            app.pending_expansions.is_empty(),
+            app.async_ops.pending_expansions.is_empty(),
             "Right on Object[0] must not start object expansion"
         );
         assert!(
-            app.pending_pages.is_empty(),
+            app.async_ops.pending_pages.is_empty(),
             "Right on Object[0] must not start collection page load"
         );
     }
@@ -2455,11 +2480,11 @@ mod collection_paging {
         app.handle_input(InputEvent::Enter); // should be no-op
 
         assert!(
-            app.pending_expansions.is_empty(),
+            app.async_ops.pending_expansions.is_empty(),
             "Enter on field Object[0] must not start expansion"
         );
         assert!(
-            app.pending_pages.is_empty(),
+            app.async_ops.pending_pages.is_empty(),
             "Enter on field Object[0] must not start page load"
         );
     }
@@ -2520,11 +2545,11 @@ mod collection_paging {
         app.handle_input(InputEvent::Enter); // should be no-op
 
         assert!(
-            app.pending_expansions.is_empty(),
+            app.async_ops.pending_expansions.is_empty(),
             "Enter on empty static collection must not start expansion"
         );
         assert!(
-            app.pending_pages.is_empty(),
+            app.async_ops.pending_pages.is_empty(),
             "Enter on empty static collection must not start page load"
         );
     }
@@ -2536,11 +2561,11 @@ mod collection_paging {
         app.handle_input(InputEvent::Right); // should be no-op
 
         assert!(
-            app.pending_expansions.is_empty(),
+            app.async_ops.pending_expansions.is_empty(),
             "Right on empty static collection must not start expansion"
         );
         assert!(
-            app.pending_pages.is_empty(),
+            app.async_ops.pending_pages.is_empty(),
             "Right on empty static collection must not start page load"
         );
     }
@@ -2587,11 +2612,11 @@ mod collection_paging {
         app.handle_input(InputEvent::Enter); // should be no-op
 
         assert!(
-            app.pending_expansions.is_empty(),
+            app.async_ops.pending_expansions.is_empty(),
             "Enter on empty collection entry must not start expansion"
         );
         assert!(
-            app.pending_pages.is_empty(),
+            app.async_ops.pending_pages.is_empty(),
             "Enter on empty collection entry must not start page load"
         );
     }
@@ -2603,11 +2628,11 @@ mod collection_paging {
         app.handle_input(InputEvent::Right); // should be no-op
 
         assert!(
-            app.pending_expansions.is_empty(),
+            app.async_ops.pending_expansions.is_empty(),
             "Right on empty collection entry must not start expansion"
         );
         assert!(
-            app.pending_pages.is_empty(),
+            app.async_ops.pending_pages.is_empty(),
             "Right on empty collection entry must not start page load"
         );
     }
@@ -2639,7 +2664,7 @@ mod collection_paging {
         // Inject a failed offset-0 page for the collection:
         let (tx, rx) = mpsc::channel::<Option<CollectionPage>>();
         tx.send(None).unwrap(); // Ok(None) → fallback path
-        app.pending_pages.insert(
+        app.async_ops.pending_pages.insert(
             (collection_cid, 0),
             PendingPage {
                 rx,
@@ -2656,11 +2681,13 @@ mod collection_paging {
         // Assert: fallback expansion keyed on the collection's own path,
         // never the moved cursor path.
         assert!(
-            app.pending_expansions.contains_key(&collection_path),
+            app.async_ops
+                .pending_expansions
+                .contains_key(&collection_path),
             "fallback must expand at the collection's parent_path"
         );
         assert!(
-            !app.pending_expansions.contains_key(&cursor_path),
+            !app.async_ops.pending_expansions.contains_key(&cursor_path),
             "fallback must NOT graft onto the moved cursor path"
         );
     }
@@ -2902,7 +2929,7 @@ mod loading_and_warnings {
         let (tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         drop(tx); // disconnect
         let exp_path = NavigationPathBuilder::new(FrameId(100), VarIdx(0)).build();
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             exp_path.clone(),
             PendingExpansion {
                 rx,
@@ -2952,7 +2979,7 @@ mod loading_and_warnings {
         // Manually insert a PendingExpansion with an unsent channel and past started time.
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let exp_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             exp_path.clone(),
             PendingExpansion {
                 rx,
@@ -2966,7 +2993,7 @@ mod loading_and_warnings {
         // Poll once — threshold exceeded, loading_shown transitions to true.
         app.poll_expansions();
         // Verify loading_shown was set.
-        let pe = app.pending_expansions.get(&exp_path).unwrap();
+        let pe = app.async_ops.pending_expansions.get(&exp_path).unwrap();
         assert!(
             pe.loading_shown,
             "loading_shown must be set after threshold"
@@ -3565,7 +3592,7 @@ mod favorites {
             has_more: false,
         }))
         .unwrap();
-        app.pending_pinned_pages.insert(
+        app.async_ops.pending_pinned_pages.insert(
             (0, collection_id, new_offset),
             PendingPage {
                 rx,
@@ -3669,7 +3696,7 @@ mod favorites {
             "unloaded chunk sentinels must be hidden in snapshot mode"
         );
         assert!(
-            app.pending_pinned_pages.is_empty(),
+            app.async_ops.pending_pinned_pages.is_empty(),
             "no prefetch should occur in snapshot mode"
         );
     }
@@ -4845,7 +4872,7 @@ mod spinner_state_tests {
         let mut app = App::new(engine, "t.hprof".into(), Keymap::default());
         let (tx, rx) = mpsc::channel();
         let path = NavigationPathBuilder::frame_only(FrameId(0));
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             path.clone(),
             PendingExpansion {
                 rx,
@@ -4861,7 +4888,7 @@ mod spinner_state_tests {
         app.poll_expansions();
         // Expansion removed, loading_shown was never set.
         assert!(
-            app.pending_expansions.is_empty(),
+            app.async_ops.pending_expansions.is_empty(),
             "expansion must be consumed"
         );
     }
@@ -4872,7 +4899,7 @@ mod spinner_state_tests {
         let mut app = App::new(engine, "t.hprof".into(), Keymap::default());
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path = NavigationPathBuilder::frame_only(FrameId(0));
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             path.clone(),
             PendingExpansion {
                 rx,
@@ -4884,7 +4911,7 @@ mod spinner_state_tests {
             },
         );
         app.poll_expansions();
-        let pe = app.pending_expansions.get(&path).unwrap();
+        let pe = app.async_ops.pending_expansions.get(&path).unwrap();
         assert!(
             pe.loading_shown,
             "loading_shown must be true after threshold"
@@ -4900,7 +4927,7 @@ mod spinner_state_tests {
 
         let (tx1, rx1) = mpsc::channel();
         let path1 = NavigationPathBuilder::frame_only(FrameId(0));
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             path1.clone(),
             PendingExpansion {
                 rx: rx1,
@@ -4914,7 +4941,7 @@ mod spinner_state_tests {
 
         let (_tx2, rx2) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path2 = NavigationPathBuilder::new(FrameId(0), VarIdx(0)).build();
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             path2.clone(),
             PendingExpansion {
                 rx: rx2,
@@ -4973,7 +5000,7 @@ mod spinner_state_tests {
         // Simulate a pending expansion with loading_shown.
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path = NavigationPathBuilder::frame_only(FrameId(0));
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             path.clone(),
             PendingExpansion {
                 rx,
@@ -5066,7 +5093,7 @@ mod spinner_state_tests {
         // Awaited expansion (oid=42) — will be removed on Escape.
         let (_tx1, rx1) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path1 = NavigationPathBuilder::frame_only(FrameId(0));
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             path1.clone(),
             PendingExpansion {
                 rx: rx1,
@@ -5082,7 +5109,10 @@ mod spinner_state_tests {
 
         assert!(app.pending_navigation.is_none());
         assert!(
-            !app.pending_expansions.values().any(|pe| pe.object_id == 42),
+            !app.async_ops
+                .pending_expansions
+                .values()
+                .any(|pe| pe.object_id == 42),
             "awaited expansion must be removed on cancel"
         );
         // No other pending ops → Idle.
@@ -5107,7 +5137,7 @@ mod spinner_state_tests {
         // Awaited expansion (removed on Escape).
         let (_tx1, rx1) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path1 = NavigationPathBuilder::frame_only(FrameId(0));
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             path1.clone(),
             PendingExpansion {
                 rx: rx1,
@@ -5122,7 +5152,7 @@ mod spinner_state_tests {
         // Unrelated expansion (oid=99) — survives Escape.
         let (_tx2, rx2) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path2 = NavigationPathBuilder::new(FrameId(0), VarIdx(0)).build();
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             path2.clone(),
             PendingExpansion {
                 rx: rx2,
@@ -5138,11 +5168,17 @@ mod spinner_state_tests {
 
         assert!(app.pending_navigation.is_none());
         assert!(
-            !app.pending_expansions.values().any(|pe| pe.object_id == 42),
+            !app.async_ops
+                .pending_expansions
+                .values()
+                .any(|pe| pe.object_id == 42),
             "awaited expansion must be removed"
         );
         assert!(
-            app.pending_expansions.values().any(|pe| pe.object_id == 99),
+            app.async_ops
+                .pending_expansions
+                .values()
+                .any(|pe| pe.object_id == 99),
             "unrelated expansion must survive"
         );
         // Escape clears instantly; the same tick's recompute (run_loop step 4)
@@ -5212,7 +5248,7 @@ mod spinner_state_tests {
         let mut app = App::new(engine, "t.hprof".into(), Keymap::default());
         let (tx, rx) = mpsc::channel();
         let path = NavigationPathBuilder::frame_only(FrameId(0));
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             path.clone(),
             PendingExpansion {
                 rx,
@@ -5227,12 +5263,16 @@ mod spinner_state_tests {
         tx.send(Some(vec![])).unwrap();
         // Before poll, loading_shown is false.
         assert!(
-            !app.pending_expansions.get(&path).unwrap().loading_shown,
+            !app.async_ops
+                .pending_expansions
+                .get(&path)
+                .unwrap()
+                .loading_shown,
             "loading_shown must start false"
         );
         app.poll_expansions();
         // After poll, expansion is removed (resolved).
-        assert!(app.pending_expansions.is_empty());
+        assert!(app.async_ops.pending_expansions.is_empty());
     }
 
     // --- Task 4.3 + 4.4: minimum display time ---
@@ -5249,7 +5289,7 @@ mod spinner_state_tests {
         // Add a pending expansion that has loading_shown.
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path = NavigationPathBuilder::frame_only(FrameId(0));
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             path.clone(),
             PendingExpansion {
                 rx,
@@ -5267,7 +5307,7 @@ mod spinner_state_tests {
         assert!(app.spinner.loading_until.is_some());
 
         // Now remove the pending expansion (operation completed).
-        app.pending_expansions.clear();
+        app.async_ops.pending_expansions.clear();
 
         // Update again — timer not expired yet, spinner stays.
         app.update_spinner_state();
@@ -5355,7 +5395,7 @@ mod spinner_state_tests {
         // Start in Resolving state with timer armed.
         let (_tx, rx) = mpsc::channel::<Option<Vec<FieldInfo>>>();
         let path = NavigationPathBuilder::frame_only(FrameId(0));
-        app.pending_expansions.insert(
+        app.async_ops.pending_expansions.insert(
             path.clone(),
             PendingExpansion {
                 rx,
