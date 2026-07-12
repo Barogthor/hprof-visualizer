@@ -821,7 +821,7 @@ impl<E: NavigationEngine> App<E> {
                 chunk_pages: std::collections::HashMap::new(),
             };
             if let Some(s) = &mut self.stack_state {
-                s.expansion.collection_chunks.insert(collection_id, chunks);
+                s.expansion.insert_collection_chunk(collection_id, chunks);
             }
             self.start_collection_page_load(collection_id, 0, 100, None, JobPriority::Interactive);
             self.engine.spawn_walker(collection_id);
@@ -1635,7 +1635,7 @@ impl<E: NavigationEngine> App<E> {
                 .collect(),
         };
         if let Some(s) = &mut self.stack_state {
-            s.expansion.collection_chunks.insert(cid, chunks);
+            s.expansion.insert_collection_chunk(cid, chunks);
             s.expansion
                 .expansion_phases
                 .insert(parent_path.clone(), ExpansionPhase::Expanded);
@@ -1693,7 +1693,7 @@ impl<E: NavigationEngine> App<E> {
             NodeCommand::CollapseCollection { cid, path } => {
                 self.engine.cancel_walker(cid);
                 if let Some(s) = &mut self.stack_state {
-                    s.expansion.collection_chunks.remove(&cid);
+                    s.expansion.remove_collection_chunk(cid);
                     s.expansion.collapse_at_path(&path);
                 }
                 self.pending_pages.retain(|&(id, _), _| id != cid);
@@ -1782,7 +1782,7 @@ impl<E: NavigationEngine> App<E> {
                 Ok(None) => {
                     dbg_log!("poll_pages: 0x{:X}+{} → None (fallback)", cid, offset);
                     if let Some(s) = &mut self.stack_state {
-                        s.expansion.collection_chunks.remove(&cid);
+                        s.expansion.remove_collection_chunk(cid);
                         if offset == 0 {
                             s.collapse_object_by_id(cid);
                         }
@@ -1823,7 +1823,7 @@ impl<E: NavigationEngine> App<E> {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if let Some(s) = &mut self.stack_state {
-                        s.expansion.collection_chunks.remove(&cid);
+                        s.expansion.remove_collection_chunk(cid);
                         if offset == 0 {
                             s.collapse_object_by_id(cid);
                         }

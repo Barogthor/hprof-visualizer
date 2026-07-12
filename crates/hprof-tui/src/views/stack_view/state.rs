@@ -1,5 +1,6 @@
 //! [`StackState`] — mutable state for the stack frame panel.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use hprof_engine::{FieldInfo, FieldValue, FrameInfo, VariableInfo, VariableValue};
@@ -19,7 +20,7 @@ use super::types::{
 };
 use crate::views::tree_render::TreeRoot;
 use crate::views::tree_walk::{
-    CursorCollector, NodeKind, TreeData, TreeNode, TreeVisitor, WalkMode, walk_tree,
+    CursorNodeInfo, FlatCollector, NodeKind, TreeData, TreeNode, TreeVisitor, WalkMode, walk_tree,
 };
 
 /// Target for batch expansion via `c`.
@@ -42,6 +43,28 @@ pub struct StackState {
     pub(super) nav: CursorState<RenderCursor>,
     // === Expansion (delegated) ===
     pub(crate) expansion: ExpansionRegistry,
+    /// Bumped by frame-level mutations (`vars`/`expanded`) that change
+    /// `flat_items` but do not touch [`ExpansionRegistry`]. Combined with
+    /// `expansion.generation()` to key the `flat_items` memo.
+    frame_epoch: u64,
+    /// Memoized `flat_items` output plus the aligned [`CursorNodeInfo`] vector,
+    /// keyed on `(expansion.generation(), frame_epoch)`. `RefCell` because
+    /// `flat_items(&self)` must stay `&self`.
+    flat_cache: RefCell<Option<FlatCache>>,
+    /// Counts how many times the flat list was actually recomputed (cache
+    /// misses). Used only by the memoization tests.
+    #[cfg(test)]
+    walk_count: std::cell::Cell<u64>,
+}
+
+/// Cached flat list generation-keyed for staleness safety.
+struct FlatCache {
+    /// `(expansion.generation(), frame_epoch)` at the time of computation.
+    key: (u64, u64),
+    /// The memoized cursor list returned by `flat_items`.
+    cursors: Vec<RenderCursor>,
+    /// The aligned per-row node info (same length as `cursors`).
+    infos: Vec<CursorNodeInfo>,
 }
 
 impl StackState {
@@ -60,6 +83,10 @@ impl StackState {
             expanded: HashSet::new(),
             nav: CursorState::new(cursor),
             expansion: ExpansionRegistry::new(),
+            frame_epoch: 0,
+            flat_cache: RefCell::new(None),
+            #[cfg(test)]
+            walk_count: std::cell::Cell::new(0),
         };
         let flat = out.flat_items();
         out.nav.sync(&flat);
@@ -99,17 +126,17 @@ impl StackState {
 
     /// Returns the decoded object fields map.
     pub(crate) fn object_fields(&self) -> &HashMap<u64, Vec<FieldInfo>> {
-        &self.expansion.object_fields
+        self.expansion.object_fields.as_map()
     }
 
     /// Returns the decoded static fields map keyed by object id.
     pub(crate) fn object_static_fields(&self) -> &HashMap<u64, Vec<FieldInfo>> {
-        &self.expansion.object_static_fields
+        self.expansion.object_static_fields.as_map()
     }
 
     /// Returns the collection chunks map.
     pub(crate) fn collection_chunks_map(&self) -> &HashMap<u64, CollectionChunks> {
-        &self.expansion.collection_chunks
+        self.expansion.collection_chunks.as_map()
     }
 
     /// Sets the cursor to `new_cursor` and syncs the ratatui list state.
@@ -1005,6 +1032,10 @@ impl StackState {
 
     /// Loads vars for `frame_id` into internal cache and toggles expand/collapse.
     pub fn toggle_expand(&mut self, frame_id: u64, vars: Vec<VariableInfo>) {
+        // Both branches mutate `expanded`/`vars`, which feed `flat_items` but
+        // live outside `ExpansionRegistry`; bump the frame epoch so the memo is
+        // invalidated even when the registry generation is unchanged.
+        self.frame_epoch += 1;
         if self.expanded.contains(&frame_id) {
             self.expanded.remove(&frame_id);
             // Recursively collapse any expanded objects in this frame's
@@ -1233,6 +1264,8 @@ impl StackState {
 
     /// Re-expands a previously collapsed frame using cached vars.
     pub fn re_expand_frame(&mut self, frame_id: u64) {
+        // Mutates `expanded` (outside the registry); bump the frame epoch.
+        self.frame_epoch += 1;
         self.expanded.insert(frame_id);
         self.nav.sync(&self.flat_items());
     }
@@ -1480,31 +1513,82 @@ impl StackState {
 
     /// Flattened ordered list of cursors matching the rendered list items.
     ///
-    /// Runs the unified [`walk_tree`] over each expanded frame and maps every
-    /// visited node to one [`RenderCursor`] via [`CursorCollector`]. Collapsed
-    /// frames carry no subtree, so the bare `Frame` row is emitted directly by
-    /// visiting a collapsed frame node (the same division of labour the outer
-    /// loop used before the walker landed).
+    /// Memoized behind `(expansion.generation(), frame_epoch)`: the underlying
+    /// [`walk_tree`] runs at most once per distinct state, so the 2–3 walks a
+    /// single event used to trigger collapse to one. The returned vector is a
+    /// clone of the cached list — byte-identical to the un-memoized output.
     pub(crate) fn flat_items(&self) -> Vec<RenderCursor> {
+        self.ensure_flat_cache();
+        self.flat_cache
+            .borrow()
+            .as_ref()
+            .expect("cache populated by ensure_flat_cache")
+            .cursors
+            .clone()
+    }
+
+    /// The per-row [`CursorNodeInfo`] vector, index-aligned with [`flat_items`].
+    ///
+    /// Shares the single memoized walk with [`flat_items`]; Task 5.2 indexes it
+    /// to resolve `selected_*` in O(1).
+    #[allow(dead_code)]
+    pub(crate) fn flat_node_infos(&self) -> Vec<CursorNodeInfo> {
+        self.ensure_flat_cache();
+        self.flat_cache
+            .borrow()
+            .as_ref()
+            .expect("cache populated by ensure_flat_cache")
+            .infos
+            .clone()
+    }
+
+    /// The current memo key: the summed registry generation and the frame epoch.
+    fn flat_cache_key(&self) -> (u64, u64) {
+        (self.expansion.generation(), self.frame_epoch)
+    }
+
+    /// Recomputes the memoized flat list + node-info vector when the generation
+    /// key has changed since the last computation; otherwise a no-op.
+    fn ensure_flat_cache(&self) {
+        let key = self.flat_cache_key();
+        if self.flat_cache.borrow().as_ref().map(|c| c.key) == Some(key) {
+            return;
+        }
+        let (cursors, infos) = self.compute_flat();
+        #[cfg(test)]
+        self.walk_count.set(self.walk_count.get() + 1);
+        *self.flat_cache.borrow_mut() = Some(FlatCache {
+            key,
+            cursors,
+            infos,
+        });
+    }
+
+    /// Runs the unified [`walk_tree`] over each expanded frame ONCE, mapping
+    /// every visited node to both a [`RenderCursor`] and an aligned
+    /// [`CursorNodeInfo`] via [`FlatCollector`]. Collapsed frames carry no
+    /// subtree, so the bare `Frame` row is emitted by visiting a collapsed frame
+    /// node directly.
+    fn compute_flat(&self) -> (Vec<RenderCursor>, Vec<CursorNodeInfo>) {
         // The cursor consumer never reads `object_phases`, and Live mode
         // resolves phases from `expansion_phases`; an empty map keeps the
         // output identical while satisfying `TreeData`.
         let object_phases = HashMap::new();
         let data = TreeData {
-            object_fields: &self.expansion.object_fields,
-            object_static_fields: &self.expansion.object_static_fields,
-            collection_chunks: &self.expansion.collection_chunks,
-            object_errors: &self.expansion.object_errors,
+            object_fields: self.expansion.object_fields.as_map(),
+            object_static_fields: self.expansion.object_static_fields.as_map(),
+            collection_chunks: self.expansion.collection_chunks.as_map(),
+            object_errors: self.expansion.object_errors.as_map(),
             object_phases: &object_phases,
         };
-        let mut collector = CursorCollector::new();
+        let mut collector = FlatCollector::new();
         for frame in &self.frames {
             if self.expanded.contains(&frame.frame_id) {
                 let empty = vec![];
                 let vars = self.vars.get(&frame.frame_id).unwrap_or(&empty);
                 let mode = WalkMode::Live {
-                    expansion_phases: &self.expansion.expansion_phases,
-                    static_section_expanded: &self.expansion.static_section_expanded,
+                    expansion_phases: self.expansion.expansion_phases.as_map(),
+                    static_section_expanded: self.expansion.static_section_expanded.as_set(),
                 };
                 let root = TreeRoot::Frame {
                     vars,
@@ -1515,11 +1599,20 @@ impl StackState {
                 collector.visit(&collapsed_frame_node(frame.frame_id));
             }
         }
-        let mut out = collector.into_items();
-        if out.is_empty() {
-            out.push(RenderCursor::NoFrames);
+        let (mut cursors, mut infos) = collector.into_parts();
+        if cursors.is_empty() {
+            cursors.push(RenderCursor::NoFrames);
+            infos.push(CursorNodeInfo::no_frames());
         }
-        out
+        (cursors, infos)
+    }
+
+    /// Number of real flat-list recomputations (cache misses). Test-only oracle
+    /// for the memoization: two `flat_items` calls with no intervening mutation
+    /// must increment it by exactly one.
+    #[cfg(test)]
+    pub(crate) fn debug_walk_count(&self) -> u64 {
+        self.walk_count.get()
     }
 
     // === Rendering ===
@@ -1555,20 +1648,20 @@ impl StackState {
                         vars,
                         frame_id: frame.frame_id,
                     },
-                    &self.expansion.object_fields,
-                    &self.expansion.object_static_fields,
-                    &self.expansion.collection_chunks,
+                    self.expansion.object_fields.as_map(),
+                    self.expansion.object_static_fields.as_map(),
+                    self.expansion.collection_chunks.as_map(),
                     &derived_phases,
-                    &self.expansion.object_errors,
+                    self.expansion.object_errors.as_map(),
                     RenderOptions {
                         show_object_ids,
                         snapshot_mode: false,
                         show_hidden: false,
                     },
                     None,
-                    Some(&self.expansion.expansion_phases),
+                    Some(self.expansion.expansion_phases.as_map()),
                     None,
-                    Some(&self.expansion.static_section_expanded),
+                    Some(self.expansion.static_section_expanded.as_set()),
                 );
                 items.extend(tree_items);
             }
@@ -1596,5 +1689,102 @@ fn collapsed_frame_node<'a>(frame_id: u64) -> TreeNode<'a> {
         phase: ExpansionPhase::Collapsed,
         object_id: None,
         hidden: false,
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use super::*;
+    use crate::views::stack_view::VarIdx;
+    use hprof_engine::{FrameInfo, LineNumber, VariableInfo, VariableValue};
+
+    fn a_frame(frame_id: u64) -> FrameInfo {
+        FrameInfo {
+            frame_id,
+            method_name: format!("m{frame_id}"),
+            class_name: format!("C{frame_id}"),
+            source_file: format!("C{frame_id}.java"),
+            line: LineNumber::Line(1),
+            has_variables: true,
+        }
+    }
+
+    fn an_object_var(index: usize, object_id: u64) -> VariableInfo {
+        VariableInfo {
+            index,
+            value: VariableValue::ObjectRef {
+                id: object_id,
+                class_name: "Object".to_string(),
+                entry_count: None,
+            },
+        }
+    }
+
+    /// An expanded frame with one object-ref var — a non-trivial walk.
+    fn expanded_state() -> StackState {
+        let mut state = StackState::new(vec![a_frame(1)]);
+        state.toggle_expand(1, vec![an_object_var(0, 100)]);
+        state
+    }
+
+    #[test]
+    fn flat_items_walks_once_without_mutation() {
+        let mut state = expanded_state();
+        // Invalidate the cache warmed during setup so the pair below starts
+        // cold; the first call must walk, the second must hit the memo.
+        state.set_expansion_loading(&NavigationPathBuilder::new(FrameId(1), VarIdx(0)).build());
+        let n0 = state.debug_walk_count();
+        let _ = state.flat_items();
+        let _ = state.flat_items();
+        assert_eq!(
+            state.debug_walk_count() - n0,
+            1,
+            "memoized: exactly one walk across two mutation-free calls"
+        );
+    }
+
+    #[test]
+    fn cursor_move_does_not_rewalk() {
+        let mut state = expanded_state();
+        let _ = state.flat_items();
+        let after_first = state.debug_walk_count();
+        state.move_down();
+        state.move_up();
+        let _ = state.flat_items();
+        assert_eq!(
+            state.debug_walk_count(),
+            after_first,
+            "cursor-only moves must not bump the generation nor rewalk"
+        );
+    }
+
+    #[test]
+    fn registry_mutation_invalidates_memo() {
+        let mut state = expanded_state();
+        let _ = state.flat_items();
+        let before = state.debug_walk_count();
+        state.set_expansion_done_at_path(
+            &NavigationPathBuilder::new(FrameId(1), VarIdx(0)).build(),
+            100,
+            Vec::new(),
+        );
+        let _ = state.flat_items();
+        assert!(
+            state.debug_walk_count() > before,
+            "a registry mutation must invalidate the memo (fresh walk)"
+        );
+    }
+
+    #[test]
+    fn node_infos_align_with_flat_items() {
+        let state = expanded_state();
+        let cursors = state.flat_items();
+        let infos = state.flat_node_infos();
+        assert_eq!(
+            cursors.len(),
+            infos.len(),
+            "flat_items and node infos must be index-aligned (same length)"
+        );
+        assert!(!infos.is_empty());
     }
 }

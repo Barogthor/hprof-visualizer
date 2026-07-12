@@ -965,6 +965,9 @@ fn walk_collection_entry<'a>(
 mod cursor_collector;
 pub(crate) use cursor_collector::CursorCollector;
 
+mod node_info;
+pub(crate) use node_info::{CursorNodeInfo, FlatCollector};
+
 mod item_renderer;
 pub(crate) use item_renderer::ItemRenderer;
 
