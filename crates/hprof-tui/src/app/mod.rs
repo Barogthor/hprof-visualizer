@@ -11,13 +11,15 @@ mod spinner;
 use std::{
     collections::HashSet,
     io,
-    sync::{Arc, mpsc},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use async_ops::{AsyncOps, EXPANSION_LOADING_THRESHOLD};
+use async_ops::AsyncOps;
 #[cfg(test)]
-use async_ops::{PendingExpansion, PendingPage, SNAPSHOT_CHUNK_PAGE_LIMIT};
+use async_ops::{
+    EXPANSION_LOADING_THRESHOLD, PendingExpansion, PendingPage, SNAPSHOT_CHUNK_PAGE_LIMIT,
+};
 use crossterm::event::{self, Event, KeyEventKind};
 use hprof_engine::{FieldValue, NavigationEngine, VariableValue};
 use ratatui::{
@@ -28,6 +30,8 @@ use ratatui::{
 use spawner::{JobPriority, TaskSpawner, ThreadPoolSpawner};
 use spinner::Spinner;
 pub use spinner::SpinnerState;
+#[cfg(test)]
+use std::sync::mpsc;
 
 use cursor_command::{Intent, NodeCommand, classify_cursor, command_for};
 
@@ -1545,112 +1549,6 @@ impl<E: NavigationEngine> App<E> {
                 if let (Some(p), Some(s)) = (parent, self.stack_state.as_mut()) {
                     s.set_cursor(p);
                 }
-            }
-        }
-    }
-
-    /// Polls all in-flight expansion receivers and updates `StackState`.
-    ///
-    /// Completed or failed expansions are removed from `pending_expansions`.
-    /// The loading spinner is shown only after [`EXPANSION_LOADING_THRESHOLD`]
-    /// has elapsed. Resumes any pending navigation whose awaited object just
-    /// expanded (AC1, task 1.7).
-    pub fn poll_expansions(&mut self)
-    where
-        E: Send + Sync + 'static,
-    {
-        let mut done: Vec<NavigationPath> = Vec::new();
-        let mut nav_resume_oid: Option<u64> = None;
-        for (path, pe) in self.async_ops.pending_expansions.iter_mut() {
-            let object_id = pe.object_id;
-            match pe.rx.try_recv() {
-                Ok(Some(fields)) => {
-                    let class_id = self.engine.class_of_object(object_id);
-                    let static_fields = class_id
-                        .map(|cid| self.engine.get_static_fields(cid))
-                        .unwrap_or_default();
-                    #[cfg(feature = "dev-profiling")]
-                    match class_id {
-                        Some(cid) => dbg_log!(
-                            "poll_expansions(0x{:X}): class=0x{:X} fields={} statics={}",
-                            object_id,
-                            cid,
-                            fields.len(),
-                            static_fields.len()
-                        ),
-                        None => dbg_log!(
-                            "poll_expansions(0x{:X}): class=<none> fields={}",
-                            object_id,
-                            fields.len()
-                        ),
-                    }
-                    if let Some(s) = &mut self.stack_state {
-                        s.set_expansion_done_at_path(path, object_id, fields);
-                        s.set_static_fields(object_id, static_fields);
-                    }
-                    if self
-                        .pending_navigation
-                        .as_ref()
-                        .is_some_and(|p| p.awaited == AwaitedResource::ObjectExpansion(object_id))
-                    {
-                        nav_resume_oid = Some(object_id);
-                    }
-                    done.push(path.clone());
-                }
-                Ok(None) => {
-                    dbg_log!("expand_object(0x{:X}) → None", object_id);
-                    if let Some(s) = &mut self.stack_state {
-                        s.set_expansion_failed(path, object_id, "Failed to resolve object".into());
-                    }
-                    if self
-                        .pending_navigation
-                        .as_ref()
-                        .is_some_and(|p| p.awaited == AwaitedResource::ObjectExpansion(object_id))
-                    {
-                        self.pending_navigation = None;
-                        self.ui_status =
-                            Some("Failed to navigate — object not resolvable".to_string());
-                        self.ui_status_since = Some(Instant::now());
-                    }
-                    self.warnings
-                        .add(format!("Object 0x{object_id:X} could not be resolved"));
-                    done.push(path.clone());
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if !pe.loading_shown && pe.started.elapsed() >= EXPANSION_LOADING_THRESHOLD {
-                        if let Some(s) = &mut self.stack_state {
-                            s.set_expansion_loading(path);
-                        }
-                        pe.loading_shown = true;
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    if let Some(s) = &mut self.stack_state {
-                        s.set_expansion_failed(
-                            path,
-                            object_id,
-                            "Worker thread disconnected".into(),
-                        );
-                    }
-                    self.warnings
-                        .add(format!("Worker disconnected for object 0x{object_id:X}"));
-                    done.push(path.clone());
-                }
-            }
-        }
-        for path in &done {
-            self.async_ops.pending_expansions.remove(path);
-        }
-
-        // Resume navigation after expansion completed (1.7).
-        if let Some(oid) = nav_resume_oid {
-            let still_pending = self
-                .pending_navigation
-                .as_ref()
-                .is_some_and(|p| p.awaited == AwaitedResource::ObjectExpansion(oid));
-            if still_pending {
-                let pending = self.pending_navigation.take().unwrap();
-                self.resume_pending_navigation(pending);
             }
         }
     }

@@ -286,6 +286,104 @@ impl<E: NavigationEngine> App<E> {
         self.drain_pinned_pages();
     }
 
+    /// Polls all in-flight expansion receivers and updates `StackState`.
+    ///
+    /// Completed or failed expansions are removed from `pending_expansions`.
+    /// The loading spinner is shown only after [`EXPANSION_LOADING_THRESHOLD`]
+    /// has elapsed. Resumes any pending navigation whose awaited object just
+    /// expanded (AC1, task 1.7).
+    pub(super) fn poll_expansions(&mut self)
+    where
+        E: Send + Sync + 'static,
+    {
+        let (done, nav_resume_oid) = self.drain_pending_expansions();
+        for path in &done {
+            self.async_ops.pending_expansions.remove(path);
+        }
+
+        // Resume navigation after expansion completed (1.7).
+        if let Some(oid) = nav_resume_oid {
+            let still_pending = self
+                .pending_navigation
+                .as_ref()
+                .is_some_and(|p| p.awaited == AwaitedResource::ObjectExpansion(oid));
+            if still_pending {
+                let pending = self.pending_navigation.take().unwrap();
+                self.resume_pending_navigation(pending);
+            }
+        }
+    }
+
+    /// Polls every `pending_expansions` receiver once and reports the outcome.
+    ///
+    /// Returns the paths whose expansion finished (loaded, failed, or
+    /// disconnected) so the caller can remove them from `pending_expansions`
+    /// once this returns — they can't be removed here while the map is still
+    /// borrowed by the `iter_mut()` below — paired with the object id (if
+    /// any) whose completed expansion should resume a pending navigation.
+    fn drain_pending_expansions(&mut self) -> (Vec<NavigationPath>, Option<u64>) {
+        let mut done: Vec<NavigationPath> = Vec::new();
+        let mut nav_resume_oid: Option<u64> = None;
+        for (path, pe) in self.async_ops.pending_expansions.iter_mut() {
+            let object_id = pe.object_id;
+            match pe.rx.try_recv() {
+                Ok(Some(fields)) => {
+                    if let Some(oid) = apply_pending_expansion(
+                        self.engine.as_ref(),
+                        &mut self.stack_state,
+                        &self.pending_navigation,
+                        path,
+                        object_id,
+                        fields,
+                    ) {
+                        nav_resume_oid = Some(oid);
+                    }
+                    done.push(path.clone());
+                }
+                Ok(None) => {
+                    dbg_log!("expand_object(0x{:X}) → None", object_id);
+                    if let Some(s) = &mut self.stack_state {
+                        s.set_expansion_failed(path, object_id, "Failed to resolve object".into());
+                    }
+                    if self
+                        .pending_navigation
+                        .as_ref()
+                        .is_some_and(|p| p.awaited == AwaitedResource::ObjectExpansion(object_id))
+                    {
+                        self.pending_navigation = None;
+                        self.ui_status =
+                            Some("Failed to navigate — object not resolvable".to_string());
+                        self.ui_status_since = Some(Instant::now());
+                    }
+                    self.warnings
+                        .add(format!("Object 0x{object_id:X} could not be resolved"));
+                    done.push(path.clone());
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if !pe.loading_shown && pe.started.elapsed() >= EXPANSION_LOADING_THRESHOLD {
+                        if let Some(s) = &mut self.stack_state {
+                            s.set_expansion_loading(path);
+                        }
+                        pe.loading_shown = true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if let Some(s) = &mut self.stack_state {
+                        s.set_expansion_failed(
+                            path,
+                            object_id,
+                            "Worker thread disconnected".into(),
+                        );
+                    }
+                    self.warnings
+                        .add(format!("Worker disconnected for object 0x{object_id:X}"));
+                    done.push(path.clone());
+                }
+            }
+        }
+        (done, nav_resume_oid)
+    }
+
     /// Polls every `pending_pages` receiver once and reports the outcome.
     ///
     /// Does not mutate `pending_pages` itself — entries can't be removed
@@ -511,4 +609,53 @@ fn apply_pending_page(
         .as_ref()
         .is_some_and(|p| p.awaited == AwaitedResource::CollectionPage(collection_id));
     is_nav_cid.then_some(collection_id)
+}
+
+/// Applies a successfully-loaded object expansion to `stack_state`: writes
+/// the resolved fields and the owning class's static fields at `path`.
+///
+/// Returns `Some(object_id)` if a pending go-to-object navigation is
+/// waiting on this exact object, so the caller can resume it.
+///
+/// A free function rather than an `App` method: [`App::drain_pending_expansions`]
+/// calls this while `pe`/`path` are still borrowed from
+/// `self.async_ops.pending_expansions.iter_mut()`, so it takes the fields it
+/// needs (`engine`, `stack_state`, `pending_navigation`) directly instead of
+/// `&mut self` — a method call would require re-borrowing all of `self` and
+/// conflict with the still-live borrow.
+fn apply_pending_expansion<E: NavigationEngine>(
+    engine: &E,
+    stack_state: &mut Option<StackState>,
+    pending_navigation: &Option<PendingNavigation>,
+    path: &NavigationPath,
+    object_id: u64,
+    fields: Vec<FieldInfo>,
+) -> Option<u64> {
+    let class_id = engine.class_of_object(object_id);
+    let static_fields = class_id
+        .map(|cid| engine.get_static_fields(cid))
+        .unwrap_or_default();
+    #[cfg(feature = "dev-profiling")]
+    match class_id {
+        Some(cid) => dbg_log!(
+            "poll_expansions(0x{:X}): class=0x{:X} fields={} statics={}",
+            object_id,
+            cid,
+            fields.len(),
+            static_fields.len()
+        ),
+        None => dbg_log!(
+            "poll_expansions(0x{:X}): class=<none> fields={}",
+            object_id,
+            fields.len()
+        ),
+    }
+    if let Some(s) = stack_state {
+        s.set_expansion_done_at_path(path, object_id, fields);
+        s.set_static_fields(object_id, static_fields);
+    }
+    let is_nav_oid = pending_navigation
+        .as_ref()
+        .is_some_and(|p| p.awaited == AwaitedResource::ObjectExpansion(object_id));
+    is_nav_oid.then_some(object_id)
 }
