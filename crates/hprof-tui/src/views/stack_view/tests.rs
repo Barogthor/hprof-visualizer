@@ -5241,3 +5241,20 @@ fn build_items_is_memoized_until_the_tree_changes() {
         "a tree mutation must invalidate the memo"
     );
 }
+
+/// Pins `frame_epoch` as a required component of the memo key. The `expand`
+/// branch of `toggle_expand` only mutates `vars`/`expanded` — it performs no
+/// `ExpansionRegistry` retain, so `expansion.generation()` does not move; only
+/// `frame_epoch` does. If `frame_epoch` were dropped from the key, this warm
+/// cache would keep serving the pre-expand (collapsed) items.
+#[test]
+fn build_items_memo_is_invalidated_by_expand_alone() {
+    let mut state = StackState::new(vec![make_frame(1), make_frame(2)]);
+    let before = state.build_items_with_object_ids(false);
+    state.toggle_expand(1, vec![make_var(0, 0xAAA)]);
+    let after = state.build_items_with_object_ids(false);
+    assert!(
+        after.len() > before.len(),
+        "frame_epoch must invalidate the memo on the expand branch"
+    );
+}
