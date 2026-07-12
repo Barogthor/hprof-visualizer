@@ -503,8 +503,8 @@ impl<E: NavigationEngine> App<E> {
             let flat = s.flat_items();
             if flat.contains(&target) {
                 s.set_cursor(target);
-            } else if let Some(fb) = flat.into_iter().find(|c| matches!(c, RenderCursor::At(_))) {
-                s.set_cursor(fb);
+            } else if let Some(fb) = flat.iter().find(|c| matches!(c, RenderCursor::At(_))) {
+                s.set_cursor(fb.clone());
             }
             s.scroll_to_cursor();
         }

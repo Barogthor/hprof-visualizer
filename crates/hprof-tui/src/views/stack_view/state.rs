@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use hprof_engine::{FieldInfo, FieldValue, FrameInfo, VariableInfo, VariableValue};
 use ratatui::{
@@ -72,8 +73,9 @@ pub struct StackState {
 struct FlatCache {
     /// `(expansion.generation(), frame_epoch)` at the time of computation.
     key: (u64, u64),
-    /// The memoized cursor list returned by `flat_items`.
-    cursors: Vec<RenderCursor>,
+    /// The memoized cursor list returned by `flat_items`, shared by `Rc` so
+    /// repeat calls hand out a refcount bump instead of a deep clone (TUI-06).
+    cursors: Rc<[RenderCursor]>,
     /// The aligned per-row node info (same length as `cursors`).
     infos: Vec<CursorNodeInfo>,
 }
@@ -729,7 +731,7 @@ impl StackState {
         let anchor_len = anchor_segs.len();
         let flat = self.flat_items();
         let mut result = Vec::new();
-        for cursor in &flat {
+        for cursor in flat.iter() {
             let RenderCursor::At(path) = cursor else {
                 continue;
             };
@@ -1017,16 +1019,19 @@ impl StackState {
     ///
     /// Memoized behind `(expansion.generation(), frame_epoch)`: the underlying
     /// [`walk_tree`] runs at most once per distinct state, so the 2–3 walks a
-    /// single event used to trigger collapse to one. The returned vector is a
-    /// clone of the cached list — byte-identical to the un-memoized output.
-    pub(crate) fn flat_items(&self) -> Vec<RenderCursor> {
+    /// single event used to trigger collapse to one. The returned handle is a
+    /// shared `Rc` clone (refcount bump) of the cached list, not a per-row deep
+    /// clone of every `NavigationPath` (TUI-06).
+    pub(crate) fn flat_items(&self) -> Rc<[RenderCursor]> {
         self.ensure_flat_cache();
-        self.flat_cache
-            .borrow()
-            .as_ref()
-            .expect("cache populated by ensure_flat_cache")
-            .cursors
-            .clone()
+        Rc::clone(
+            &self
+                .flat_cache
+                .borrow()
+                .as_ref()
+                .expect("cache populated by ensure_flat_cache")
+                .cursors,
+        )
     }
 
     /// The per-row [`CursorNodeInfo`] vector, index-aligned with [`flat_items`].
@@ -1061,7 +1066,7 @@ impl StackState {
         self.walk_count.set(self.walk_count.get() + 1);
         *self.flat_cache.borrow_mut() = Some(FlatCache {
             key,
-            cursors,
+            cursors: cursors.into(),
             infos,
         });
     }

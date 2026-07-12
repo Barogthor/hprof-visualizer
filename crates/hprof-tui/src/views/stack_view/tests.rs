@@ -1142,6 +1142,19 @@ mod flat_items_tests {
             );
         }
     }
+
+    /// Two calls without an intervening mutation share the same buffer:
+    /// `flat_items` no longer deep-clones the list (L4 review, R3).
+    #[test]
+    fn flat_items_shares_the_cached_buffer() {
+        let state = StackState::new(vec![make_frame(1)]);
+        let a = state.flat_items();
+        let b = state.flat_items();
+        assert!(
+            std::rc::Rc::ptr_eq(&a, &b),
+            "without mutation, both calls must share the same Rc"
+        );
+    }
 }
 
 /// Task 1.4: deterministic adversarial-tree alignment matrix (TUI-04/05/18/19).
