@@ -73,8 +73,9 @@ pub(super) fn emit(warnings: Option<&RuntimeWarningLog>, warning: RuntimeWarning
 /// [`ChainStop::ReadFailed`](super::chain_walker::ChainStop::ReadFailed) the same
 /// as [`ChainStop::Ended`](super::chain_walker::ChainStop::Ended), so a truncated
 /// list caps and warns. This conflation is intentional: the warning is how a
-/// mid-chain read failure surfaces. Any stop that may leave the chain live (page
-/// full, cycle) leaves `declared` untouched.
+/// mid-chain read failure surfaces. A cycle is capped silently by the caller (a
+/// resume that re-enters it degrades and emits `DegradedCollection` instead), and
+/// any stop that may leave the chain live (page full) leaves `declared` untouched.
 pub(super) fn resolve_total_count(
     exhausted: bool,
     observed: u64,

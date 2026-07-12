@@ -2384,13 +2384,13 @@ mod truthful_pagination {
         assert!(!far.has_more, "a far-offset page must not re-open the loop");
     }
 
-    /// A cyclic bucket (`next` looping back to an earlier node) is corrupt
-    /// metadata, not exhaustion: `has_more` deliberately stays `true` and
-    /// nothing warns. L2/D3 will route this to
-    /// `RuntimeWarning::DegradedCollection`; until then this pins the residual
-    /// so the truncated-bucket fix does not silently change cyclic behaviour.
+    /// MAJ-2: a cyclic bucket (`next` looping back to an earlier node) is corrupt
+    /// metadata. `declared` is untrustworthy, so the observable acyclic prefix is
+    /// capped as the total and `has_more` reaches `false` — a `while has_more`
+    /// client loop must terminate, not spin forever on empty pages. The from-head
+    /// cycle caps silently; only a resume that re-enters it degrades and warns.
     #[test]
-    fn hash_map_cyclic_bucket_keeps_has_more_without_warning() {
+    fn hash_map_cyclic_bucket_caps_total_and_terminates() {
         let bytes = build_hash_map_two_node_bucket(10, 0x400);
         let hfile = hfile_from_bytes(&bytes);
         let log = RuntimeWarningLog::default();
@@ -2398,11 +2398,59 @@ mod truthful_pagination {
         let ctx = PaginationContext::new(0, 100, None).with_warnings(&log);
         let page = get_page(&hfile, 0x100, ctx).unwrap();
 
-        assert!(page.has_more, "a cycle is corrupt metadata, not exhaustion");
+        assert_eq!(page.entries.len(), 2, "two nodes precede the cycle");
+        assert_eq!(
+            page.total_count, 2,
+            "cyclic metadata caps total to observed"
+        );
+        assert!(
+            !page.has_more,
+            "a cycle must not keep a `while has_more` loop alive"
+        );
         assert!(
             log.snapshot().is_empty(),
-            "L2/D3 will warn on cycles; today the residual must stay silent"
+            "a from-head cycle caps silently; degrade warns on resume"
         );
+
+        let far = get_page(&hfile, 0x100, PaginationContext::new(100, 100, None)).unwrap();
+        assert!(!far.has_more, "a far-offset page must not re-open the loop");
+    }
+
+    /// MAJ-2: a LinkedList whose chain cycles back on itself, walked from the
+    /// head (no checkpoint). The from-head cycle does not degrade the collection,
+    /// but the total must still cap to the observed acyclic prefix so `has_more`
+    /// terminates the client loop. 15 declared nodes, node 12 → node 5: 13
+    /// distinct nodes are observable (0..=12).
+    #[test]
+    fn linked_list_from_head_cycle_caps_total_and_terminates() {
+        use super::skip_index_integration::build_linked_list_with_cycle;
+        let hfile = hfile_from_bytes(&build_linked_list_with_cycle(15, 12, 5));
+        let log = RuntimeWarningLog::default();
+
+        let page = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(0, 100, None).with_warnings(&log),
+        )
+        .unwrap();
+
+        assert_eq!(
+            page.entries.len(),
+            13,
+            "13 distinct nodes precede the cycle"
+        );
+        assert_eq!(page.total_count, 13, "cap declared 15 to the 13 observed");
+        assert!(
+            !page.has_more,
+            "a cycle must terminate a `while has_more` loop"
+        );
+        assert!(
+            log.snapshot().is_empty(),
+            "a from-head cycle caps silently; degrade warns on resume"
+        );
+
+        let far = get_page(&hfile, 0x100, PaginationContext::new(100, 100, None)).unwrap();
+        assert!(!far.has_more, "a far-offset page must not re-open the loop");
     }
 }
 

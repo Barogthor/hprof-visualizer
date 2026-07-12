@@ -353,13 +353,22 @@ fn finish_hash_map_page(
         si.mark_complete();
     }
     let observed = (checkpoint_base + slots.seen) as u64;
-    let total_reported = resolve_total_count(
-        exhausted,
-        observed,
-        walk.total,
-        walk.collection_id,
-        walk.warnings,
-    );
+    // A cyclic bucket (corrupt metadata) makes `declared` untrustworthy: cap the
+    // total to the observable entries so `has_more` reaches false and a
+    // `while has_more` client loop terminates (MAJ-2). `cycle_detected` never sets
+    // `exhausted`, so the map is not marked complete on a cycle. Stay silent — a
+    // resume that re-enters the cycle degrades and emits `DegradedCollection`.
+    let total_reported = if slots.cycle_detected {
+        observed.min(walk.total)
+    } else {
+        resolve_total_count(
+            exhausted,
+            observed,
+            walk.total,
+            walk.collection_id,
+            walk.warnings,
+        )
+    };
 
     preresolve_kv_page(accessor, &slots.entries, 0, walk.limit);
 

@@ -132,9 +132,18 @@ pub(super) fn extract_linked_list(
     if exhausted && let Some(si) = skip_index {
         si.mark_complete();
     }
-
     let observed = (checkpoint_index + seen) as u64;
-    let total_reported = resolve_total_count(exhausted, observed, total, collection_id, warnings);
+    // A from-head cycle (corrupt metadata that does not degrade — the resume
+    // guard above only fires for `checkpoint_index > 0`) makes `declared`
+    // untrustworthy. Cap the total to the observable acyclic prefix so `has_more`
+    // reaches false and a `while has_more` client loop terminates (MAJ-2). Stay
+    // silent: a later resume that re-enters the cycle degrades and emits
+    // `DegradedCollection` — the established signal for cyclic corruption.
+    let total_reported = if matches!(stop, ChainStop::CycleDetected) {
+        observed.min(total)
+    } else {
+        resolve_total_count(exhausted, observed, total, collection_id, warnings)
+    };
 
     let window_start = adjusted_offset.min(seen);
     preresolve_list_items(accessor, &items);
