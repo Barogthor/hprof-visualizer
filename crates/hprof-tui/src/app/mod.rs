@@ -5,13 +5,13 @@
 
 mod async_ops;
 pub(crate) mod cursor_command;
+mod input_stack;
 mod input_thread_list;
 mod pin_navigation;
 mod spawner;
 mod spinner;
 
 use std::{
-    collections::HashSet,
     io,
     sync::Arc,
     time::{Duration, Instant},
@@ -30,24 +30,20 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Layout},
 };
-use spawner::{JobPriority, TaskSpawner, ThreadPoolSpawner};
+use spawner::{TaskSpawner, ThreadPoolSpawner};
 use spinner::Spinner;
 pub use spinner::SpinnerState;
 #[cfg(test)]
 use std::sync::mpsc;
 
-use cursor_command::{Intent, NodeCommand, classify_cursor, command_for};
-
 use crate::{
-    favorites::{PinnedItem, snapshot_from_cursor},
+    favorites::PinnedItem,
     input::{self, InputEvent},
     keymap::Keymap,
     views::{
         favorites_panel::{FavoritesPanel, FavoritesPanelState, collect_row_metadata},
         help_bar::{self, HelpBar, HelpContext},
-        stack_view::{
-            ChunkState, ExpandTarget, PathSegment, RenderCursor, StackState, StackView, ThreadId,
-        },
+        stack_view::{StackState, StackView},
         status_bar::StatusBar,
         thread_list::{SearchableList, ThreadListState},
     },
@@ -60,8 +56,8 @@ use crate::favorites::PinnedSnapshot;
 use crate::input::InputMode;
 #[cfg(test)]
 use crate::views::stack_view::{
-    CollectionId, EntryIdx, ExpansionPhase, FieldIdx, FrameId, NavigationPathBuilder,
-    StaticFieldIdx, VarIdx, compute_chunk_ranges,
+    ChunkState, CollectionId, EntryIdx, ExpansionPhase, FieldIdx, FrameId, NavigationPathBuilder,
+    PathSegment, RenderCursor, StaticFieldIdx, ThreadId, VarIdx, compute_chunk_ranges,
 };
 
 /// How long a transient status message (e.g. "Terminal too narrow")
@@ -457,322 +453,6 @@ impl<E: NavigationEngine> App<E> {
     /// Returns whether the favorites panel is visible given the current state.
     fn favorites_visible(&self) -> bool {
         !self.pinned.is_empty() && self.last_area_width >= MIN_WIDTH_FAVORITES_PANEL
-    }
-
-    fn handle_stack_frames_input(&mut self, event: InputEvent) -> AppAction
-    where
-        E: Send + Sync + 'static,
-    {
-        match event {
-            InputEvent::Escape => {
-                // Priority: cancel any in-progress go-to-pin navigation (AC6).
-                if let Some(nav) = self.pending_navigation.take() {
-                    // Remove the awaited async op so its result
-                    // is discarded (the node won't expand).
-                    match nav.awaited {
-                        AwaitedResource::ObjectExpansion(oid) => {
-                            self.async_ops
-                                .pending_expansions
-                                .retain(|_, pe| pe.object_id != oid);
-                        }
-                        AwaitedResource::CollectionPage(cid) => {
-                            self.async_ops.pending_pages.retain(|&(id, _), _| id != cid);
-                        }
-                        AwaitedResource::Continue => {}
-                    }
-                    // Explicit cancellation: clear instantly rather than holding
-                    // the minimum-display timer (which would read as a stuck
-                    // spinner). The same tick's `update_spinner_state` restores
-                    // `Resolving` if unrelated loads are still pending.
-                    self.spinner.clear();
-                    return AppAction::Continue;
-                }
-                // Cancel any in-flight expansion of the node under the cursor,
-                // even sub-threshold (still `At`, no phase set yet). Dropping the
-                // pending entry cancels the job; consume the event so focus stays.
-                let cancel = self.stack_state.as_ref().and_then(|s| {
-                    let path = match s.cursor() {
-                        RenderCursor::At(p)
-                        | RenderCursor::LoadingNode(p)
-                        | RenderCursor::FailedNode(p) => p.clone(),
-                        _ => return None,
-                    };
-                    let oid = s.selected_loading_object_id();
-                    let pending = self.async_ops.pending_expansions.contains_key(&path)
-                        || oid.is_some_and(|id| {
-                            self.async_ops
-                                .pending_expansions
-                                .values()
-                                .any(|pe| pe.object_id == id)
-                        });
-                    pending.then_some((path, oid))
-                });
-                if let Some((path, oid)) = cancel {
-                    self.async_ops
-                        .pending_expansions
-                        .retain(|p, pe| p != &path && oid != Some(pe.object_id));
-                    if let Some(s) = &mut self.stack_state {
-                        s.cancel_expansion(&path);
-                    }
-                    return AppAction::Continue;
-                }
-                // Keep stack_state so re-entering the same
-                // thread preserves expansion state.
-                self.focus = Focus::ThreadList;
-                self.refresh_preview_stack();
-            }
-            InputEvent::Up => {
-                if let Some(s) = &mut self.stack_state {
-                    s.move_up();
-                }
-            }
-            InputEvent::Down => {
-                if let Some(s) = &mut self.stack_state {
-                    s.move_down();
-                }
-            }
-            InputEvent::PageDown => {
-                if let Some(s) = &mut self.stack_state {
-                    s.move_page_down();
-                }
-            }
-            InputEvent::PageUp => {
-                if let Some(s) = &mut self.stack_state {
-                    s.move_page_up();
-                }
-            }
-            InputEvent::CameraScrollUp => {
-                if let Some(s) = &mut self.stack_state {
-                    s.scroll_view_up();
-                }
-            }
-            InputEvent::CameraScrollDown => {
-                if let Some(s) = &mut self.stack_state {
-                    s.scroll_view_down();
-                }
-            }
-            InputEvent::CameraPageUp => {
-                if let Some(s) = &mut self.stack_state {
-                    s.scroll_view_page_up();
-                }
-            }
-            InputEvent::CameraPageDown => {
-                if let Some(s) = &mut self.stack_state {
-                    s.scroll_view_page_down();
-                }
-            }
-            InputEvent::CameraCenterSelection => {
-                if let Some(s) = &mut self.stack_state {
-                    s.center_view_on_selection();
-                }
-            }
-            InputEvent::Right => {
-                // Resolve the command while `stack_state` is borrowed, then drop
-                // the borrow before `execute` takes `&mut self`.
-                let cmd = self
-                    .stack_state
-                    .as_ref()
-                    .and_then(|s| command_for(classify_cursor(s), Intent::Expand));
-                if let Some(cmd) = cmd {
-                    self.execute(cmd);
-                }
-            }
-            InputEvent::Left => {
-                let cmd = self
-                    .stack_state
-                    .as_ref()
-                    .and_then(|s| command_for(classify_cursor(s), Intent::Collapse));
-                if let Some(cmd) = cmd {
-                    self.execute(cmd);
-                }
-            }
-            InputEvent::Enter => {
-                let cmd = self
-                    .stack_state
-                    .as_ref()
-                    .and_then(|s| command_for(classify_cursor(s), Intent::Toggle));
-                if let Some(cmd) = cmd {
-                    self.execute(cmd);
-                }
-            }
-            // c — progressive expand from cursor position
-            InputEvent::BatchExpand => {
-                let cursor_info = self.stack_state.as_ref().and_then(|s| {
-                    let path = match s.cursor().clone() {
-                        RenderCursor::At(p) | RenderCursor::LoadingNode(p) => p,
-                        _ => return None,
-                    };
-                    let PathSegment::Frame(fid) = path.segments().first()? else {
-                        return None;
-                    };
-                    Some((fid.0, path))
-                });
-                if let Some((fid, cursor_path)) = cursor_info {
-                    if !self
-                        .stack_state
-                        .as_ref()
-                        .is_some_and(|s| s.is_expanded(fid))
-                    {
-                        // Frame collapsed → expand it.
-                        let vars = self.engine.get_local_variables(fid);
-                        if let Some(s) = &mut self.stack_state {
-                            s.toggle_expand(fid, vars);
-                        }
-                    } else if cursor_path.segments().len() >= 2 {
-                        // Expand collapsed objects under cursor
-                        // (only when on a specific node, not the
-                        // frame header).
-                        let targets = self
-                            .stack_state
-                            .as_ref()
-                            .map(|s| s.collapsed_expandable_at(&cursor_path))
-                            .unwrap_or_default();
-                        let mut seen_oids = HashSet::new();
-                        let pending_oids: HashSet<u64> = self
-                            .async_ops
-                            .pending_expansions
-                            .values()
-                            .map(|pe| pe.object_id)
-                            .collect();
-                        let mut needs_sync = false;
-                        for (target, path) in targets {
-                            match target {
-                                ExpandTarget::Object(oid) => {
-                                    if !seen_oids.contains(&oid) && !pending_oids.contains(&oid) {
-                                        seen_oids.insert(oid);
-                                        self.start_object_expansion(oid, path, JobPriority::Batch);
-                                    }
-                                }
-                                ExpandTarget::Collection(cid, ec) => {
-                                    if seen_oids.contains(&cid)
-                                        || pending_oids.contains(&cid)
-                                        || ec > 100
-                                    {
-                                        continue;
-                                    }
-                                    seen_oids.insert(cid);
-                                    self.start_collection(cid, ec, path, JobPriority::Batch);
-                                    needs_sync = true;
-                                }
-                            }
-                        }
-                        if needs_sync && let Some(s) = &mut self.stack_state {
-                            s.sync_nav();
-                        }
-                    }
-                }
-            }
-            InputEvent::ToggleFavorite => {
-                if let Some(state) = &self.stack_state {
-                    let thread_name = self.active_thread_name();
-                    let thread_id = ThreadId(self.thread_list.selected_serial().unwrap_or(0));
-                    if let Some(item) =
-                        snapshot_from_cursor(state.cursor(), state, &thread_name, thread_id)
-                    {
-                        self.toggle_pin(item);
-                    }
-                }
-            }
-            InputEvent::FocusFavorites => {
-                if self.favorites_visible() {
-                    self.prev_focus = self.focus;
-                    self.focus = Focus::Favorites;
-                } else if !self.pinned.is_empty() {
-                    self.set_status("Terminal trop étroit (< 120 cols)".to_string());
-                }
-            }
-            InputEvent::Tab => {
-                self.cycle_focus();
-            }
-            InputEvent::ToggleObjectIds => {
-                self.show_object_ids = !self.show_object_ids;
-            }
-            InputEvent::Quit => return AppAction::Quit,
-            _ => {}
-        }
-        AppAction::Continue
-    }
-
-    /// Performs a resolved [`NodeCommand`]. The only impure half of the
-    /// classify → command_for → execute pipeline (engine calls, spawns,
-    /// pending-map mutations).
-    fn execute(&mut self, cmd: NodeCommand)
-    where
-        E: Send + Sync + 'static,
-    {
-        match cmd {
-            NodeCommand::ExpandFrame(fid) => {
-                let vars = self.engine.get_local_variables(fid);
-                if let Some(s) = &mut self.stack_state {
-                    s.toggle_expand(fid, vars);
-                }
-            }
-            NodeCommand::CollapseFrame(fid) => {
-                if let Some(s) = &mut self.stack_state {
-                    s.toggle_expand(fid, vec![]);
-                }
-            }
-            NodeCommand::StartObject { oid, path } => {
-                self.start_object_expansion(oid, path, JobPriority::Interactive);
-            }
-            NodeCommand::CollapseObject {
-                oid,
-                path,
-                recursive,
-            } => {
-                if recursive {
-                    self.async_ops
-                        .pending_expansions
-                        .retain(|p, _| !p.starts_with(&path));
-                    if let Some(s) = &mut self.stack_state {
-                        s.collapse_object_recursive(&path);
-                    }
-                } else {
-                    self.async_ops
-                        .pending_expansions
-                        .retain(|_, pe| pe.object_id != oid);
-                    if let Some(s) = &mut self.stack_state {
-                        s.collapse_object(&path);
-                    }
-                }
-            }
-            NodeCommand::StartCollection {
-                cid,
-                entry_count,
-                path,
-            } => {
-                self.start_collection(cid, entry_count, path, JobPriority::Interactive);
-            }
-            NodeCommand::CollapseCollection { cid, path } => {
-                self.engine.cancel_walker(cid);
-                if let Some(s) = &mut self.stack_state {
-                    s.expansion.remove_collection_chunk(cid);
-                    s.expansion.collapse_at_path(&path);
-                }
-                self.async_ops.pending_pages.retain(|&(id, _), _| id != cid);
-            }
-            NodeCommand::LoadChunk { cid, offset, limit } => {
-                self.start_collection_page_load(cid, offset, limit, None, JobPriority::Interactive);
-            }
-            NodeCommand::ToggleChunk { cid, offset } => {
-                if let Some(s) = &mut self.stack_state
-                    && let Some(cc) = s.expansion.collection_chunks.get_mut(&cid)
-                {
-                    cc.chunk_pages.insert(offset, ChunkState::Collapsed);
-                }
-            }
-            NodeCommand::ToggleStaticSection(path) => {
-                if let Some(s) = &mut self.stack_state {
-                    s.toggle_static_section(&path);
-                }
-            }
-            NodeCommand::NavigateToParent => {
-                let parent = self.stack_state.as_ref().and_then(|s| s.parent_cursor());
-                if let (Some(p), Some(s)) = (parent, self.stack_state.as_mut()) {
-                    s.set_cursor(p);
-                }
-            }
-        }
     }
 
     /// Returns walker progress for the first active
