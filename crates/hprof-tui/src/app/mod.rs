@@ -5,6 +5,7 @@
 
 mod async_ops;
 pub(crate) mod cursor_command;
+mod input_thread_list;
 mod pin_navigation;
 mod spawner;
 mod spinner;
@@ -39,7 +40,7 @@ use cursor_command::{Intent, NodeCommand, classify_cursor, command_for};
 
 use crate::{
     favorites::{PinnedItem, snapshot_from_cursor},
-    input::{self, InputEvent, InputMode},
+    input::{self, InputEvent},
     keymap::Keymap,
     views::{
         favorites_panel::{FavoritesPanel, FavoritesPanelState, collect_row_metadata},
@@ -56,6 +57,8 @@ use crate::{
 #[cfg(test)]
 use crate::favorites::PinnedSnapshot;
 #[cfg(test)]
+use crate::input::InputMode;
+#[cfg(test)]
 use crate::views::stack_view::{
     CollectionId, EntryIdx, ExpansionPhase, FieldIdx, FrameId, NavigationPathBuilder,
     StaticFieldIdx, VarIdx, compute_chunk_ranges,
@@ -64,11 +67,6 @@ use crate::views::stack_view::{
 /// How long a transient status message (e.g. "Terminal too narrow")
 /// outranks the latest session warning on the status bar (TUI-13).
 const STATUS_TTL: Duration = Duration::from_secs(3);
-
-/// How long the thread-list selection must be stable before the stack
-/// preview is actually refreshed (TUI-17). Prevents one synchronous
-/// `get_stack_frames` engine call per key repeat while holding Up/Down.
-const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
 
 /// Minimum terminal width to show the favorites panel.
 const MIN_WIDTH_FAVORITES_PANEL: u16 = 120;
@@ -209,83 +207,6 @@ impl<E: NavigationEngine> App<E> {
         self.ui_status_since = Some(Instant::now());
     }
 
-    fn open_stack_for_selected_thread(&mut self, serial: u32) {
-        self.thread_list.select_serial(serial);
-        // Reuse existing stack_state if same thread.
-        if self.stack_thread_serial == Some(serial) && self.stack_state.is_some() {
-            self.focus = Focus::StackFrames;
-            return;
-        }
-        // Cancel background walkers of the outgoing stack (TUI-20) — they are
-        // stack-scoped and would otherwise keep iterating after the switch.
-        if let Some(s) = &self.stack_state {
-            for &cid in s.expansion.collection_chunks.keys() {
-                self.engine.cancel_walker(cid);
-            }
-        }
-        // Discard in-flight work from the previous thread to
-        // prevent stale results from polluting the new state.
-        self.async_ops.pending_expansions.clear();
-        self.async_ops.pending_pages.clear();
-        let frames = self.engine.get_stack_frames(serial);
-        let mut stack_state = StackState::new(frames);
-        stack_state.set_visible_height(0);
-        self.stack_state = Some(stack_state);
-        self.stack_thread_serial = Some(serial);
-        self.focus = Focus::StackFrames;
-    }
-
-    fn cycle_focus(&mut self) {
-        match self.focus {
-            Focus::ThreadList => {
-                if self.stack_state.is_some() {
-                    self.focus = Focus::StackFrames;
-                }
-            }
-            Focus::StackFrames => {
-                if self.favorites_visible() {
-                    self.focus = Focus::Favorites;
-                } else {
-                    self.focus = Focus::ThreadList;
-                    self.refresh_preview_stack();
-                }
-            }
-            Focus::Favorites => {
-                self.focus = Focus::ThreadList;
-                self.refresh_preview_stack();
-            }
-        }
-    }
-
-    fn refresh_preview_stack(&mut self) {
-        let frames = self
-            .thread_list
-            .selected_serial()
-            .map(|serial| self.engine.get_stack_frames(serial))
-            .unwrap_or_default();
-        let mut preview_stack_state = StackState::new(frames);
-        preview_stack_state.set_visible_height(0);
-        self.preview_stack_state = preview_stack_state;
-    }
-
-    /// Marks the thread preview as needing a refresh; the actual (synchronous)
-    /// engine call is deferred to `maybe_refresh_preview` once the selection
-    /// has been stable for `PREVIEW_DEBOUNCE`.
-    fn mark_preview_dirty(&mut self) {
-        self.preview_dirty_since = Some(Instant::now());
-    }
-
-    /// Refreshes the preview stack at most once the selection has been stable
-    /// for `PREVIEW_DEBOUNCE`, then clears the dirty flag. No-op otherwise.
-    fn maybe_refresh_preview(&mut self) {
-        if let Some(since) = self.preview_dirty_since
-            && since.elapsed() >= PREVIEW_DEBOUNCE
-        {
-            self.preview_dirty_since = None;
-            self.refresh_preview_stack();
-        }
-    }
-
     /// Processes one input event and returns the next `AppAction`.
     pub fn handle_input(&mut self, event: InputEvent) -> AppAction
     where
@@ -300,14 +221,6 @@ impl<E: NavigationEngine> App<E> {
             Focus::StackFrames => self.handle_stack_frames_input(event),
             Focus::Favorites => self.handle_favorites_input(event),
         }
-    }
-
-    /// Returns the name of the currently active thread, or an empty string.
-    fn active_thread_name(&self) -> String {
-        self.thread_list
-            .selected_thread()
-            .map(|t| t.name.clone())
-            .unwrap_or_default()
     }
 
     /// Adds or removes a `PinnedItem` by key (toggle semantics).
@@ -544,143 +457,6 @@ impl<E: NavigationEngine> App<E> {
     /// Returns whether the favorites panel is visible given the current state.
     fn favorites_visible(&self) -> bool {
         !self.pinned.is_empty() && self.last_area_width >= MIN_WIDTH_FAVORITES_PANEL
-    }
-
-    /// Returns the keyboard translation context for the next key event.
-    ///
-    /// [`InputMode::TextEntry`] iff the thread list holds focus **and** its
-    /// search field is active. The focus condition matters: `Tab` moves focus
-    /// out of the list without deactivating the search, and text-entry capture
-    /// must not leak into the stack or favorites panels.
-    pub(crate) fn input_mode(&self) -> InputMode {
-        if self.focus == Focus::ThreadList && self.thread_list.is_search_active() {
-            InputMode::TextEntry
-        } else {
-            InputMode::Normal
-        }
-    }
-
-    fn handle_thread_list_input(&mut self, event: InputEvent) -> AppAction {
-        let mut refresh_preview = false;
-        if event == InputEvent::Escape {
-            // ORDER MATTERS: deactivate before clear
-            if self.thread_list.is_search_active() {
-                self.thread_list.deactivate_search();
-            } else if !self.thread_list.filter().is_empty() {
-                self.thread_list.clear_filter();
-                refresh_preview = true;
-            }
-            if refresh_preview {
-                self.mark_preview_dirty();
-            }
-            return AppAction::Continue;
-        }
-
-        if self.thread_list.is_search_active() {
-            match event {
-                InputEvent::SearchChar(c) => {
-                    let mut q = self.thread_list.filter().to_string();
-                    q.push(c);
-                    self.thread_list.apply_filter(&q);
-                    refresh_preview = true;
-                }
-                InputEvent::SearchBackspace => {
-                    let mut q = self.thread_list.filter().to_string();
-                    q.pop();
-                    self.thread_list.apply_filter(&q);
-                    refresh_preview = true;
-                }
-                InputEvent::Up => {
-                    self.thread_list.move_up();
-                    refresh_preview = true;
-                }
-                InputEvent::Down => {
-                    self.thread_list.move_down();
-                    refresh_preview = true;
-                }
-                InputEvent::Home => {
-                    self.thread_list.move_home();
-                    refresh_preview = true;
-                }
-                InputEvent::End => {
-                    self.thread_list.move_end();
-                    refresh_preview = true;
-                }
-                InputEvent::PageDown => {
-                    self.thread_list.page_down();
-                    refresh_preview = true;
-                }
-                InputEvent::PageUp => {
-                    self.thread_list.page_up();
-                    refresh_preview = true;
-                }
-                InputEvent::Enter => {
-                    self.thread_list.deactivate_search();
-                    if let Some(serial) = self.thread_list.selected_serial() {
-                        self.open_stack_for_selected_thread(serial);
-                    }
-                }
-                InputEvent::Tab => {
-                    self.cycle_focus();
-                }
-                // Ctrl+C only: in TextEntry mode `from_key` never yields Quit
-                // for a printable key. This is the unconditional escape hatch.
-                InputEvent::Quit => return AppAction::Quit,
-                _ => {}
-            }
-        } else {
-            match event {
-                InputEvent::Up => {
-                    self.thread_list.move_up();
-                    refresh_preview = true;
-                }
-                InputEvent::Down => {
-                    self.thread_list.move_down();
-                    refresh_preview = true;
-                }
-                InputEvent::Home => {
-                    self.thread_list.move_home();
-                    refresh_preview = true;
-                }
-                InputEvent::End => {
-                    self.thread_list.move_end();
-                    refresh_preview = true;
-                }
-                InputEvent::PageDown => {
-                    self.thread_list.page_down();
-                    refresh_preview = true;
-                }
-                InputEvent::PageUp => {
-                    self.thread_list.page_up();
-                    refresh_preview = true;
-                }
-                InputEvent::SearchActivate => {
-                    self.thread_list.activate_search();
-                }
-                InputEvent::Enter => {
-                    if let Some(serial) = self.thread_list.selected_serial() {
-                        self.open_stack_for_selected_thread(serial);
-                    }
-                }
-                InputEvent::FocusFavorites => {
-                    if self.favorites_visible() {
-                        self.prev_focus = self.focus;
-                        self.focus = Focus::Favorites;
-                    } else if !self.pinned.is_empty() {
-                        self.set_status("Terminal trop étroit (< 120 cols)".to_string());
-                    }
-                }
-                InputEvent::Tab => {
-                    self.cycle_focus();
-                }
-                InputEvent::Quit => return AppAction::Quit,
-                _ => {}
-            }
-        }
-        if refresh_preview {
-            self.mark_preview_dirty();
-        }
-        AppAction::Continue
     }
 
     fn handle_stack_frames_input(&mut self, event: InputEvent) -> AppAction
