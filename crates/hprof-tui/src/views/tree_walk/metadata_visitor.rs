@@ -228,9 +228,7 @@ mod tests {
 
     use std::collections::{HashMap, HashSet};
 
-    use hprof_engine::{
-        CollectionPage, EntryInfo, FieldInfo, FieldValue, VariableInfo,
-    };
+    use hprof_engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue, VariableInfo};
 
     use super::*;
     use crate::favorites::{PinKey, PinnedItem, PinnedSnapshot};

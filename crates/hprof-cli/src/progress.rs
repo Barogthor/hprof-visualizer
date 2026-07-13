@@ -35,7 +35,7 @@ impl CliProgressObserver {
                  {percent:.1}% ({bytes_per_sec}, \
                  ETA {eta})",
             )
-            .unwrap()
+            .expect("static progress template")
             .progress_chars("=>-"),
         );
         Self {
@@ -81,10 +81,6 @@ impl ParseProgressObserver for CliProgressObserver {
         self.scan_bar.set_position(position);
     }
 
-    // TODO(cleanup): remove once parser no longer calls
-    // on_segment_completed
-    fn on_segment_completed(&mut self, _done: usize, _total: usize) {}
-
     fn on_heap_bytes_extracted(&mut self, done: u64, total: u64) {
         let bar = self.extraction_bar.get_or_insert_with(|| {
             if !self.scan_bar.is_finished() {
@@ -99,7 +95,7 @@ impl ParseProgressObserver for CliProgressObserver {
                          extracted ({bytes_per_sec}, \
                          ETA {eta})",
                 )
-                .unwrap()
+                .expect("static progress template")
                 .progress_chars("=>-"),
             );
             pb
@@ -121,7 +117,7 @@ impl ParseProgressObserver for CliProgressObserver {
                     "[{elapsed_precise}] \
                      {spinner:.green} {msg}",
                 )
-                .unwrap(),
+                .expect("static progress template"),
             );
             pb.set_message(phase.to_owned());
             pb.enable_steady_tick(Duration::from_millis(120));
@@ -130,23 +126,26 @@ impl ParseProgressObserver for CliProgressObserver {
     }
 
     fn on_names_resolved(&mut self, done: usize, total: usize) {
-        if self.name_bar.is_none() {
-            if let Some(pb) = self.phase_bar.take() {
-                pb.finish_and_clear();
-            }
-            let pb = self.mp.add(ProgressBar::new(total as u64));
+        // Any active phase spinner is superseded once name resolution
+        // progresses — clear it on every call, not only on bar creation
+        // (dropping a taken bar without finish_and_clear leaks its line).
+        if let Some(pb) = self.phase_bar.take() {
+            pb.finish_and_clear();
+        }
+        let mp = self.mp.clone();
+        let bar = self.name_bar.get_or_insert_with(|| {
+            let pb = mp.add(ProgressBar::new(total as u64));
             pb.set_style(
                 ProgressStyle::with_template(
                     "[{elapsed_precise}] \
                      {spinner:.green} Resolving \
                      thread names\u{2026} {pos}/{len}",
                 )
-                .unwrap(),
+                .expect("static progress template"),
             );
             pb.enable_steady_tick(Duration::from_millis(120));
-            self.name_bar = Some(pb);
-        }
-        let bar = self.name_bar.as_ref().unwrap();
+            pb
+        });
         bar.set_length(total as u64);
         bar.set_position(done as u64);
         if done == total {
@@ -207,6 +206,15 @@ mod tests {
         obs.on_names_resolved(5, 32);
         // phase_bar consumed by on_names_resolved
         assert!(obs.phase_bar.is_none());
+        assert!(obs.name_bar.is_some());
+    }
+
+    #[test]
+    fn on_names_resolved_without_prior_phase_does_not_panic() {
+        let mp = MultiProgress::new();
+        let mut obs = CliProgressObserver::new(&mp, 1024);
+        // No on_phase_changed first — must not rely on phase_bar being Some.
+        obs.on_names_resolved(5, 32);
         assert!(obs.name_bar.is_some());
     }
 

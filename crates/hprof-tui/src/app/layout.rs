@@ -242,11 +242,7 @@ impl<E: NavigationEngine> App<E> {
     fn render_status_bar(&mut self, frame: &mut ratatui::Frame, area: Rect, show_favorites: bool) {
         let selected_serial = self.thread_list.selected_serial();
         let selected_thread = selected_serial.and_then(|s| self.engine.select_thread(s));
-        let session_warning: Option<String> = self
-            .warnings
-            .last()
-            .map(str::to_string)
-            .or_else(|| self.engine.warnings().last().cloned());
+        let session_warning: Option<String> = self.warnings.last().map(str::to_string);
         let transient = self
             .ui_status
             .as_deref()
@@ -271,7 +267,7 @@ impl<E: NavigationEngine> App<E> {
                 filename: &self.filename,
                 thread_count: self.thread_count,
                 selected: selected_thread.as_ref(),
-                warning_count: self.warning_count + self.warnings.count(),
+                warning_count: self.warnings.count(),
                 last_warning: last_warning.as_deref(),
                 file_indexed_pct,
                 pinned_hidden_count,
