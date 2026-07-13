@@ -117,6 +117,17 @@ impl NavigationPath {
         segs.pop();
         Some(NavigationPath(segs))
     }
+
+    /// Returns `true` if `prefix`'s segments are a leading slice of `self`.
+    ///
+    /// A path is a prefix of itself. A prefix longer than `self` is never a
+    /// prefix. Used to purge descendant entries when an ancestor collapses.
+    ///
+    /// # Arguments
+    /// * `prefix` — the candidate ancestor [`NavigationPath`].
+    pub fn starts_with(&self, prefix: &NavigationPath) -> bool {
+        self.0.starts_with(&prefix.0)
+    }
 }
 
 // === NavigationPathBuilder ===
@@ -217,6 +228,8 @@ pub enum RenderCursor {
     SectionHeader(NavigationPath),
     /// Non-interactive `[+N more static fields]` overflow row.
     OverflowRow(NavigationPath),
+    /// Non-interactive informational row (e.g. `(no fields)`).
+    InfoRow(NavigationPath),
 }
 
 // === ExpansionPhase ===
@@ -273,5 +286,41 @@ impl CollectionChunks {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fv() -> NavigationPath {
+        NavigationPathBuilder::new(FrameId(1), VarIdx(0)).build()
+    }
+
+    fn fvf(field: usize) -> NavigationPath {
+        NavigationPathBuilder::new(FrameId(1), VarIdx(0))
+            .field(FieldIdx(field))
+            .build()
+    }
+
+    #[test]
+    fn starts_with_is_true_for_equal_paths() {
+        assert!(fv().starts_with(&fv()));
+    }
+
+    #[test]
+    fn starts_with_is_true_for_strict_prefix() {
+        assert!(fvf(1).starts_with(&fv()));
+    }
+
+    #[test]
+    fn starts_with_is_false_for_diverging_segment() {
+        let other = NavigationPathBuilder::new(FrameId(1), VarIdx(9)).build();
+        assert!(!fvf(1).starts_with(&other));
+    }
+
+    #[test]
+    fn starts_with_is_false_when_prefix_is_longer() {
+        assert!(!fv().starts_with(&fvf(1)));
     }
 }

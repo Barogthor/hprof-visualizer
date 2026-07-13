@@ -16,6 +16,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, List, ListItem, StatefulWidget, Widget},
 };
 
+use crate::messages;
 use crate::theme::THEME;
 use crate::views::cursor::CursorState;
 
@@ -228,7 +229,10 @@ impl StatefulWidget for SearchableList {
                 Span::styled(state.filter(), THEME.search_active),
             ])
         } else {
-            Line::from(Span::styled("Press / to search", THEME.null_value))
+            Line::from(Span::styled(
+                messages::PRESS_SLASH_TO_SEARCH,
+                THEME.null_value,
+            ))
         };
         search_line.render(search_area, buf);
 
@@ -247,7 +251,7 @@ impl StatefulWidget for SearchableList {
         // Thread list or empty message
         if state.filtered_serials.is_empty() {
             let msg = if state.filter().is_empty() {
-                "No threads".to_string()
+                messages::NO_THREADS.to_string()
             } else {
                 format!("No threads match \"{}\"", state.filter())
             };

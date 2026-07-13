@@ -47,6 +47,7 @@ impl PartialEq for PinKey {
 }
 
 /// Frozen content captured at pin time.
+#[derive(Debug)]
 pub enum PinnedSnapshot {
     /// Whole frame: all variables and their expanded object/collection trees.
     Frame {
@@ -853,9 +854,10 @@ mod tests {
         );
         let cursor = make_cursor_var(1, 0);
         let item = snapshot_from_cursor(&cursor, &state, "main", thread_id()).unwrap();
-        assert!(
-            matches!(&item.snapshot, PinnedSnapshot::Primitive { value_label } if value_label == "null")
-        );
+        let PinnedSnapshot::Primitive { value_label } = &item.snapshot else {
+            panic!("expected a primitive snapshot, got {:?}", item.snapshot);
+        };
+        assert_eq!(value_label, "null");
     }
 
     #[test]
@@ -939,9 +941,10 @@ mod tests {
             .build();
         let cursor = RenderCursor::At(path);
         let item = snapshot_from_cursor(&cursor, &state, "main", thread_id()).unwrap();
-        assert!(
-            matches!(&item.snapshot, PinnedSnapshot::Primitive { value_label } if value_label == "5")
-        );
+        let PinnedSnapshot::Primitive { value_label } = &item.snapshot else {
+            panic!("expected a primitive snapshot, got {:?}", item.snapshot);
+        };
+        assert_eq!(value_label, "5");
         assert!(
             item.item_label.contains("count"),
             "expected field name in label, got: {}",

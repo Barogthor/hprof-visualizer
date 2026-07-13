@@ -5,6 +5,7 @@
 
 mod expansion;
 mod format;
+mod gen_map;
 mod state;
 mod types;
 mod widget;
