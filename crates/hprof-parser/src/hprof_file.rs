@@ -65,6 +65,8 @@ pub struct HprofFile {
     pub(crate) heap_record_ranges: Vec<crate::indexer::HeapRecordRange>,
     /// Sorted first-sub-record positions per 64 MiB segment.
     pub(crate) entry_points: Vec<SegmentEntryPoint>,
+    /// The budget this file was indexed under (see [`HprofFile::budget`]).
+    budget: MemoryBudget,
 }
 
 impl HprofFile {
@@ -115,7 +117,16 @@ impl HprofFile {
             records_start,
             heap_record_ranges: result.heap_record_ranges,
             entry_points: result.entry_points,
+            budget,
         })
+    }
+
+    /// Returns the resolved [`MemoryBudget`] this file was indexed under.
+    ///
+    /// Exposed so a consumer that resolves the budget itself (the engine sizes
+    /// its object cache from the same number) can assert both ends agree.
+    pub fn budget(&self) -> MemoryBudget {
+        self.budget
     }
 
     /// Opens `path` and indexes it without progress.
@@ -258,6 +269,38 @@ mod tests {
         assert_eq!(scan_window(&eps, 3, 100, payload_end), None);
         // Entry point at or past payload_end: nothing to scan.
         assert_eq!(scan_window(&eps, 2, 100, seg2 + 10), None);
+    }
+
+    /// Writes a header-only hprof file and returns the temp file holding it.
+    fn header_only_file() -> tempfile::NamedTempFile {
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(b"JAVA PROFILE 1.0.2\0");
+        bytes.extend_from_slice(&8u32.to_be_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        tmp
+    }
+
+    #[test]
+    fn budget_reports_the_value_the_file_was_indexed_under() {
+        let tmp = header_only_file();
+        let hfile = HprofFile::from_path_with_progress(
+            tmp.path(),
+            &mut hprof_api::NullProgressObserver,
+            MemoryBudget::from_bytes(64_000),
+            &crate::ThreadFieldSpec::default(),
+        )
+        .unwrap();
+        assert_eq!(hfile.budget(), MemoryBudget::from_bytes(64_000));
+    }
+
+    #[test]
+    fn budget_is_unlimited_for_from_path() {
+        let tmp = header_only_file();
+        let hfile = HprofFile::from_path(tmp.path()).unwrap();
+        assert_eq!(hfile.budget(), MemoryBudget::Unlimited);
     }
 
     #[test]

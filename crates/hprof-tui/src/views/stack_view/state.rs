@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use hprof_engine::{FieldInfo, FieldValue, FrameInfo, VariableInfo};
+use hprof_api::{FieldInfo, FieldValue, FrameInfo, VariableInfo};
 use ratatui::{
     text::{Line, Span},
     widgets::{ListItem, ListState},
@@ -1227,7 +1227,7 @@ fn collapsed_frame_node<'a>(frame_id: u64) -> TreeNode<'a> {
 mod memo_tests {
     use super::*;
     use crate::views::stack_view::VarIdx;
-    use hprof_engine::{FrameInfo, LineNumber, VariableInfo};
+    use hprof_api::{FrameInfo, LineNumber, VariableInfo};
 
     fn a_frame(frame_id: u64) -> FrameInfo {
         FrameInfo {

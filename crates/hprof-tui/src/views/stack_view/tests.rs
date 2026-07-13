@@ -1,4 +1,4 @@
-use hprof_engine::{CollectionPage, FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo};
+use hprof_api::{CollectionPage, FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo};
 use ratatui::widgets::{List, ListItem};
 
 use super::expansion::ExpansionRegistry;
@@ -480,7 +480,7 @@ mod expansion_lifecycle_tests {
 
     #[test]
     fn set_expansion_failed_recovers_cursor_from_loading_node_nested_field() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -544,7 +544,7 @@ mod flat_items_tests {
 
     #[test]
     fn flat_items_expanded_with_two_fields_includes_two_object_field_nodes() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -567,7 +567,7 @@ mod flat_items_tests {
 
     #[test]
     fn move_down_from_on_var_expanded_moves_to_first_object_field() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -585,7 +585,7 @@ mod flat_items_tests {
 
     #[test]
     fn move_down_past_last_object_field_moves_to_next_frame() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10), make_frame(20)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -653,7 +653,7 @@ mod flat_items_tests {
 
     #[test]
     fn flat_items_depth2_expansion_emits_correct_cursor_sequence() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -680,7 +680,7 @@ mod flat_items_tests {
 
     #[test]
     fn selected_field_ref_id_returns_object_ref_id_for_nested_field() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -701,7 +701,7 @@ mod flat_items_tests {
 
     #[test]
     fn selected_field_ref_id_returns_none_for_non_object_ref_field() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -717,7 +717,7 @@ mod flat_items_tests {
 
     #[test]
     fn build_items_depth1_field_has_correct_indent() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -738,7 +738,7 @@ mod flat_items_tests {
 
     #[test]
     fn build_items_depth2_field_has_correct_indent() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -825,7 +825,7 @@ mod flat_items_tests {
 
     #[test]
     fn enter_on_failed_collection_entry_is_noop() {
-        use hprof_engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
+        use hprof_api::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -895,7 +895,7 @@ mod flat_items_tests {
 
     #[test]
     fn failed_collection_entry_obj_no_phantom_cursor() {
-        use hprof_engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
+        use hprof_api::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
         let frames = vec![make_frame(10), make_frame(20)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -1004,7 +1004,7 @@ mod flat_items_tests {
 
     #[test]
     fn flat_items_build_items_equal_length_invariant() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         {
             let state = StackState::new(vec![make_frame(1)]);
             assert_eq!(
@@ -1117,7 +1117,7 @@ mod flat_items_tests {
                     CollectionChunks {
                         total_count: 1,
                         eager_page: Some(CollectionPage {
-                            entries: vec![hprof_engine::EntryInfo {
+                            entries: vec![hprof_api::EntryInfo {
                                 index: 0,
                                 key: None,
                                 value: FieldValue::ObjectRef {
@@ -1169,7 +1169,7 @@ mod flat_items_tests {
 /// Phases 2-5 of the L4 chantier rely on before touching the traversal code.
 mod alignment_matrix_tests {
     use super::*;
-    use hprof_engine::EntryInfo;
+    use hprof_api::EntryInfo;
 
     fn st_collapsed() -> StackState {
         StackState::new(vec![make_frame(1)])
@@ -1663,7 +1663,7 @@ mod cycle_tests {
 
     #[test]
     fn flat_items_self_ref_emits_cyclic_node() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1700,7 +1700,7 @@ mod cycle_tests {
 
     #[test]
     fn flat_items_multi_self_ref_emits_two_cyclic_nodes() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1736,7 +1736,7 @@ mod cycle_tests {
 
     #[test]
     fn build_items_self_ref_renders_self_ref_marker() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1770,7 +1770,7 @@ mod cycle_tests {
 
     #[test]
     fn flat_items_indirect_cycle_emits_cyclic_node() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1817,7 +1817,7 @@ mod cycle_tests {
 
     #[test]
     fn build_items_indirect_cycle_renders_cyclic_marker() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1859,7 +1859,7 @@ mod cycle_tests {
 
     #[test]
     fn move_down_up_across_cyclic_node() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1899,7 +1899,7 @@ mod cycle_tests {
 
     #[test]
     fn flat_items_acyclic_tree_no_cyclic_nodes() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1942,7 +1942,7 @@ mod cycle_tests {
 
     #[test]
     fn flat_items_diamond_shared_object_no_false_positive() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1997,7 +1997,7 @@ mod cycle_tests {
 
     #[test]
     fn collapse_object_recursive_removes_nested_expanded_child() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let fields_100 = vec![FieldInfo {
@@ -2038,7 +2038,7 @@ mod cycle_tests {
 
     #[test]
     fn collapse_object_recursive_cycle_guard_does_not_infinite_loop() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let fields_100 = vec![FieldInfo {
@@ -2078,7 +2078,7 @@ mod cycle_tests {
 
     #[test]
     fn toggle_expand_collapse_frame_clears_nested_expansion_phases() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -2099,7 +2099,7 @@ mod cycle_tests {
 
     #[test]
     fn collapse_cyclic_child_resyncs_cursor_to_var() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10), make_frame(20)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 1000)];
@@ -2153,7 +2153,7 @@ mod cycle_tests {
 
     #[test]
     fn collapse_nested_non_recursive_preserves_parent() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 1000)];
@@ -2391,7 +2391,7 @@ mod collection_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -2553,7 +2553,7 @@ mod collection_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -2592,7 +2592,7 @@ mod collection_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -2648,7 +2648,7 @@ mod collection_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -2676,12 +2676,12 @@ mod collection_tests {
                 total_count: 2,
                 eager_page: Some(CollectionPage {
                     entries: vec![
-                        hprof_engine::EntryInfo {
+                        hprof_api::EntryInfo {
                             index: 0,
                             key: None,
                             value: FieldValue::Int(1),
                         },
-                        hprof_engine::EntryInfo {
+                        hprof_api::EntryInfo {
                             index: 1,
                             key: None,
                             value: FieldValue::Int(2),
@@ -2805,7 +2805,7 @@ mod collection_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -3093,7 +3093,7 @@ mod static_fields_rendering_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -3167,7 +3167,7 @@ mod static_fields_rendering_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -3420,7 +3420,7 @@ mod static_fields_rendering_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -3695,7 +3695,7 @@ mod navigation_path_tests {
 
     #[test]
     fn expansion_at_path_a_does_not_affect_path_b() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![
@@ -3724,7 +3724,7 @@ mod navigation_path_tests {
 /// Path-based expand state isolation tests (Story 12.1, Task 6).
 mod path_isolation_tests {
     use super::*;
-    use hprof_engine::{FieldInfo, FieldValue};
+    use hprof_api::{FieldInfo, FieldValue};
 
     fn path_var(frame_id: u64, var_idx: usize) -> NavigationPath {
         NavigationPathBuilder::new(FrameId(frame_id), VarIdx(var_idx)).build()
@@ -4145,7 +4145,7 @@ fn emit_collection_entry_static_rows_collapsed() {
         CollectionChunks {
             total_count: 1,
             eager_page: Some(CollectionPage {
-                entries: vec![hprof_engine::EntryInfo {
+                entries: vec![hprof_api::EntryInfo {
                     index: 0,
                     key: None,
                     value: FieldValue::ObjectRef {
@@ -4533,7 +4533,7 @@ fn expand_target_at_collection_entry_path() {
         total_count: 3,
         has_more: false,
         entries: vec![
-            hprof_engine::EntryInfo {
+            hprof_api::EntryInfo {
                 index: 0,
                 key: None,
                 value: FieldValue::ObjectRef {
@@ -4543,7 +4543,7 @@ fn expand_target_at_collection_entry_path() {
                     inline_value: None,
                 },
             },
-            hprof_engine::EntryInfo {
+            hprof_api::EntryInfo {
                 index: 1,
                 key: None,
                 value: FieldValue::ObjectRef {
@@ -4622,7 +4622,7 @@ fn expand_target_at_collection_entry_child_field() {
         offset: 0,
         total_count: 1,
         has_more: false,
-        entries: vec![hprof_engine::EntryInfo {
+        entries: vec![hprof_api::EntryInfo {
             index: 0,
             key: None,
             value: FieldValue::ObjectRef {
@@ -4876,7 +4876,7 @@ fn scenario_expand_through_collection_field_into_entry_children() {
         offset: 0,
         total_count: 1,
         has_more: false,
-        entries: vec![hprof_engine::EntryInfo {
+        entries: vec![hprof_api::EntryInfo {
             index: 0,
             key: None,
             value: FieldValue::ObjectRef {

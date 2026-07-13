@@ -7,7 +7,7 @@
 //! length and index-aligned. Task 5.2 indexes the info vector to resolve the
 //! `selected_*` queries in O(1) instead of re-walking per query.
 
-use hprof_engine::FieldValue;
+use hprof_api::FieldValue;
 
 use crate::views::stack_view::{PathSegment, RenderCursor};
 

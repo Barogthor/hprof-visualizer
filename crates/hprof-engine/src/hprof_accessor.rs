@@ -125,7 +125,7 @@ pub(crate) trait HprofAccessor {
     /// Reports that instance decoding stopped at an unrecognized field type,
     /// dropping this field and all following ones (possibly a collection's
     /// `size`). Default is a no-op; the [`Engine`](super::Engine) impl records a
-    /// [`RuntimeWarning::LostInstanceFields`](crate::RuntimeWarning). Off-`Engine`
+    /// [`RuntimeWarning::LostInstanceFields`](hprof_api::RuntimeWarning). Off-`Engine`
     /// accessors (raw `HprofFile`, background walker, tests) stay silent by
     /// design — the foreground inspection path is where a lost `size` is visible.
     fn report_lost_instance_fields(&self, _class_object_id: u64, _field_type: u8) {}

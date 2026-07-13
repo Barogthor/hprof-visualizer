@@ -7,7 +7,7 @@
 //! Selection tracks `thread_serial` (not list index), so filtered views
 //! preserve the highlighted thread across filter changes (AC #4).
 
-use hprof_engine::{ThreadInfo, ThreadState};
+use hprof_api::{ThreadInfo, ThreadState};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
@@ -289,7 +289,7 @@ impl StatefulWidget for SearchableList {
 
 #[cfg(test)]
 mod tests {
-    use hprof_engine::{ThreadInfo, ThreadState};
+    use hprof_api::{ThreadInfo, ThreadState};
 
     use super::*;
 
@@ -460,7 +460,7 @@ mod tests {
     const RENDER_H: u16 = 20;
 
     fn render_thread_list(
-        threads: Vec<hprof_engine::ThreadInfo>,
+        threads: Vec<hprof_api::ThreadInfo>,
         filter: &str,
         focused: bool,
     ) -> (ratatui::buffer::Buffer, ratatui::layout::Rect) {

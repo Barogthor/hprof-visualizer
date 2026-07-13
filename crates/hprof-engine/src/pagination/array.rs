@@ -4,9 +4,9 @@
 use hprof_parser::RawInstance;
 
 use super::helpers::{decode_prim_value, id_to_field_value, prim_elem_size};
-use crate::engine::{CollectionPage, EntryInfo};
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::{decode_fields, extract_int, extract_obj_ref_id};
+use hprof_api::{CollectionPage, EntryInfo};
 
 /// Extracts a page from an `ObjectArrayDump` directly.
 ///

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hprof_engine::{EntryInfo, FieldInfo, FieldValue, VariableInfo};
+use hprof_api::{EntryInfo, FieldInfo, FieldValue, VariableInfo};
 use ratatui::{Terminal, backend::TestBackend, widgets::ListItem};
 
 use super::helpers::split_object_id_range;
@@ -232,7 +232,7 @@ mod snapshot_mode {
             200u64,
             CollectionChunks {
                 total_count: 2,
-                eager_page: Some(hprof_engine::CollectionPage {
+                eager_page: Some(hprof_api::CollectionPage {
                     entries: vec![EntryInfo {
                         index: 0,
                         key: None,
@@ -315,7 +315,7 @@ mod snapshot_mode {
             0xBBBu64,
             CollectionChunks {
                 total_count: 2,
-                eager_page: Some(hprof_engine::CollectionPage {
+                eager_page: Some(hprof_api::CollectionPage {
                     entries: vec![
                         EntryInfo {
                             index: 0,
@@ -575,7 +575,7 @@ mod subtree_root {
             77u64,
             CollectionChunks {
                 total_count: 120,
-                eager_page: Some(hprof_engine::CollectionPage {
+                eager_page: Some(hprof_api::CollectionPage {
                     entries: vec![EntryInfo {
                         index: 0,
                         key: None,
@@ -645,7 +645,7 @@ mod subtree_root {
             200u64,
             CollectionChunks {
                 total_count: 1,
-                eager_page: Some(hprof_engine::CollectionPage {
+                eager_page: Some(hprof_api::CollectionPage {
                     entries: vec![EntryInfo {
                         index: 0,
                         key: None,

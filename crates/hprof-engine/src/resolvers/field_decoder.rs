@@ -12,8 +12,8 @@ use hprof_parser::{
     PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_OBJECT_REF, PRIM_TYPE_SHORT, RawInstance, read_id,
 };
 
-use crate::engine::{FieldInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
+use hprof_api::{FieldInfo, FieldValue};
 
 /// Decodes instance field bytes into a list of [`FieldInfo`] values.
 ///

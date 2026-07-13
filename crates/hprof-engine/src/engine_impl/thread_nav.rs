@@ -2,10 +2,8 @@
 
 use hprof_parser::jvm_to_java;
 
-use crate::engine::{
-    FieldValue, FrameInfo, LineNumber, ThreadInfo, ThreadNavigation, VariableInfo,
-};
 use crate::hprof_accessor::HprofAccessor;
+use hprof_api::{FieldValue, FrameInfo, LineNumber, ThreadInfo, ThreadNavigation, VariableInfo};
 
 use super::Engine;
 use super::resolve_object_metadata;

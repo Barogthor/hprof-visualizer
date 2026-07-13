@@ -62,7 +62,7 @@ mod tests {
     use super::*;
     use crate::app::cursor_command::ChunkKind;
     use crate::views::stack_view::{ExpansionPhase, FrameId, NavigationPathBuilder, VarIdx};
-    use hprof_engine::{EntryInfo, FieldInfo, FieldValue, VariableInfo};
+    use hprof_api::{EntryInfo, FieldInfo, FieldValue, VariableInfo};
 
     fn a_var() -> VariableInfo {
         VariableInfo {

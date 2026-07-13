@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hprof_engine::{EntryInfo, FieldInfo, FieldValue, FrameInfo, LineNumber};
+use hprof_api::{EntryInfo, FieldInfo, FieldValue, FrameInfo, LineNumber};
 use ratatui::style::Style;
 
 use crate::messages;
@@ -263,7 +263,7 @@ pub(crate) fn format_frame_label(frame: &FrameInfo) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hprof_engine::FieldValue;
+    use hprof_api::FieldValue;
 
     use super::{ExpansionPhase, format_field_value_display, format_object_ref_collapsed};
 
@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn render_collection_entry_id_toggle() {
-        use hprof_engine::EntryInfo;
+        use hprof_api::EntryInfo;
 
         let entry = EntryInfo {
             index: 0,
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn render_collection_entry_null_id_never_shows_address() {
-        use hprof_engine::EntryInfo;
+        use hprof_api::EntryInfo;
 
         let entry = EntryInfo {
             index: 0,

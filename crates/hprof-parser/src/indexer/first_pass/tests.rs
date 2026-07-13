@@ -2334,7 +2334,7 @@ mod chunked_extraction_tests {
     }
 
     /// 5.5: full plumbing through `run_first_pass`
-    /// with MemoryBudget::Bytes(512)
+    /// with MemoryBudget::from_bytes(512)
     #[test]
     fn run_first_pass_with_budget_bytes() {
         use crate::test_utils::HprofTestBuilder;
@@ -2355,7 +2355,7 @@ mod chunked_extraction_tests {
             IdSize::Eight,
             start as u64,
             &mut notifier,
-            MemoryBudget::Bytes(512),
+            MemoryBudget::from_bytes(512),
             &crate::ThreadFieldSpec::default(),
         );
 
@@ -2674,7 +2674,8 @@ mod budget_batching_tests {
         let bytes = builder.build();
         let start = crate::test_utils::advance_past_header(&bytes);
 
-        let (_, obs) = run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Bytes(64));
+        let (_, obs) =
+            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::from_bytes(64));
 
         let byte_events: Vec<(u64, u64)> = obs
             .events
@@ -2717,8 +2718,11 @@ mod budget_batching_tests {
         let bytes = builder.build();
         let start = crate::test_utils::advance_past_header(&bytes);
 
-        let (result_budget, _) =
-            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Bytes(128));
+        let (result_budget, _) = run_fp_with_budget(
+            &bytes[start..],
+            IdSize::Eight,
+            MemoryBudget::from_bytes(128),
+        );
         let (result_none, _) =
             run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Unlimited);
 
@@ -2778,7 +2782,7 @@ mod budget_batching_tests {
 
         // Budget smaller than segment payload
         let (result, _) =
-            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Bytes(16));
+            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::from_bytes(16));
         assert_eq!(
             result.segment_filters.len(),
             1,
@@ -2800,27 +2804,6 @@ mod budget_batching_tests {
         let hfile = crate::HprofFile::from_path(tmp.path()).unwrap();
         assert_eq!(hfile.segment_filters.len(), 1);
         assert_eq!(hfile.heap_record_ranges.len(), 1);
-    }
-
-    /// 3.5: budget_bytes = 0 → floor kicks in,
-    /// extraction completes normally.
-    #[test]
-    fn budget_zero_floor_kicks_in() {
-        use crate::test_utils::HprofTestBuilder;
-
-        let mut builder = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8);
-        for i in 1..=3u64 {
-            builder = builder.add_instance(i, 0, 100, &[0u8; 8]);
-        }
-        let bytes = builder.build();
-        let start = crate::test_utils::advance_past_header(&bytes);
-
-        // budget = 0 → floor = 64 MB
-        let (result, _) =
-            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Bytes(0));
-        // 3 HEAP_DUMP_SEGMENT records
-        assert_eq!(result.heap_record_ranges.len(), 3);
-        assert!(result.warnings.is_empty());
     }
 
     /// 3.6: all segments exceed budget individually →
@@ -2852,7 +2835,7 @@ mod budget_batching_tests {
         let start = crate::test_utils::advance_past_header(&bytes);
 
         let (result, _) =
-            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Bytes(1));
+            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::from_bytes(1));
         // All 4 segments found despite tiny budget
         assert_eq!(result.heap_record_ranges.len(), 4);
         assert!(result.warnings.is_empty());
@@ -2876,7 +2859,7 @@ mod budget_batching_tests {
         let hfile_budget = crate::HprofFile::from_path_with_progress(
             tmp.path(),
             &mut hprof_api::NullProgressObserver,
-            MemoryBudget::Bytes(128),
+            MemoryBudget::from_bytes(128),
             &crate::ThreadFieldSpec::default(),
         )
         .unwrap();
@@ -2963,7 +2946,8 @@ mod budget_batching_tests {
         let bytes = builder.build();
         let start = crate::test_utils::advance_past_header(&bytes);
 
-        let (_, obs) = run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Bytes(64));
+        let (_, obs) =
+            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::from_bytes(64));
 
         let byte_events: Vec<(u64, u64)> = obs
             .events

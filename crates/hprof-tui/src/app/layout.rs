@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::layout::{Constraint, Layout, Rect};
 
-use hprof_engine::NavigationEngine;
+use hprof_api::NavigationEngine;
 
 use super::{App, Focus, MIN_WIDTH_FAVORITES_PANEL, STATUS_TTL, SpinnerState};
 use crate::views::{

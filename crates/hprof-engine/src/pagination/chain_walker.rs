@@ -7,10 +7,10 @@
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
-use crate::engine::{FieldInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::decode_fields;
 use crate::resolvers::extract_obj_ref_id;
+use hprof_api::{FieldInfo, FieldValue};
 
 /// A single key-value entry collected during chain walk.
 pub(super) type KvEntry = (FieldValue, FieldValue);

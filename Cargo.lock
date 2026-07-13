@@ -803,7 +803,7 @@ name = "hprof-tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",
- "hprof-engine",
+ "hprof-api",
  "ratatui",
  "tracing",
 ]

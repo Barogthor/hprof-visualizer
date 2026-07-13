@@ -27,7 +27,7 @@ use ratatui::{
     widgets::ListItem,
 };
 
-use hprof_engine::{EntryInfo, FieldInfo, FieldValue, VariableInfo};
+use hprof_api::{EntryInfo, FieldInfo, FieldValue, VariableInfo};
 
 use crate::app::cursor_command::ChunkKind;
 use crate::messages;
@@ -503,7 +503,7 @@ mod tests {
     //! weakened assertion (see `assert_matches_legacy_render`). Subtree walks
     //! emit no such leading row, so their oracle compares in full.
 
-    use hprof_engine::{FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo};
+    use hprof_api::{FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo};
     use ratatui::{Terminal, backend::TestBackend, widgets::List};
 
     use super::*;
@@ -791,8 +791,8 @@ mod tests {
     fn one_entry_collection(next_id: u64, is_collection: bool) -> CollectionChunks {
         CollectionChunks {
             total_count: 1,
-            eager_page: Some(hprof_engine::CollectionPage {
-                entries: vec![hprof_engine::EntryInfo {
+            eager_page: Some(hprof_api::CollectionPage {
+                entries: vec![hprof_api::EntryInfo {
                     index: 0,
                     key: None,
                     value: FieldValue::ObjectRef {
@@ -846,7 +846,7 @@ mod tests {
             .expansion
             .expansion_phases
             .insert(path0(1), ExpansionPhase::Expanded);
-        let entry = |index: usize| hprof_engine::EntryInfo {
+        let entry = |index: usize| hprof_api::EntryInfo {
             index,
             key: None,
             value: FieldValue::ObjectRef {
@@ -856,7 +856,7 @@ mod tests {
                 inline_value: None,
             },
         };
-        let page = |index: usize, offset: usize| hprof_engine::CollectionPage {
+        let page = |index: usize, offset: usize| hprof_api::CollectionPage {
             entries: vec![entry(index)],
             total_count: 150,
             offset,
@@ -1087,14 +1087,14 @@ mod tests {
             500u64,
             CollectionChunks {
                 total_count: 2,
-                eager_page: Some(hprof_engine::CollectionPage {
+                eager_page: Some(hprof_api::CollectionPage {
                     entries: vec![
-                        hprof_engine::EntryInfo {
+                        hprof_api::EntryInfo {
                             index: 0,
                             key: None,
                             value: FieldValue::Int(7),
                         },
-                        hprof_engine::EntryInfo {
+                        hprof_api::EntryInfo {
                             index: 1,
                             key: None,
                             value: FieldValue::Int(8),
@@ -1213,8 +1213,8 @@ mod tests {
             500u64,
             CollectionChunks {
                 total_count: 1,
-                eager_page: Some(hprof_engine::CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                eager_page: Some(hprof_api::CollectionPage {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {

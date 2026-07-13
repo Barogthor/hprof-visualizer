@@ -27,14 +27,13 @@ use rustc_hash::FxHashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use hprof_api::{NullProgressObserver, ParseProgressObserver, ProgressNotifier};
+use hprof_api::{
+    FieldInfo, FieldValue, NavigationEngine, NullProgressObserver, ParseProgressObserver,
+    ProgressNotifier, ThreadState,
+};
 use hprof_parser::{HprofFile, IdSize, RawInstance, StaticValue};
 
-use crate::{
-    EngineConfig, HprofError,
-    engine::{FieldInfo, FieldValue, NavigationEngine, ThreadState},
-    mutex_ext::MutexExt,
-};
+use crate::{EngineConfig, HprofError, mutex_ext::MutexExt};
 
 /// Navigation engine backed by a memory-mapped hprof file.
 ///
@@ -97,15 +96,15 @@ impl Engine {
         config: &EngineConfig,
         observer: &mut dyn ParseProgressObserver,
     ) -> Result<Self, HprofError> {
+        let (budget, detect_warn) = config.effective_budget();
         let hfile = Arc::new(HprofFile::from_path_with_progress(
             path,
             observer,
-            config.memory_budget(),
+            hprof_api::MemoryBudget::from_bytes(budget),
             &config.thread_field_spec,
         )?);
         let mut notifier = ProgressNotifier::new(observer);
         let thread_cache = Self::build_thread_cache(&hfile, &mut notifier);
-        let (budget, detect_warn) = config.effective_budget();
         let counter = Arc::new(crate::cache::MemoryCounter::new(budget));
         let skeleton = Self::seed_counter(&counter, &hfile, &thread_cache);
         let skip_indexes = skip_index_cache::SkipIndexCache::new(Arc::clone(&counter));
@@ -142,7 +141,7 @@ impl Engine {
 
     /// Seeds `counter` with the non-offset skeleton so that
     /// `memory_used() == initial_memory(..)` at construction, while leaving the
-    /// offset-cache footprint to be measured live (see [`crate::engine::EngineMetrics
+    /// offset-cache footprint to be measured live (see [`hprof_api::EngineMetrics
     /// ::memory_used`]). Returns the skeleton size so callers can run the ENG-20
     /// budget check without recomputing it.
     ///
@@ -168,9 +167,8 @@ impl Engine {
     /// never warn.
     fn warn_if_budget_below_skeleton(&self, budget: u64, skeleton: usize) {
         if budget > 0 && skeleton as f64 >= budget as f64 * crate::cache::lru::EVICTION_TARGET {
-            self.runtime_warnings.push(
-                crate::runtime_warning::RuntimeWarning::BudgetBelowSkeleton { budget, skeleton },
-            );
+            self.runtime_warnings
+                .push(hprof_api::RuntimeWarning::BudgetBelowSkeleton { budget, skeleton });
         }
     }
 }
@@ -262,7 +260,7 @@ impl Engine {
         let raw = HprofAccessor::read_instance(self, object_id)?;
         let mut fields = crate::resolvers::decode_fields(&raw, self);
         for field in &mut fields {
-            if let crate::engine::FieldValue::ObjectRef {
+            if let hprof_api::FieldValue::ObjectRef {
                 id,
                 class_name,
                 entry_count,
@@ -400,7 +398,7 @@ impl HprofAccessor for Engine {
 
     fn report_lost_instance_fields(&self, class_object_id: u64, field_type: u8) {
         self.runtime_warnings
-            .push(crate::runtime_warning::RuntimeWarning::LostInstanceFields {
+            .push(hprof_api::RuntimeWarning::LostInstanceFields {
                 class_object_id,
                 field_type,
             });

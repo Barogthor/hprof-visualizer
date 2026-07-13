@@ -1,12 +1,15 @@
-//! Runtime warning channel: typed, deduplicated, capped warnings emitted by
-//! the engine during navigation (cycles, truncated chains, budget pressure).
+//! Deduplicated, capped storage for [`hprof_api::RuntimeWarning`], plus the
+//! [`DegradedRegistry`] that feeds it.
 //!
-//! Distinct from parse-time warnings (`EngineMetrics::warnings`). Variants are
-//! typed — never free-form strings — so consumers can match instead of parse.
+//! The contract (the enum itself) lives in `hprof-api`; this module owns the
+//! engine-side policy: dedup, per-category caps, and the degraded-collection
+//! set. Distinct from parse-time warnings (`EngineMetrics::warnings`).
 
 use std::sync::Mutex;
 
 use rustc_hash::FxHashSet;
+
+use hprof_api::RuntimeWarning;
 
 use crate::mutex_ext::MutexExt;
 
@@ -18,116 +21,43 @@ use crate::mutex_ext::MutexExt;
 const MAX_RUNTIME_WARNINGS: usize = 100;
 
 /// Number of [`RuntimeWarning`] variants; the width of the per-category counter.
-/// Must stay in sync with the discriminants in [`RuntimeWarning::dedup_key`].
+/// Must stay in sync with the discriminants in [`dedup_key`].
 const RUNTIME_WARNING_CATEGORIES: usize = 6;
 
-/// A non-fatal condition detected while navigating the heap.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RuntimeWarning {
-    /// A collection's real chain was shorter than its declared `size` field.
-    ChainShorterThanSize {
-        /// Object id of the collection.
-        collection_id: u64,
-        /// Entry count declared by the dump.
-        declared: u64,
-        /// Entries actually walked.
-        observed: u64,
-    },
-    /// A collection was marked degraded (cycle in corrupt metadata); its
-    /// pagination is disabled for the rest of the session.
-    DegradedCollection {
-        /// Object id of the degraded collection.
-        collection_id: u64,
-    },
-    /// The memory budget is below the non-evictable skeleton floor; object
-    /// cache churn is expected.
-    BudgetBelowSkeleton {
-        /// Configured budget in bytes.
-        budget: u64,
-        /// Skeleton size in bytes at construction.
-        skeleton: usize,
-    },
-    /// A background walker's channel disconnected without a `Complete` message
-    /// (the walker thread panicked or dropped its sender early).
-    WalkerTerminatedUnexpectedly {
-        /// Object id of the collection whose walker died.
-        collection_id: u64,
-    },
-    /// Total physical memory detection returned 0 (containers, broken cgroups);
-    /// the engine fell back to a fixed budget.
-    MemoryDetectionFailed {
-        /// The fallback budget in bytes that was used instead.
-        fallback_bytes: u64,
-    },
-    /// Instance decoding halted at a field whose HPROF type code is
-    /// unrecognized; this field and every field after it in the layout
-    /// (possibly including a collection's `size`) are dropped from the result.
-    LostInstanceFields {
-        /// Class object id whose instance layout could not be fully decoded.
-        class_object_id: u64,
-        /// The unrecognized field type code that halted decoding.
-        field_type: u8,
-    },
+/// Compile-time bound check on a dedup discriminant.
+///
+/// Used inside a `const { … }` block in every [`dedup_key`] arm, so adding a variant in
+/// `hprof-api` without bumping [`RUNTIME_WARNING_CATEGORIES`] fails the build rather than
+/// panicking on the first emission of that variant.
+const fn category(id: u8) -> u8 {
+    assert!((id as usize) < RUNTIME_WARNING_CATEGORIES);
+    id
 }
 
-impl RuntimeWarning {
-    /// Deduplication key: `(variant discriminant, carrier id)`. Two warnings
-    /// with the same key are considered the same event.
-    fn dedup_key(&self) -> (u8, u64) {
-        match self {
-            RuntimeWarning::ChainShorterThanSize { collection_id, .. } => (0, *collection_id),
-            RuntimeWarning::DegradedCollection { collection_id } => (1, *collection_id),
-            RuntimeWarning::BudgetBelowSkeleton { .. } => (2, 0),
-            RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id } => (3, *collection_id),
-            RuntimeWarning::MemoryDetectionFailed { .. } => (4, 0),
-            RuntimeWarning::LostInstanceFields {
-                class_object_id, ..
-            } => (5, *class_object_id),
+/// Deduplication key: `(variant discriminant, carrier id)`. Two warnings with the same key
+/// are considered the same event.
+///
+/// Lives here, not on [`RuntimeWarning`]: dedup is the log's policy, not the contract's. The
+/// `match` is exhaustive, so adding a variant in `hprof-api` breaks this build. Each
+/// discriminant is also wrapped in a `const { category(N) }` check, so forgetting to bump
+/// [`RUNTIME_WARNING_CATEGORIES`] for a new variant fails to compile too, instead of
+/// panicking on `state.per_category[N]` at the first emission of that variant.
+pub(crate) fn dedup_key(warning: &RuntimeWarning) -> (u8, u64) {
+    match warning {
+        RuntimeWarning::ChainShorterThanSize { collection_id, .. } => {
+            (const { category(0) }, *collection_id)
         }
-    }
-}
-
-impl std::fmt::Display for RuntimeWarning {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RuntimeWarning::ChainShorterThanSize {
-                collection_id,
-                declared,
-                observed,
-            } => write!(
-                f,
-                "collection {collection_id:#x}: chain shorter than declared size \
-                 (declared {declared}, observed {observed})"
-            ),
-            RuntimeWarning::DegradedCollection { collection_id } => write!(
-                f,
-                "collection {collection_id:#x}: degraded (cycle in corrupt \
-                 metadata); pagination disabled"
-            ),
-            RuntimeWarning::BudgetBelowSkeleton { budget, skeleton } => write!(
-                f,
-                "memory budget ({budget} B) below skeleton floor ({skeleton} B); \
-                 object cache churn expected"
-            ),
-            RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id } => write!(
-                f,
-                "collection {collection_id:#x}: background walker terminated \
-                 unexpectedly (no completion signal)"
-            ),
-            RuntimeWarning::MemoryDetectionFailed { fallback_bytes } => write!(
-                f,
-                "system memory detection failed; using fallback budget \
-                 ({fallback_bytes} B)"
-            ),
-            RuntimeWarning::LostInstanceFields {
-                class_object_id,
-                field_type,
-            } => write!(
-                f,
-                "class {class_object_id:#x}: unknown field type {field_type}; \
-                 this and following instance fields dropped"
-            ),
+        RuntimeWarning::DegradedCollection { collection_id } => {
+            (const { category(1) }, *collection_id)
         }
+        RuntimeWarning::BudgetBelowSkeleton { .. } => (const { category(2) }, 0),
+        RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id } => {
+            (const { category(3) }, *collection_id)
+        }
+        RuntimeWarning::MemoryDetectionFailed { .. } => (const { category(4) }, 0),
+        RuntimeWarning::LostInstanceFields {
+            class_object_id, ..
+        } => (const { category(5) }, *class_object_id),
     }
 }
 
@@ -158,7 +88,7 @@ impl RuntimeWarningLog {
     /// only alongside a stored warning, keeping it bounded by
     /// `RUNTIME_WARNING_CATEGORIES * MAX_RUNTIME_WARNINGS`.
     pub(crate) fn push(&self, warning: RuntimeWarning) {
-        let key = warning.dedup_key();
+        let key = dedup_key(&warning);
         let category = key.0 as usize;
         let mut state = self.inner.lock_or_recover();
         if state.seen.contains(&key) {
@@ -248,15 +178,6 @@ mod tests {
     }
 
     #[test]
-    fn display_is_human_readable() {
-        let w = RuntimeWarning::DegradedCollection {
-            collection_id: 0x2a,
-        };
-        assert!(w.to_string().contains("0x2a"));
-        assert!(w.to_string().contains("degraded"));
-    }
-
-    #[test]
     fn dedup_key_ignores_non_carrier_fields() {
         let a = RuntimeWarning::ChainShorterThanSize {
             collection_id: 7,
@@ -268,7 +189,7 @@ mod tests {
             declared: 10,
             observed: 3,
         };
-        assert_eq!(a.dedup_key(), b.dedup_key());
+        assert_eq!(dedup_key(&a), dedup_key(&b));
     }
 
     #[test]
@@ -279,7 +200,7 @@ mod tests {
             observed: 1,
         };
         let degraded = RuntimeWarning::DegradedCollection { collection_id: 1 };
-        assert_ne!(chain.dedup_key(), degraded.dedup_key());
+        assert_ne!(dedup_key(&chain), dedup_key(&degraded));
     }
 
     #[test]
@@ -345,48 +266,40 @@ mod tests {
     }
 
     #[test]
-    fn walker_terminated_and_memory_detection_variants_display_and_dedup() {
+    fn walker_terminated_and_memory_detection_variants_dedup() {
+        // distinct discriminants from existing variants and from each other
         let w = RuntimeWarning::WalkerTerminatedUnexpectedly {
             collection_id: 0x2a,
         };
-        assert!(w.to_string().contains("0x2a"));
-        assert!(w.to_string().contains("terminated"));
-
         let m = RuntimeWarning::MemoryDetectionFailed {
             fallback_bytes: 512,
         };
-        assert!(m.to_string().contains("512"));
-
-        // distinct discriminants from existing variants and from each other
         let deg = RuntimeWarning::DegradedCollection {
             collection_id: 0x2a,
         };
-        assert_ne!(w.dedup_key(), deg.dedup_key());
-        assert_ne!(w.dedup_key(), m.dedup_key());
+        assert_ne!(dedup_key(&w), dedup_key(&deg));
+        assert_ne!(dedup_key(&w), dedup_key(&m));
     }
 
     #[test]
-    fn lost_instance_fields_display_and_dedup_by_class() {
+    fn lost_instance_fields_dedup_by_class() {
         let w = RuntimeWarning::LostInstanceFields {
             class_object_id: 0x2a,
             field_type: 42,
         };
-        assert!(w.to_string().contains("0x2a"));
-        assert!(w.to_string().contains("42"));
-        assert!(w.to_string().contains("dropped"));
 
         // Dedup by class: same class, different type -> same key (one warning per class).
         let w2 = RuntimeWarning::LostInstanceFields {
             class_object_id: 0x2a,
             field_type: 7,
         };
-        assert_eq!(w.dedup_key(), w2.dedup_key());
+        assert_eq!(dedup_key(&w), dedup_key(&w2));
 
         // Discriminant distinct from existing variants.
         let deg = RuntimeWarning::DegradedCollection {
             collection_id: 0x2a,
         };
-        assert_ne!(w.dedup_key(), deg.dedup_key());
+        assert_ne!(dedup_key(&w), dedup_key(&deg));
     }
 
     #[test]
@@ -397,5 +310,80 @@ mod tests {
         }
 
         assert_eq!(log.inner.lock_or_recover().seen.len(), MAX_RUNTIME_WARNINGS);
+    }
+
+    /// The real guard against a variant/category-count mismatch is now the compile-time
+    /// `category()` assertion inside every [`dedup_key`] arm — adding a variant without
+    /// bumping [`RUNTIME_WARNING_CATEGORIES`] fails the build. This test is a belt-and-braces
+    /// runtime confirmation, not the line of defence.
+    #[test]
+    fn dedup_key_discriminants_fit_the_category_count() {
+        let all = [
+            RuntimeWarning::ChainShorterThanSize {
+                collection_id: 1,
+                declared: 2,
+                observed: 1,
+            },
+            RuntimeWarning::DegradedCollection { collection_id: 1 },
+            RuntimeWarning::BudgetBelowSkeleton {
+                budget: 1,
+                skeleton: 2,
+            },
+            RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id: 1 },
+            RuntimeWarning::MemoryDetectionFailed { fallback_bytes: 1 },
+            RuntimeWarning::LostInstanceFields {
+                class_object_id: 1,
+                field_type: 99,
+            },
+        ];
+        for w in &all {
+            assert!(
+                (dedup_key(w).0 as usize) < RUNTIME_WARNING_CATEGORIES,
+                "discriminant out of range for {w}"
+            );
+        }
+    }
+
+    /// The compile-time `category()` check catches a missing bump of
+    /// [`RUNTIME_WARNING_CATEGORIES`], but not a reused discriminant — a copy-paste
+    /// mistake in a new [`dedup_key`] arm that reuses an existing `category(N)` would
+    /// compile fine and silently merge two variants' dedup keys and per-category caps.
+    /// This test catches that: every variant's discriminant must be distinct and the
+    /// set of discriminants must exactly cover `0..RUNTIME_WARNING_CATEGORIES`.
+    #[test]
+    fn dedup_key_discriminants_are_pairwise_distinct_and_exhaustive() {
+        use std::collections::HashSet;
+
+        let all = [
+            RuntimeWarning::ChainShorterThanSize {
+                collection_id: 1,
+                declared: 2,
+                observed: 1,
+            },
+            RuntimeWarning::DegradedCollection { collection_id: 1 },
+            RuntimeWarning::BudgetBelowSkeleton {
+                budget: 1,
+                skeleton: 2,
+            },
+            RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id: 1 },
+            RuntimeWarning::MemoryDetectionFailed { fallback_bytes: 1 },
+            RuntimeWarning::LostInstanceFields {
+                class_object_id: 1,
+                field_type: 99,
+            },
+        ];
+
+        let discriminants: HashSet<u8> = all.iter().map(|w| dedup_key(w).0).collect();
+        assert_eq!(
+            discriminants.len(),
+            all.len(),
+            "two variants share a discriminant — their dedup keys and per-category \
+             caps would silently merge"
+        );
+        assert_eq!(
+            discriminants.len(),
+            RUNTIME_WARNING_CATEGORIES,
+            "discriminants must exactly cover 0..RUNTIME_WARNING_CATEGORIES"
+        );
     }
 }

@@ -12,10 +12,10 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use crate::cache::MemoryCounter;
 use crate::cache::lru::EVICTION_TRIGGER;
-use crate::engine::FieldInfo;
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::decode_fields;
 use crate::resolvers::extract_obj_ref_id;
+use hprof_api::FieldInfo;
 
 use super::chain_walker::{ChainSink, walk_chain};
 use super::skip_index::{SKIP_INTERVAL, SkipCheckpoint};

@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use hprof_engine::NavigationEngine;
+use hprof_api::NavigationEngine;
 
 use super::pin_navigation::{AwaitedResource, PendingNavigation};
 use super::spawner::JobPriority;

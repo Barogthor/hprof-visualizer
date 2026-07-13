@@ -4,9 +4,9 @@ use hprof_parser::RawInstance;
 
 use super::PaginationContext;
 use super::hashmap::{MapKind, extract_hash_map};
-use crate::engine::{CollectionPage, EntryInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::{decode_fields, extract_obj_ref_id};
+use hprof_api::{CollectionPage, EntryInfo, FieldValue};
 
 /// HashSet delegates to its backing HashMap `map` field.
 pub(super) fn extract_hash_set(

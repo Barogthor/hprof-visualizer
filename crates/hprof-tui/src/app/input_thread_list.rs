@@ -5,7 +5,7 @@
 //! (in `input_favorites`). The session state these handlers drive — focus,
 //! open thread, preview debounce — lives in `session`.
 
-use hprof_engine::NavigationEngine;
+use hprof_api::NavigationEngine;
 
 use super::{App, AppAction, Focus};
 use crate::input::InputEvent;

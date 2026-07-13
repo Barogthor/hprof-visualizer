@@ -1,9 +1,9 @@
 //! [`ObjectInspector`] implementation for [`Engine`].
 
 use crate::cache::lru::{EVICTION_TARGET, EVICTION_TRIGGER};
-use crate::engine::{EngineMetrics, FieldInfo, ObjectInspector};
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::extract_obj_ref_id;
+use hprof_api::{EngineMetrics, FieldInfo, ObjectInspector};
 
 use super::Engine;
 use super::decode_prim_array_as_string;

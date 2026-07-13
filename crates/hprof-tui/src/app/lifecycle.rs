@@ -12,7 +12,7 @@ use std::io;
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyEventKind};
-use hprof_engine::NavigationEngine;
+use hprof_api::NavigationEngine;
 use ratatui::{Terminal, backend::CrosstermBackend};
 
 use super::{App, AppAction};

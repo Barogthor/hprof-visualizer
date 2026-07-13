@@ -30,7 +30,7 @@
 
 use std::collections::HashMap;
 
-use hprof_engine::{EntryInfo, FieldInfo, FieldValue, VariableInfo};
+use hprof_api::{EntryInfo, FieldInfo, FieldValue, VariableInfo};
 
 use crate::favorites::HideKey;
 use crate::views::stack_view::{ExpansionPhase, NavigationPath};
@@ -228,7 +228,7 @@ mod tests {
 
     use std::collections::{HashMap, HashSet};
 
-    use hprof_engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue, VariableInfo};
+    use hprof_api::{CollectionPage, EntryInfo, FieldInfo, FieldValue, VariableInfo};
 
     use super::*;
     use crate::favorites::{PinKey, PinnedItem, PinnedSnapshot};

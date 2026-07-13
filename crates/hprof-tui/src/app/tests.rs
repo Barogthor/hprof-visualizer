@@ -1,4 +1,4 @@
-use hprof_engine::{
+use hprof_api::{
     CollectionBrowser, CollectionPage, EngineMetrics, EntryInfo, FieldInfo, FieldValue, FrameInfo,
     LineNumber, NavigationEngine, ObjectInspector, ThreadInfo, ThreadNavigation, ThreadState,
     VariableInfo,
@@ -1028,7 +1028,7 @@ mod stack_navigation {
     }
 
     #[test]
-    fn variable_value_variants_accessible_via_hprof_engine() {
+    fn variable_value_variants_accessible_via_hprof_api() {
         let v = FieldValue::Null;
         assert_eq!(v, FieldValue::Null);
     }

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use hprof_engine::FieldInfo;
+use hprof_api::FieldInfo;
 
 use super::gen_map::{GenMap, GenSet};
 use super::types::{ChunkState, CollectionChunks, ExpansionPhase, NavigationPath};

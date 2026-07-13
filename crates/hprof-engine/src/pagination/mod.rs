@@ -15,10 +15,10 @@ mod skip_index;
 
 use hprof_parser::RawInstance;
 
-use crate::engine::CollectionPage;
 use crate::hprof_accessor::HprofAccessor;
 use crate::runtime_warning::{DegradedRegistry, RuntimeWarningLog};
 use hashmap::MapKind;
+use hprof_api::CollectionPage;
 
 pub(crate) use background_walker::{
     MAX_WALKERS, WalkMessage, WalkerHandle, walk_collection_background,

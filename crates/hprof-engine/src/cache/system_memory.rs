@@ -1,7 +1,7 @@
 //! Cross-platform system memory detection for automatic
 //! budget calculation.
 
-use crate::runtime_warning::RuntimeWarning;
+use hprof_api::RuntimeWarning;
 
 /// Auto-calculated budget with an optional warning if detection failed.
 ///
@@ -72,11 +72,9 @@ mod tests {
         assert_eq!(budget, 512 * 1024 * 1024);
         assert_eq!(
             warn,
-            Some(
-                crate::runtime_warning::RuntimeWarning::MemoryDetectionFailed {
-                    fallback_bytes: 512 * 1024 * 1024,
-                }
-            )
+            Some(hprof_api::RuntimeWarning::MemoryDetectionFailed {
+                fallback_bytes: 512 * 1024 * 1024,
+            })
         );
     }
 

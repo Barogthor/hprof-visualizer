@@ -12,8 +12,8 @@ use hprof_parser::{
 
 use crate::hprof_accessor::HprofAccessor;
 
-use crate::engine::FieldValue;
 use crate::resolvers::{extract_obj_ref_id, field_value, find_collection_size};
+use hprof_api::FieldValue;
 
 /// Resolved metadata for an object reference.
 pub(crate) struct ObjectMetadata {

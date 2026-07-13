@@ -1,6 +1,6 @@
 use std::io::Write as IoWrite;
 
-use crate::engine::{CollectionBrowser, EngineMetrics, ObjectInspector, ThreadNavigation};
+use hprof_api::{CollectionBrowser, EngineMetrics, ObjectInspector, ThreadNavigation};
 
 use super::*;
 
@@ -52,8 +52,8 @@ fn memory_used_equals_precise_index_static_size_for_empty_file() {
 /// `memory_used() >= skeleton_bytes()`.
 #[test]
 fn foreground_page_read_grows_live_memory() {
-    use crate::engine::{CollectionBrowser, EngineMetrics};
     use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+    use hprof_api::{CollectionBrowser, EngineMetrics};
 
     let bytes = build_hashmap_n(2000, 0.0);
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -82,8 +82,8 @@ fn foreground_page_read_grows_live_memory() {
 /// skeleton, even right after construction before any offset growth occurs.
 #[test]
 fn memory_used_at_least_skeleton_from_construction() {
-    use crate::engine::EngineMetrics;
     use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+    use hprof_api::EngineMetrics;
 
     let bytes = build_hashmap_n(500, 0.0);
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -110,7 +110,7 @@ fn runtime_warnings_empty_after_construction() {
 /// `EVICTION_TARGET` emits one `BudgetBelowSkeleton` warning at construction.
 #[test]
 fn tiny_budget_warns_below_skeleton_at_construction() {
-    use crate::runtime_warning::RuntimeWarning;
+    use hprof_api::RuntimeWarning;
 
     let bytes = minimal_hprof_bytes();
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -138,7 +138,7 @@ fn tiny_budget_warns_below_skeleton_at_construction() {
 /// though the skeleton trivially satisfies `skeleton >= 0 * EVICTION_TARGET`.
 #[test]
 fn zero_budget_never_warns_below_skeleton() {
-    use crate::runtime_warning::RuntimeWarning;
+    use hprof_api::RuntimeWarning;
 
     let bytes = minimal_hprof_bytes();
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -164,7 +164,7 @@ fn zero_budget_never_warns_below_skeleton() {
 
 #[test]
 fn runtime_warnings_surface_through_metrics() {
-    use crate::runtime_warning::RuntimeWarning;
+    use hprof_api::RuntimeWarning;
 
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
     tmp.write_all(&minimal_hprof_bytes()).unwrap();
@@ -515,7 +515,7 @@ mod stack_frame_tests {
     use hprof_parser::HprofTestBuilder;
 
     use super::*;
-    use crate::engine::LineNumber;
+    use hprof_api::LineNumber;
 
     fn engine_from_bytes(bytes: &[u8]) -> Engine {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -1078,7 +1078,7 @@ mod stack_frame_tests {
         assert!(
             warnings.iter().any(|w| matches!(
                 w,
-                crate::RuntimeWarning::LostInstanceFields {
+                hprof_api::RuntimeWarning::LostInstanceFields {
                     class_object_id,
                     field_type,
                 } if *class_object_id == 0xC0 && *field_type == 42
@@ -1694,7 +1694,7 @@ mod expand_object_tests {
     use hprof_parser::HprofTestBuilder;
 
     use super::*;
-    use crate::engine::FieldValue;
+    use hprof_api::FieldValue;
 
     fn engine_from_bytes(bytes: &[u8]) -> Engine {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -1915,11 +1915,11 @@ mod static_fields_tests {
 
         assert_eq!(fields.len(), 2);
         assert_eq!(fields[0].name, "counter");
-        assert_eq!(fields[0].value, crate::engine::FieldValue::Int(42));
+        assert_eq!(fields[0].value, hprof_api::FieldValue::Int(42));
         assert_eq!(fields[1].name, "owner");
         assert_eq!(
             fields[1].value,
-            crate::engine::FieldValue::ObjectRef {
+            hprof_api::FieldValue::ObjectRef {
                 id: 0xDEAD,
                 class_name: "java.lang.String".to_string(),
                 entry_count: None,
@@ -1946,7 +1946,7 @@ mod static_fields_tests {
 
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].name, "counter-from-cache");
-        assert_eq!(fields[0].value, crate::engine::FieldValue::Int(42));
+        assert_eq!(fields[0].value, hprof_api::FieldValue::Int(42));
     }
 
     #[test]
@@ -2007,7 +2007,7 @@ mod resolve_inline_value_tests {
     use hprof_parser::HprofTestBuilder;
 
     use super::*;
-    use crate::engine::FieldValue;
+    use hprof_api::FieldValue;
 
     fn engine_from_bytes(bytes: &[u8]) -> Engine {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -2022,7 +2022,7 @@ mod resolve_inline_value_tests {
         class_name: &str,
         value_type_byte: u8,
         value_bytes: Vec<u8>,
-    ) -> crate::engine::FieldValue {
+    ) -> hprof_api::FieldValue {
         let value_bytes_len = value_bytes.len();
         let child_id: u64 = 0xBBBB;
         let field_data = child_id.to_be_bytes().to_vec();
@@ -2411,6 +2411,61 @@ fn memory_budget_explicit_override() {
     };
     let engine = Engine::from_file(tmp.path(), &config).unwrap();
     assert_eq!(engine.memory_budget(), 1_000_000);
+}
+
+/// Builds an engine over a header-only hprof file with the given config.
+fn engine_with_config(config: &EngineConfig) -> Engine {
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&minimal_hprof_bytes()).unwrap();
+    tmp.flush().unwrap();
+    Engine::from_file(tmp.path(), config).unwrap()
+}
+
+/// With `budget_bytes: None` each end would resolve the budget by probing system
+/// memory on its own, so this is the only path on which the parser's budget and
+/// the cache's `MemoryCounter` can actually drift apart. Pins them to a single
+/// resolution: the budget the parser stored must be the budget the metrics report.
+#[test]
+fn parser_and_metrics_budgets_agree_on_the_auto_detected_path() {
+    let engine = engine_with_config(&EngineConfig::default());
+
+    let metrics_budget = engine.memory_budget();
+    assert!(metrics_budget > 0, "auto-detected budget must be > 0");
+    assert_eq!(
+        engine.hfile.budget(),
+        hprof_api::MemoryBudget::from_bytes(metrics_budget),
+        "parser and metrics must see the same auto-detected budget"
+    );
+}
+
+/// Same invariant on the explicit-override path, plus the guarantee that the
+/// override reaches the parser verbatim rather than being re-derived.
+#[test]
+fn parser_and_metrics_budgets_agree_on_an_explicit_override() {
+    let config = EngineConfig {
+        budget_bytes: Some(42_000),
+        ..Default::default()
+    };
+    let engine = engine_with_config(&config);
+
+    assert_eq!(engine.memory_budget(), 42_000);
+    assert_eq!(engine.hfile.budget().bytes(), Some(42_000));
+}
+
+/// A `Some(0)` override is the unlimited sentinel on both ends: `0` to the
+/// metrics (so `memory_usage_ratio()` is `0.0`, never NaN) and
+/// [`hprof_api::MemoryBudget::Unlimited`] to the parser.
+#[test]
+fn zero_budget_override_reads_as_unlimited_on_both_ends() {
+    let config = EngineConfig {
+        budget_bytes: Some(0),
+        ..Default::default()
+    };
+    let engine = engine_with_config(&config);
+
+    assert_eq!(engine.memory_budget(), 0);
+    assert_eq!(engine.memory_usage_ratio(), 0.0);
+    assert_eq!(engine.hfile.budget(), hprof_api::MemoryBudget::Unlimited);
 }
 
 mod lru_eviction_tests {
@@ -2969,7 +3024,7 @@ fn build_linked_list_with_cycle_bytes(n: usize, cycle_from: usize, cycle_to: usi
 /// the cycle is never re-hit by a background walk.
 #[test]
 fn degraded_collection_warns_once_and_blocks_spawn_walker() {
-    use crate::runtime_warning::RuntimeWarning;
+    use hprof_api::RuntimeWarning;
 
     // 105 nodes, node 102 -> node 95: the checkpoint at the production
     // SKIP_INTERVAL (100) lands just before the cycle re-enters visited
@@ -3160,7 +3215,7 @@ mod walker_integration {
         assert!(
             warnings.iter().any(|w| matches!(
                 w,
-                crate::RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id: id }
+                hprof_api::RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id: id }
                     if *id == collection_id
             )),
             "expected WalkerTerminatedUnexpectedly({collection_id:#x}), got {warnings:?}"
@@ -3187,7 +3242,7 @@ mod walker_integration {
         assert!(
             !warnings.iter().any(|w| matches!(
                 w,
-                crate::RuntimeWarning::WalkerTerminatedUnexpectedly { .. }
+                hprof_api::RuntimeWarning::WalkerTerminatedUnexpectedly { .. }
             )),
             "clean Complete drain must not emit WalkerTerminatedUnexpectedly, got {warnings:?}"
         );
@@ -3236,8 +3291,8 @@ mod walker_integration {
     /// fill the non-evictable offset cache far past the limit.
     #[test]
     fn walker_self_cancels_when_budget_exceeded() {
-        use crate::engine::{CollectionBrowser, EngineMetrics};
         use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+        use hprof_api::{CollectionBrowser, EngineMetrics};
 
         let bytes = build_hashmap_n(10_000, 0.0);
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -3281,8 +3336,8 @@ mod walker_integration {
     /// being too small to ever reach 240 KB of offsets.
     #[test]
     fn walker_runs_to_completion_under_huge_budget() {
-        use crate::engine::{CollectionBrowser, EngineMetrics};
         use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+        use hprof_api::{CollectionBrowser, EngineMetrics};
 
         let bytes = build_hashmap_n(10_000, 0.0);
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -3351,8 +3406,8 @@ fn no_bare_file_accessor_bypass_in_engine_impl() {
 /// the cache must never accumulate more than one entry per collection id.
 mod skip_index_checkout_merge_symmetry {
     use super::*;
-    use crate::engine::CollectionBrowser;
     use crate::pagination::tests::skip_index_integration::{build_hashmap_n, build_linked_list_n};
+    use hprof_api::CollectionBrowser;
 
     fn engine_from_bytes(bytes: Vec<u8>) -> Engine {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();

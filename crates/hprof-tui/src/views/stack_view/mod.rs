@@ -26,7 +26,7 @@ pub(crate) use types::{FAILED_LABEL_SEP, STATIC_FIELDS_RENDER_LIMIT};
 
 impl StackState {
     pub(crate) fn format_entry_line(
-        entry: &hprof_engine::EntryInfo,
+        entry: &hprof_api::EntryInfo,
         indent: &str,
         value_phase: Option<&ExpansionPhase>,
         show_object_ids: bool,

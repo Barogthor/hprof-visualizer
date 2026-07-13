@@ -220,7 +220,10 @@ pub(super) fn merge_segment_result(
 const CHUNK_FLOOR: usize = 64 * 1024 * 1024;
 
 /// Minimum inter-segment batch payload to prevent
-/// degenerate micro-batching (e.g. `budget_bytes = 0`).
+/// degenerate micro-batching when the resolved budget is
+/// small but non-zero (e.g. `budget_bytes = 1`; a `0`
+/// budget resolves to `MemoryBudget::Unlimited` upstream and
+/// never reaches this floor).
 const BATCH_FLOOR: u64 = 64 * 1024 * 1024;
 
 /// Groups contiguous segments into batches whose

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use hprof_engine::CollectionPage;
+use hprof_api::CollectionPage;
 
 /// Separator used in Failed node labels: `"! ClassName — error message"`.
 pub(crate) const FAILED_LABEL_SEP: &str = " — ";
@@ -272,7 +272,7 @@ pub struct CollectionChunks {
 impl CollectionChunks {
     /// Finds the [`EntryInfo`] with the given `index` across all loaded
     /// pages (eager page and all loaded chunk pages).
-    pub(crate) fn find_entry(&self, index: usize) -> Option<&hprof_engine::EntryInfo> {
+    pub(crate) fn find_entry(&self, index: usize) -> Option<&hprof_api::EntryInfo> {
         if let Some(page) = &self.eager_page
             && let Some(e) = page.entries.iter().find(|e| e.index == index)
         {

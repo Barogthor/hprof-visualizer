@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hprof_engine::{CollectionPage, FieldInfo, NavigationEngine};
+use hprof_api::{CollectionPage, FieldInfo, NavigationEngine};
 
 use super::App;
 use super::PendingNavigation;

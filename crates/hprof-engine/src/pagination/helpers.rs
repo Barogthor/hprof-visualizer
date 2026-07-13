@@ -6,9 +6,11 @@ use hprof_parser::{
     PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_SHORT,
 };
 
-use crate::engine::FieldValue;
+use hprof_api::RuntimeWarning;
+
 use crate::hprof_accessor::HprofAccessor;
-use crate::runtime_warning::{RuntimeWarning, RuntimeWarningLog};
+use crate::runtime_warning::RuntimeWarningLog;
+use hprof_api::FieldValue;
 
 /// Minimum number of uncached head IDs required to use
 /// `batch_find_instances`. Below this threshold the fixed

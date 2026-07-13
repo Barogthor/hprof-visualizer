@@ -13,10 +13,10 @@ use super::chain_walker::{ChainSink, ChainStop, KvEntry, seek_to_checkpoint_node
 use super::helpers::{preresolve_head_ids, preresolve_kv_page, resolve_total_count};
 use super::skip_index::SkipCheckpoint;
 use super::{PaginationContext, SkipIndex};
-use crate::engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::{decode_fields, extract_obj_ref_id, field_value, find_collection_size};
 use crate::runtime_warning::{DegradedRegistry, RuntimeWarningLog};
+use hprof_api::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
 
 /// Distinguishes standard HashMap from ConcurrentHashMap,
 /// which uses different field names for node values.
@@ -445,7 +445,7 @@ fn degrade_and_rewalk_map(
     {
         super::helpers::emit(
             walk.warnings,
-            crate::runtime_warning::RuntimeWarning::DegradedCollection {
+            hprof_api::RuntimeWarning::DegradedCollection {
                 collection_id: walk.collection_id,
             },
         );

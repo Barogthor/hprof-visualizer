@@ -10,7 +10,7 @@ pub(crate) mod helpers;
 
 use std::collections::{HashMap, HashSet};
 
-use hprof_engine::{FieldInfo, VariableInfo};
+use hprof_api::{FieldInfo, VariableInfo};
 use ratatui::widgets::ListItem;
 
 use crate::favorites::HideKey;

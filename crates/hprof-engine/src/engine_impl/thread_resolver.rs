@@ -10,9 +10,9 @@ use rayon::prelude::*;
 
 use hprof_parser::HprofFile;
 
-use crate::engine::ThreadState;
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::{extract_int, extract_obj_ref_id};
+use hprof_api::ThreadState;
 
 use super::Engine;
 use super::decode_prim_array_as_string;
@@ -132,7 +132,7 @@ impl Engine {
     /// `FieldHolder.threadStatus`).
     fn extract_thread_status(
         hfile: &HprofFile,
-        fields: &[crate::engine::FieldInfo],
+        fields: &[hprof_api::FieldInfo],
     ) -> Option<ThreadState> {
         if let Some(v) = extract_int(fields, "threadStatus") {
             return Some(thread_state_from_status(v));
@@ -148,7 +148,7 @@ impl Engine {
     /// instance fields.
     fn resolve_thread_name_from_fields(
         hfile: &HprofFile,
-        fields: &[crate::engine::FieldInfo],
+        fields: &[hprof_api::FieldInfo],
     ) -> Option<String> {
         let name_obj_id = extract_obj_ref_id(fields, "name").filter(|id| *id != 0)?;
         let str_raw = hfile.read_instance(name_obj_id)?;

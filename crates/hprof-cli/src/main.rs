@@ -9,8 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use hprof_api::ParseProgressObserver;
-use hprof_engine::EngineMetrics;
+use hprof_api::{EngineMetrics, ParseProgressObserver};
 use hprof_tui::keymap::KeymapPreset;
 use indicatif::MultiProgress;
 

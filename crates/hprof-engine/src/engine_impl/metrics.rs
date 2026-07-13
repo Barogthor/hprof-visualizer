@@ -1,8 +1,8 @@
 //! [`EngineMetrics`] implementation for [`Engine`].
 
-use crate::engine::EngineMetrics;
 use crate::hprof_accessor::HprofAccessor;
-use crate::runtime_warning::RuntimeWarning;
+use hprof_api::EngineMetrics;
+use hprof_api::RuntimeWarning;
 
 use super::Engine;
 

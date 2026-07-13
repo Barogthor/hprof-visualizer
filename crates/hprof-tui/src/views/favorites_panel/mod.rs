@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use hprof_engine::FieldInfo;
+use hprof_api::FieldInfo;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,

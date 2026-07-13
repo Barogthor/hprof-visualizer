@@ -26,7 +26,7 @@ use std::{
 use async_ops::AsyncOps;
 #[cfg(test)]
 use async_ops::{EXPANSION_LOADING_THRESHOLD, PendingExpansion, PendingPage};
-use hprof_engine::NavigationEngine;
+use hprof_api::NavigationEngine;
 #[cfg(test)]
 use pin_navigation::AwaitedResource;
 use pin_navigation::PendingNavigation;

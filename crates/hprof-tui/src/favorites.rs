@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hprof_engine::{FieldInfo, FieldValue, VariableInfo};
+use hprof_api::{FieldInfo, FieldValue, VariableInfo};
 
 use crate::views::stack_view::{
     ChunkState, CollectionChunks, NavigationPath, PathSegment, RenderCursor, StackState, ThreadId,
@@ -179,7 +179,7 @@ impl DescendantsCollector<'_> {
         false
     }
 
-    fn walk_collection_entries(&mut self, entries: &[hprof_engine::EntryInfo]) -> bool {
+    fn walk_collection_entries(&mut self, entries: &[hprof_api::EntryInfo]) -> bool {
         for entry in entries {
             if let FieldValue::ObjectRef { id, .. } = &entry.value
                 && self.walk_child(*id)
@@ -676,7 +676,7 @@ fn format_primitive_field_value(v: &FieldValue) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hprof_engine::{FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo};
+    use hprof_api::{FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo};
 
     use super::*;
     use crate::views::stack_view::{FieldIdx, FrameId, NavigationPathBuilder, StackState, VarIdx};

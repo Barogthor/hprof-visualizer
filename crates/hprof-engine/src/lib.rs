@@ -1,14 +1,13 @@
-//! Navigation Engine trait, `Engine::from_file()` factory, LRU cache,
-//! `MemorySize` tracking, object resolution, and pagination logic.
+//! `Engine::from_file()` factory, LRU cache, `MemorySize` tracking, object resolution,
+//! and pagination logic.
+//!
+//! The navigation contract this crate implements — `NavigationEngine`, its sub-traits and
+//! the view model types they return — lives in `hprof-api`.
 //!
 //! Public API surface:
-//! - [`NavigationEngine`] — trait defining the high-level TUI API.
 //! - [`Engine`] — concrete implementation constructed via [`Engine::from_file`].
 //! - [`EngineConfig`] — memory-budget configuration for the engine.
-//! - [`ThreadInfo`], [`ThreadState`], [`FrameInfo`], [`VariableInfo`], [`FieldInfo`],
-//!   [`EntryInfo`] — view model types returned by the trait methods.
 
-pub use hprof_api::{NullProgressObserver, ParseProgressObserver};
 pub use hprof_parser::HprofError;
 
 /// Debug log macro: routes to `tracing::debug!` when
@@ -27,7 +26,6 @@ macro_rules! dbg_log {
 
 pub mod cache;
 mod collection_registry;
-mod engine;
 mod engine_impl;
 pub(crate) mod hprof_accessor;
 mod mutex_ext;
@@ -35,13 +33,7 @@ mod pagination;
 mod resolvers;
 mod runtime_warning;
 
-pub use engine::{
-    CollectionBrowser, CollectionPage, EngineMetrics, EntryInfo, FieldInfo, FieldValue, FrameInfo,
-    LineNumber, NavigationEngine, ObjectInspector, ThreadInfo, ThreadNavigation, ThreadState,
-    VariableInfo,
-};
 pub use engine_impl::Engine;
-pub use runtime_warning::RuntimeWarning;
 
 /// Configuration for the navigation engine.
 ///
@@ -75,19 +67,13 @@ impl EngineConfig {
     /// Resolves the effective memory budget and any detection warning.
     ///
     /// Returns `budget_bytes` (no warning) if set, otherwise auto-calculates
-    /// from system RAM. The optional [`RuntimeWarning`] is surfaced by the
-    /// constructor once the warning store exists.
-    pub fn effective_budget(&self) -> (u64, Option<crate::runtime_warning::RuntimeWarning>) {
+    /// from system RAM. The optional [`RuntimeWarning`](hprof_api::RuntimeWarning) is
+    /// surfaced by the constructor once the warning store exists.
+    pub fn effective_budget(&self) -> (u64, Option<hprof_api::RuntimeWarning>) {
         match self.budget_bytes {
             Some(b) => (b, None),
             None => cache::system_memory::auto_budget(),
         }
-    }
-
-    /// Returns the resolved [`MemoryBudget`] for the
-    /// parser's chunked extraction.
-    pub fn memory_budget(&self) -> hprof_api::MemoryBudget {
-        hprof_api::MemoryBudget::Bytes(self.effective_budget().0)
     }
 }
 

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hprof_engine::{EntryInfo, FieldInfo, FieldValue, VariableInfo};
+use hprof_api::{EntryInfo, FieldInfo, FieldValue, VariableInfo};
 
 use crate::app::cursor_command::ChunkKind;
 use crate::favorites::HideKey;

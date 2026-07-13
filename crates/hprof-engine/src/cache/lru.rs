@@ -4,16 +4,16 @@
 //! (all `NavigationEngine` methods take `&self`). Memory budget
 //! is managed externally by `Engine` via `MemoryCounter`.
 
-use crate::engine::FieldInfo;
 use crate::mutex_ext::MutexExt;
+use hprof_api::FieldInfo;
 use hprof_api::MemorySize;
 use lru::LruCache;
 use std::sync::{Arc, Mutex};
 
-/// Eviction fires when `usage_ratio()` reaches this threshold.
+/// Eviction fires when `memory_usage_ratio()` reaches this threshold.
 pub(crate) const EVICTION_TRIGGER: f64 = 0.80;
 
-/// Eviction stops when `usage_ratio()` drops below this target.
+/// Eviction stops when `memory_usage_ratio()` drops below this target.
 pub(crate) const EVICTION_TARGET: f64 = 0.60;
 
 /// A cached entry: decoded fields plus their precomputed memory size.
@@ -113,7 +113,7 @@ fn compute_fields_size(fields: &[FieldInfo]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{FieldInfo, FieldValue};
+    use hprof_api::{FieldInfo, FieldValue};
 
     fn make_field(name: &str) -> FieldInfo {
         FieldInfo {

@@ -117,19 +117,55 @@ impl<'a> ProgressNotifier<'a> {
     }
 }
 
+/// A [`ParseProgressObserver`] callback captured as data, for test assertions.
+///
+/// One variant per trait method, carrying that method's arguments verbatim.
+/// Recorded in call order by [`TestObserver`], so tests can assert on the
+/// *sequence* of progress events, not just their final values.
 #[cfg(feature = "test-utils")]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProgressEvent {
+    /// [`ParseProgressObserver::on_bytes_scanned`] — absolute byte offset
+    /// from the start of the file.
     BytesScanned(u64),
-    SegmentCompleted { done: usize, total: usize },
-    HeapBytesExtracted { done: u64, total: u64 },
-    NamesResolved { done: usize, total: usize },
+    /// [`ParseProgressObserver::on_segment_completed`] — `done` increments
+    /// by 1 per completed heap segment.
+    SegmentCompleted {
+        /// Segments completed so far, `1..=total`.
+        done: usize,
+        /// Total segments to process.
+        total: usize,
+    },
+    /// [`ParseProgressObserver::on_heap_bytes_extracted`] — `u64` because
+    /// heap byte counts can exceed 4 GB on 32-bit targets.
+    HeapBytesExtracted {
+        /// Heap payload bytes extracted so far.
+        done: u64,
+        /// Total heap payload bytes.
+        total: u64,
+    },
+    /// [`ParseProgressObserver::on_names_resolved`] — `done` advances by
+    /// `chunk_size`, so the last event may be partial.
+    NamesResolved {
+        /// Names resolved so far.
+        done: usize,
+        /// Total names to resolve.
+        total: usize,
+    },
+    /// [`ParseProgressObserver::on_phase_changed`] — the new phase label.
     PhaseChanged(String),
 }
 
+/// A [`ParseProgressObserver`] that records every callback into a `Vec`,
+/// preserving call order.
+///
+/// Test-only: enable the `test-utils` feature to use it as a dev-dependency.
+/// Assert on [`TestObserver::events`] to check both the values reported and
+/// the order they arrived in (monotonicity, phase sequencing).
 #[cfg(feature = "test-utils")]
 #[derive(Debug, Default)]
 pub struct TestObserver {
+    /// Every callback received, in call order.
     pub events: Vec<ProgressEvent>,
 }
 

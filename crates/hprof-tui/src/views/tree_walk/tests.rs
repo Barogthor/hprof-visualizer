@@ -24,7 +24,7 @@ use crate::views::stack_view::{
     CollectionId, EntryIdx, FieldIdx, FrameId, NavigationPathBuilder, RenderCursor, StackState,
     StaticFieldIdx, VarIdx,
 };
-use hprof_engine::{CollectionPage, FieldValue, FrameInfo, LineNumber};
+use hprof_api::{CollectionPage, FieldValue, FrameInfo, LineNumber};
 
 /// Trivial visitor counting how many nodes it has seen.
 struct CountingVisitor {
@@ -248,7 +248,7 @@ fn one_entry_collection(next_id: u64, is_collection: bool) -> CollectionChunks {
     CollectionChunks {
         total_count: 1,
         eager_page: Some(CollectionPage {
-            entries: vec![hprof_engine::EntryInfo {
+            entries: vec![hprof_api::EntryInfo {
                 index: 0,
                 key: None,
                 value: FieldValue::ObjectRef {
@@ -446,7 +446,7 @@ fn st_chunk_pagination() -> (StackState, Vec<VariableInfo>, u64, bool) {
         .expansion
         .expansion_phases
         .insert(var_path, ExpansionPhase::Expanded);
-    let entry = |index: usize| hprof_engine::EntryInfo {
+    let entry = |index: usize| hprof_api::EntryInfo {
         index,
         key: None,
         value: FieldValue::ObjectRef {

@@ -1,6 +1,6 @@
 //! Tests for pagination dispatch and extractors.
 use super::*;
-use crate::engine::FieldValue;
+use hprof_api::FieldValue;
 use hprof_parser::{HprofFile, HprofTestBuilder};
 use std::io::Write;
 
@@ -1612,7 +1612,8 @@ pub(crate) mod skip_index_integration {
 mod degraded_collection {
     use super::skip_index_integration::build_linked_list_with_cycle;
     use super::*;
-    use crate::runtime_warning::{DegradedRegistry, RuntimeWarning, RuntimeWarningLog};
+    use crate::runtime_warning::{DegradedRegistry, RuntimeWarningLog};
+    use hprof_api::RuntimeWarning;
 
     /// A resumed LinkedList walk that hits a cycle degrades gracefully: it
     /// re-walks from the head, returns the correct from-head slice, marks the
@@ -1933,7 +1934,8 @@ fn collection_extractors_are_registered_collections() {
 /// `has_more` must follow the chain actually walked, not the declared `size`.
 mod truthful_pagination {
     use super::*;
-    use crate::runtime_warning::{RuntimeWarning, RuntimeWarningLog};
+    use crate::runtime_warning::RuntimeWarningLog;
+    use hprof_api::RuntimeWarning;
 
     #[test]
     fn linked_list_shorter_than_size_terminates_and_caps_total() {
@@ -2032,8 +2034,8 @@ mod truthful_pagination {
 
     #[test]
     fn engine_get_page_routes_warnings_to_metrics() {
-        use crate::engine::{CollectionBrowser, EngineMetrics};
         use crate::{Engine, EngineConfig};
+        use hprof_api::{CollectionBrowser, EngineMetrics};
 
         let bytes = build_linked_list_fixture_sized(10, 6);
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -2498,8 +2500,8 @@ mod walk_chain_primitive {
 
     use super::skip_index_integration::{build_linked_list_n, build_linked_list_with_cycle};
     use super::*;
-    use crate::engine::FieldInfo;
     use crate::pagination::chain_walker::{ChainSink, ChainStop, walk_chain};
+    use hprof_api::FieldInfo;
 
     /// Records visited node ids; optionally breaks after `stop_after` nodes.
     struct CollectSink {

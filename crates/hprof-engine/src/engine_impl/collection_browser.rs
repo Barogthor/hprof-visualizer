@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use crate::engine::CollectionBrowser;
 use crate::hprof_accessor::HprofAccessor;
 use crate::mutex_ext::MutexExt;
+use hprof_api::CollectionBrowser;
 
 use super::Engine;
 
@@ -47,9 +47,7 @@ impl Engine {
             if !has_complete {
                 if let Some(mut handle) = removed {
                     self.runtime_warnings.push(
-                        crate::runtime_warning::RuntimeWarning::WalkerTerminatedUnexpectedly {
-                            collection_id,
-                        },
+                        hprof_api::RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id },
                     );
                     if let Some(jh) = handle.join_handle.take() {
                         let _ = jh.join();
@@ -155,7 +153,7 @@ impl CollectionBrowser for Engine {
         collection_id: u64,
         offset: usize,
         limit: usize,
-    ) -> Option<crate::engine::CollectionPage> {
+    ) -> Option<hprof_api::CollectionPage> {
         // Phase 1: drain walker (acquires+releases
         // both walkers AND skip_indexes locks).
         // Intentional two-phase approach for deadlock

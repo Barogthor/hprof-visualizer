@@ -1,6 +1,6 @@
 //! Tests for the favorites panel: rendering, scroll state, row metadata, and toggles.
 
-use hprof_engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue, VariableInfo};
+use hprof_api::{CollectionPage, EntryInfo, FieldInfo, FieldValue, VariableInfo};
 use ratatui::{Terminal, backend::TestBackend};
 use std::collections::{HashMap, HashSet};
 

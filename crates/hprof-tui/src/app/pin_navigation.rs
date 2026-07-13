@@ -7,7 +7,7 @@
 //! resume it through [`App::resume_pending_navigation`] once the awaited
 //! resource lands.
 
-use hprof_engine::{FieldValue, NavigationEngine};
+use hprof_api::{FieldValue, NavigationEngine};
 
 use super::App;
 use super::spawner::JobPriority;

@@ -9,10 +9,10 @@ use super::PaginationContext;
 use super::chain_walker::{ChainSink, ChainStop, walk_chain};
 use super::helpers::resolve_total_count;
 use super::skip_index::{SkipCheckpoint, SkipIndex};
-use crate::engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::{decode_fields, extract_int, extract_obj_ref_id, field_value};
 use crate::runtime_warning::{DegradedRegistry, RuntimeWarningLog};
+use hprof_api::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
 
 /// Collects a LinkedList page: records a checkpoint at every node, keeps only the
 /// items inside `[window_start, window_start + limit)`, and stops once the window
@@ -243,7 +243,7 @@ fn degrade_and_rewalk_list(
     {
         super::helpers::emit(
             warnings,
-            crate::runtime_warning::RuntimeWarning::DegradedCollection { collection_id },
+            hprof_api::RuntimeWarning::DegradedCollection { collection_id },
         );
     }
     let mut ctx = PaginationContext::new(offset, limit, None);

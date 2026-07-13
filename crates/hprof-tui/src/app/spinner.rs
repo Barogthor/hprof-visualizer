@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use hprof_engine::NavigationEngine;
+use hprof_api::NavigationEngine;
 
 use super::App;
 

@@ -9,7 +9,7 @@
 //! `FocusFavorites` guard, `input_thread_list`'s `FocusFavorites`/`Tab`
 //! guards, `async_ops`'s async page polls).
 
-use hprof_engine::NavigationEngine;
+use hprof_api::NavigationEngine;
 
 use super::{App, AppAction, Focus, MIN_WIDTH_FAVORITES_PANEL};
 use crate::favorites::PinnedItem;
