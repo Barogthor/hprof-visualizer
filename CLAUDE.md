@@ -34,6 +34,7 @@ cargo fmt -- --check  # Check formatting without modifying
 
 ## Report document
 - When asking for a report, always persist the result in a file preferably markdown in the folder docs/report at the project root.
+- Report filenames must be prefixed with the date: `YYYY-MM-DD-{subject}.md` (e.g. `2026-07-14-parsing-performance-analysis.md`).
 
 ## Review Output Rule
 - Any code review report must be saved under `docs/code-review`.

@@ -25,3 +25,7 @@ dev-profiling = ["dep:tracing"]
 [[bench]]
 name = "first_pass"
 harness = false
+
+[[bench]]
+name = "scan_speed"
+harness = false
