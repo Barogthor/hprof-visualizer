@@ -128,14 +128,17 @@ impl Engine {
         );
     }
 
-    /// Cancels an active walker, joining its thread.
+    /// Cancels an active walker: raises its cancel flag and drops its handle.
+    ///
+    /// Deliberately does **not** join. This runs on the UI thread (collapsing a
+    /// node, switching threads, cancelling a navigation), and a walker's unit of
+    /// work is a file scan — joining one froze the TUI for as long as the walk
+    /// had left to run. The thread observes the flag between chunks and exits on
+    /// its own; its sends then find a dropped receiver, which stops it anyway.
     pub fn cancel_walker(&self, collection_id: u64) {
         let mut walkers = self.walkers.lock_or_recover();
-        if let Some(mut handle) = walkers.remove(&collection_id) {
+        if let Some(handle) = walkers.remove(&collection_id) {
             handle.cancel();
-            if let Some(jh) = handle.join_handle.take() {
-                let _ = jh.join();
-            }
         }
     }
 

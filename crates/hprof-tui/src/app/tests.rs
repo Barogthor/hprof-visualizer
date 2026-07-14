@@ -5961,21 +5961,41 @@ mod dirty_flag {
     /// R1(a) — the tick a walker finishes must repaint: the "Pre-walking…" line
     /// disappears and the final memory figure shows, with no input.
     ///
-    /// Also pins the repaint cadence during the walk: a tick where progress
-    /// stalls must still repaint. The engine status key alone would not do it —
-    /// hence `poll_cycle` keeps `current_walker_info().is_some()` as well.
+    /// Both edges of `walker_info` repaint immediately; the progress counter in
+    /// between is animation, and is throttled (see the cadence test below).
     #[test]
     fn walker_completion_makes_poll_cycle_dirty() {
         let (mut app, _spawner) = app_with_walker_in_progress();
-        assert!(app.poll_cycle(), "an active walker must repaint each tick");
         assert!(
             app.poll_cycle(),
-            "a stalled tick during a walk must still repaint"
+            "the None → Some edge of walker_info must request a redraw"
         );
         finish_walker(&mut app);
         assert!(
             app.poll_cycle(),
             "the Some → None edge of walker_info must request a redraw"
+        );
+    }
+
+    /// The walk's progress counter is an animation, not a mutation: repainting
+    /// it every 16 ms tick is what froze the TUI on Windows, where a console
+    /// flush costs ~80 ms while the pool saturates the machine. The counter is
+    /// throttled to [`WALKER_PROGRESS_REDRAW_INTERVAL`]; between two of those,
+    /// an otherwise-idle tick during a walk must report nothing to redraw.
+    #[test]
+    fn walker_progress_redraw_is_throttled_during_the_walk() {
+        let (mut app, _spawner) = app_with_walker_in_progress();
+        assert!(app.poll_cycle(), "the walker's first tick repaints");
+        assert!(
+            !app.poll_cycle(),
+            "an idle tick during a walk must NOT repaint: it would pin the \
+             loop at 60 Hz against an 80 ms console flush"
+        );
+        app.last_walker_redraw =
+            Some(Instant::now() - WALKER_PROGRESS_REDRAW_INTERVAL - Duration::from_millis(1));
+        assert!(
+            app.poll_cycle(),
+            "once the interval has elapsed, the counter advances again"
         );
     }
 

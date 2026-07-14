@@ -65,6 +65,13 @@ use crate::views::stack_view::{
 /// outranks the latest session warning on the status bar (TUI-13).
 const STATUS_TTL: Duration = Duration::from_secs(3);
 
+/// How often a running walker's progress counter may force a repaint.
+///
+/// The counter is an animation, not a mutation: 4 Hz reads as live to a human,
+/// while the 60 Hz the tick loop would otherwise demand pins the event loop
+/// against a console flush that costs ~80 ms under walker load on Windows.
+const WALKER_PROGRESS_REDRAW_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Minimum terminal width to show the favorites panel.
 const MIN_WIDTH_FAVORITES_PANEL: u16 = 120;
 
@@ -129,6 +136,10 @@ pub struct App<E: NavigationEngine> {
     spinner: Spinner,
     /// Earliest instant the preview may be refreshed after a selection change.
     preview_dirty_since: Option<Instant>,
+    /// Instant of the last repaint requested by a running walker's progress
+    /// counter, or `None` while no walker is active. Doubles as the "a walker
+    /// was active last tick" flag, so both edges are detectable.
+    last_walker_redraw: Option<Instant>,
     /// Last-seen engine status-bar inputs, for the dirty-flag's engine-edge
     /// detection (R1).
     last_status_key: Option<layout::EngineStatusKey>,
@@ -195,6 +206,7 @@ impl<E: NavigationEngine> App<E> {
             pending_navigation: None,
             spinner: Spinner::new(),
             preview_dirty_since: None,
+            last_walker_redraw: None,
             last_status_key: None,
             keymap,
         }

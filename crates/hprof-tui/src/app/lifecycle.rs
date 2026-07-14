@@ -9,13 +9,13 @@
 //! panic via `Drop`.
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyEventKind};
 use hprof_api::NavigationEngine;
 use ratatui::{Terminal, backend::CrosstermBackend};
 
-use super::{App, AppAction};
+use super::{App, AppAction, WALKER_PROGRESS_REDRAW_INTERVAL};
 use crate::{input, keymap::Keymap};
 
 /// RAII guard ensuring terminal cleanup on drop, even if a panic occurs.
@@ -63,8 +63,7 @@ pub fn run_tui<E: NavigationEngine + Send + Sync + 'static>(
     // Guard created before `Terminal::new`: if terminal init fails,
     // raw mode and alternate screen are still restored.
     let _guard = TerminalGuard;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
     run_loop(&mut terminal, engine, filename, keymap)
 }
@@ -131,8 +130,32 @@ impl<E: NavigationEngine + Send + Sync + 'static> App<E> {
         dirty |= self.update_spinner_state();
         dirty |= self.maybe_refresh_preview();
         dirty |= self.spinner.is_animating();
-        dirty |= self.current_walker_info().is_some();
+        dirty |= self.walker_progress_dirty();
         dirty |= self.engine_status_changed();
         dirty
+    }
+
+    /// Whether a running walker's progress counter needs repainting this tick.
+    ///
+    /// Both edges of `current_walker_info` repaint at once: the walk's line
+    /// appearing and, on completion, disappearing in favour of the final
+    /// figure. The counter *between* those edges is an animation, so it is
+    /// throttled to [`WALKER_PROGRESS_REDRAW_INTERVAL`].
+    ///
+    /// Repainting it on every 16 ms tick is what froze the TUI: on Windows a
+    /// console flush costs ~80 ms while the pool saturates the machine, so a
+    /// redraw demanded at 60 Hz pins the event loop and starves input.
+    fn walker_progress_dirty(&mut self) -> bool {
+        let Some(_) = self.current_walker_info() else {
+            return self.last_walker_redraw.take().is_some();
+        };
+        let now = Instant::now();
+        match self.last_walker_redraw {
+            Some(last) if now.duration_since(last) < WALKER_PROGRESS_REDRAW_INTERVAL => false,
+            _ => {
+                self.last_walker_redraw = Some(now);
+                true
+            }
+        }
     }
 }

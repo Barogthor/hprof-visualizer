@@ -26,6 +26,24 @@ pub(crate) const MAX_WALKERS: usize = 8;
 /// Number of entries between channel batch sends.
 const BATCH_SEND_INTERVAL: usize = 1000;
 
+/// Number of table heads bulk-resolved per [`HprofAccessor::batch_find_instances`]
+/// call in the pre-resolve phase.
+///
+/// This is a *file-scan* cadence and has nothing to do with
+/// [`BATCH_SEND_INTERVAL`], which is a *channel-send* cadence — conflating the
+/// two is what made the walk pathological. A batch lookup groups its ids by
+/// segment and scans each segment any id maps to, so its cost is driven by the
+/// number of segments touched, **not** by the number of ids: a few hundred
+/// scattered ids already hit every segment of a multi-GB dump. Chunking the
+/// heads therefore re-scans the whole file once per chunk. On the 4.48 GB
+/// fixture, 200k heads in 1000-id chunks meant ~200 full scans and a 24 s
+/// pre-resolve, during which the rayon fan-out inside the scan starved the UI
+/// thread of every core.
+///
+/// Kept finite (rather than resolving all heads in one call) so the D4.3 memory
+/// budget is still checked as the offset cache grows.
+const PRE_RESOLVE_CHUNK: usize = 65_536;
+
 /// Messages sent from the background walker thread to
 /// the engine via `mpsc::channel`.
 pub(crate) enum WalkMessage {
@@ -61,9 +79,31 @@ fn budget_exceeded(accessor: &dyn HprofAccessor, counter: &MemoryCounter) -> boo
     if budget == 0 {
         return false;
     }
-    let used = counter.current()
-        + hprof_api::fxhashmap_memory_size::<u64, u64>(accessor.offset_capacity());
-    used as f64 > budget as f64 * EVICTION_TRIGGER
+    used_bytes(accessor, counter) as f64 > budget as f64 * EVICTION_TRIGGER
+}
+
+/// Bytes currently charged against the budget: the counter plus the
+/// non-evictable offset cache.
+fn used_bytes(accessor: &dyn HprofAccessor, counter: &MemoryCounter) -> usize {
+    counter.current() + hprof_api::fxhashmap_memory_size::<u64, u64>(accessor.offset_capacity())
+}
+
+/// How many table heads the next pre-resolve batch may take.
+///
+/// [`PRE_RESOLVE_CHUNK`], capped by the number of offsets the remaining budget
+/// can still hold — the offset cache grows by one entry per head resolved, and
+/// the budget is only checked *between* batches, so an uncapped batch could
+/// overshoot it wholesale. With a real-world budget the cap never binds and the
+/// chunk stays large; with a tight one it shrinks and the guard still trips.
+fn pre_resolve_chunk(accessor: &dyn HprofAccessor, counter: &MemoryCounter) -> usize {
+    let budget = counter.budget();
+    if budget == 0 {
+        return PRE_RESOLVE_CHUNK;
+    }
+    let ceiling = (budget as f64 * EVICTION_TRIGGER) as usize;
+    let headroom = ceiling.saturating_sub(used_bytes(accessor, counter));
+    let per_offset = hprof_api::fxhashmap_memory_size::<u64, u64>(1).max(1);
+    (headroom / per_offset).clamp(1, PRE_RESOLVE_CHUNK)
 }
 
 /// [`ChainSink`] for the background pre-walk: counts entries, drops a checkpoint
@@ -302,11 +342,11 @@ fn walk_hash_map(
     };
 
     // Multi-level chain batching: batch-resolve all non-zero table heads, in
-    // BATCH_SEND_INTERVAL-sized chunks. This bulk resolve is itself a growth
-    // path for the non-evictable offset cache (it can materialise the whole
-    // table in one shot for a shallow/unchained map), so the D4.3 budget guard
-    // is checked between chunks — the same cadence used by the entry-by-entry
-    // walk below — rather than only after the sink loop starts.
+    // PRE_RESOLVE_CHUNK-sized chunks. This bulk resolve is itself a growth path
+    // for the non-evictable offset cache (it can materialise the whole table in
+    // one shot for a shallow/unchained map), so the D4.3 budget guard — and the
+    // cancel flag, which the UI raises when the node is collapsed — are checked
+    // between chunks.
     let uncached_heads: Vec<u64> = table_elements
         .iter()
         .copied()
@@ -316,9 +356,16 @@ fn walk_hash_map(
     // For non-ConcurrentHashMap: decode each head's `next` field to collect
     // depth-1 node IDs, resolved in a second budget-checked pass below.
     let mut depth1_ids: Vec<u64> = Vec::new();
-    for chunk in uncached_heads.chunks(BATCH_SEND_INTERVAL) {
-        let batch = accessor.batch_find_instances(chunk);
+    let mut cursor = 0;
+    while cursor < uncached_heads.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let take = pre_resolve_chunk(accessor, counter);
+        let end = (cursor + take).min(uncached_heads.len());
+        let batch = accessor.batch_find_instances(&uncached_heads[cursor..end]);
         accessor.insert_offset_batch(&batch.offsets);
+        cursor = end;
 
         if !concurrent {
             for head_raw in batch.instances.values() {
@@ -336,9 +383,16 @@ fn walk_hash_map(
         }
     }
 
-    for chunk in depth1_ids.chunks(BATCH_SEND_INTERVAL) {
-        let batch2 = accessor.batch_find_instances(chunk);
+    let mut cursor = 0;
+    while cursor < depth1_ids.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let take = pre_resolve_chunk(accessor, counter);
+        let end = (cursor + take).min(depth1_ids.len());
+        let batch2 = accessor.batch_find_instances(&depth1_ids[cursor..end]);
         accessor.insert_offset_batch(&batch2.offsets);
+        cursor = end;
 
         if budget_exceeded(accessor, counter) {
             cancel.store(true, Ordering::Relaxed);
@@ -749,6 +803,44 @@ mod tests {
             assert!(
                 hfile.index.contains_offset(&head_id),
                 "head node 0x{head_id:X} must be in OffsetCache"
+            );
+        }
+    }
+
+    /// A cancelled walk must abandon the bulk pre-resolve at once.
+    ///
+    /// The pre-resolve loops in [`walk_hash_map`] call `batch_find_instances` on
+    /// every uncached table head — on a 200k-entry map that is ~200 chunks of
+    /// full-file lookups. They used to check only `budget_exceeded`, never
+    /// `cancel`, so cancellation latency was unbounded. Since `cancel_walker`
+    /// *joins* the walker from the UI thread, that froze the TUI for the whole
+    /// pre-resolve when a walking node was collapsed.
+    ///
+    /// Observable without a spy: the pre-resolve is the only thing that puts the
+    /// table heads in the offset cache, via `insert_offset_batch`.
+    #[test]
+    fn cancelled_walk_skips_the_bulk_pre_resolve() {
+        let hfile = hfile_from_bytes(&build_hashmap(500, 1));
+        let (tx, _rx) = mpsc::channel(); // held: prove `cancel` stops it, not a disconnect
+        let progress = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(true)); // cancelled before it starts
+
+        let hfile_arc: Arc<dyn HprofAccessor + Send + Sync> =
+            Arc::clone(&hfile) as Arc<dyn HprofAccessor + Send + Sync>;
+        walk_collection_background(
+            hfile_arc,
+            0x100,
+            tx,
+            progress,
+            cancel,
+            Arc::new(MemoryCounter::new(u64::MAX)),
+        );
+
+        for i in 0..500usize {
+            let head_id = 0x200u64 + i as u64;
+            assert!(
+                !hfile.index.contains_offset(&head_id),
+                "a cancelled walk must not pre-resolve head 0x{head_id:X}"
             );
         }
     }
