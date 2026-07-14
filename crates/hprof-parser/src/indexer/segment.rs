@@ -126,9 +126,6 @@ impl SegmentFilterBuilder {
     ///
     /// Repeated calls for the same `slice_index` append. A higher `slice_index`
     /// closes the open slice. `slice_index` must never decrease.
-    // PERF-01 lands this API ahead of its only production caller (PERF-02's
-    // parallel heap-extraction path), so it is only exercised by tests today.
-    #[allow(dead_code)]
     pub(crate) fn add_bucket(&mut self, slice_index: usize, mut ids: Vec<u64>) {
         debug_assert!(
             self.current_slice.is_none_or(|open| slice_index >= open),
@@ -149,6 +146,7 @@ impl SegmentFilterBuilder {
     ///
     /// Single-ID form of [`add_bucket`](SegmentFilterBuilder::add_bucket), with
     /// the same ordering requirement.
+    #[cfg(test)]
     pub(crate) fn add(&mut self, data_offset: usize, id: u64) {
         let slice_index = data_offset / SEGMENT_SIZE;
         debug_assert!(

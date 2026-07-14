@@ -48,14 +48,6 @@ pub(super) struct RawThreadObject {
     pub(super) thread_serial: u32,
 }
 
-/// Object ID at a data offset, used for segment filter
-/// construction.
-#[derive(Debug)]
-pub(super) struct FilterEntry {
-    pub(super) data_offset: usize,
-    pub(super) object_id: u64,
-}
-
 /// A `CLASS_DUMP` sub-record paired with its class
 /// object ID.
 #[derive(Debug)]
