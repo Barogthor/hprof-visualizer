@@ -276,6 +276,8 @@ pub(crate) fn batch_lookup_by_filter(
 
 #[cfg(test)]
 mod tests {
+    use hprof_api::MemoryBudget;
+
     use super::*;
     use crate::indexer::HeapRecordRange;
     use crate::indexer::segment::SegmentFilterBuilder;
@@ -305,7 +307,7 @@ mod tests {
     /// Builds a SegmentFilter from raw IDs for
     /// segment 0.
     fn build_filter_seg0(ids: &[u64]) -> Vec<SegmentFilter> {
-        let mut builder = SegmentFilterBuilder::new();
+        let mut builder = SegmentFilterBuilder::new(MemoryBudget::Unlimited);
         for &id in ids {
             builder.add(0, id);
         }
@@ -535,10 +537,10 @@ mod tests {
         // This test's only assertion is the absence of a panic: reaching
         // the end of the function body is the pass condition (PAR-11).
         let id_size = IdSize::Eight;
-        let mut b1 = SegmentFilterBuilder::new();
+        let mut b1 = SegmentFilterBuilder::new(MemoryBudget::Unlimited);
         b1.add(2 * SEGMENT_SIZE, 0xA);
         let (mut f_hi, _) = b1.finish();
-        let mut b0 = SegmentFilterBuilder::new();
+        let mut b0 = SegmentFilterBuilder::new(MemoryBudget::Unlimited);
         b0.add(0, 0xB);
         let (mut f_lo, _) = b0.finish();
         let mut filters = Vec::new();

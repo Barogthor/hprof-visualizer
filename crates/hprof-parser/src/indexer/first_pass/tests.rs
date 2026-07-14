@@ -2215,7 +2215,7 @@ mod chunked_extraction_tests {
 
     fn empty_extraction_output() -> HeapExtractionOutput {
         HeapExtractionOutput {
-            seg_builder: SegmentFilterBuilder::new(),
+            seg_builder: SegmentFilterBuilder::new(MemoryBudget::Unlimited),
             segment_entry_points: Vec::new(),
             raw_frame_roots: Vec::new(),
             raw_thread_objects: Vec::new(),

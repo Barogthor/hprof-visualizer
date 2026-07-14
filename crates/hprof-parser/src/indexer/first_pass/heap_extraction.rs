@@ -273,7 +273,7 @@ pub(super) fn extract_all(
     notifier: &mut ProgressNotifier,
 ) -> HeapExtractionOutput {
     let mut output = HeapExtractionOutput {
-        seg_builder: SegmentFilterBuilder::new(),
+        seg_builder: SegmentFilterBuilder::new(budget),
         segment_entry_points: Vec::new(),
         raw_frame_roots: Vec::new(),
         raw_thread_objects: Vec::new(),
