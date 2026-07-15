@@ -1669,9 +1669,14 @@ mod builder_tests {
         assert_eq!(parsing_result.chunks.len(), 1);
         let result = &parsing_result.chunks[0];
 
-        // filter_ids: INSTANCE + OBJ_ARRAY + PRIM_ARRAY
-        assert_eq!(result.filter_ids.len(), 3);
-        let fids: Vec<u64> = result.filter_ids.iter().map(|e| e.object_id).collect();
+        // filter buckets: INSTANCE + OBJ_ARRAY + PRIM_ARRAY
+        let fids: Vec<u64> = result
+            .filter_buckets
+            .buckets()
+            .iter()
+            .flat_map(|b| b.ids.iter().copied())
+            .collect();
+        assert_eq!(fids.len(), 3);
         assert!(fids.contains(&200));
         assert!(fids.contains(&300));
         assert!(fids.contains(&600));
@@ -2215,7 +2220,7 @@ mod chunked_extraction_tests {
 
     fn empty_extraction_output() -> HeapExtractionOutput {
         HeapExtractionOutput {
-            seg_builder: SegmentFilterBuilder::new(),
+            seg_builder: SegmentFilterBuilder::new(MemoryBudget::Unlimited),
             segment_entry_points: Vec::new(),
             raw_frame_roots: Vec::new(),
             raw_thread_objects: Vec::new(),
@@ -2244,7 +2249,12 @@ mod chunked_extraction_tests {
         assert_eq!(result.chunks.len(), 3, "6 records / 2 per chunk = 3 chunks");
         for chunk in &result.chunks {
             assert_eq!(
-                chunk.filter_ids.len(),
+                chunk
+                    .filter_buckets
+                    .buckets()
+                    .iter()
+                    .map(|b| b.ids.len())
+                    .sum::<usize>(),
                 2,
                 "each chunk should have 2 filter IDs"
             );
@@ -2262,7 +2272,15 @@ mod chunked_extraction_tests {
         }
         let single = extract_heap_segment(&payload, 0, id_size, usize::MAX);
         assert_eq!(single.chunks.len(), 1, "large max → single chunk");
-        assert_eq!(single.chunks[0].filter_ids.len(), 6);
+        assert_eq!(
+            single.chunks[0]
+                .filter_buckets
+                .buckets()
+                .iter()
+                .map(|b| b.ids.len())
+                .sum::<usize>(),
+            6
+        );
     }
 
     /// 5.3: chunk boundary exactly at sub-record end
@@ -2279,8 +2297,24 @@ mod chunked_extraction_tests {
         let max_chunk = 66;
         let result = extract_heap_segment(&payload, 0, id_size, max_chunk);
         assert_eq!(result.chunks.len(), 2);
-        assert_eq!(result.chunks[0].filter_ids.len(), 2);
-        assert_eq!(result.chunks[1].filter_ids.len(), 2);
+        assert_eq!(
+            result.chunks[0]
+                .filter_buckets
+                .buckets()
+                .iter()
+                .map(|b| b.ids.len())
+                .sum::<usize>(),
+            2
+        );
+        assert_eq!(
+            result.chunks[1]
+                .filter_buckets
+                .buckets()
+                .iter()
+                .map(|b| b.ids.len())
+                .sum::<usize>(),
+            2
+        );
     }
 
     /// 5.4: mixed sub-records; single vs multi-chunk
@@ -2321,7 +2355,7 @@ mod chunked_extraction_tests {
             "class_dumps count must match",
         );
 
-        // Verify filter_ids equivalence via
+        // Verify filter buckets equivalence via
         // segment_filters (AC3)
         let (filters_s, _) = out_s.seg_builder.finish();
         let (filters_m, _) = out_m.seg_builder.finish();
@@ -2329,7 +2363,7 @@ mod chunked_extraction_tests {
             filters_s.len(),
             filters_m.len(),
             "segment_filter count must match \
-             (validates filter_ids identity)"
+             (validates filter buckets identity)"
         );
     }
 
@@ -2438,15 +2472,27 @@ mod chunked_extraction_tests {
         let unchunked = extract_heap_segment(&payload, 0, id_size, usize::MAX);
 
         // Both must find exactly 2 records (break on 3rd)
-        let c_total: usize = chunked.chunks.iter().map(|c| c.filter_ids.len()).sum();
-        let u_total: usize = unchunked.chunks.iter().map(|c| c.filter_ids.len()).sum();
+        let c_total: usize = chunked
+            .chunks
+            .iter()
+            .flat_map(|c| c.filter_buckets.buckets())
+            .map(|b| b.ids.len())
+            .sum();
+        let u_total: usize = unchunked
+            .chunks
+            .iter()
+            .flat_map(|c| c.filter_buckets.buckets())
+            .map(|b| b.ids.len())
+            .sum();
         assert_eq!(c_total, 2);
         assert_eq!(u_total, 2);
     }
 
-    /// 5.8: data_offset correctness across chunks
+    /// 5.8: slice_index correctness across chunks
     #[test]
     fn data_offset_correctness_across_chunks() {
+        use crate::indexer::segment::SEGMENT_SIZE;
+
         let id_size = IdSize::Eight;
         let field_data = [0u8; 8];
         let data_offset = 500usize;
@@ -2463,16 +2509,20 @@ mod chunked_extraction_tests {
         let result = extract_heap_segment(&payload, data_offset, id_size, 40);
         assert!(result.chunks.len() > 1, "must produce multiple chunks");
 
-        // Verify every FilterEntry.data_offset uses
-        // absolute offsets
+        // The per-object absolute offset is no longer
+        // represented; the absolute-offset → slice_index
+        // mapping is covered by the `BucketAccumulator`
+        // boundary tests
+        // (`crossing_one_boundary_yields_two_ascending_buckets`).
+        // Here we assert every bucket lands in the slice
+        // that `data_offset` (500) falls into: slice 0.
+        let expected_slice = data_offset / SEGMENT_SIZE;
         for chunk in &result.chunks {
-            for f in &chunk.filter_ids {
-                assert!(
-                    f.data_offset >= data_offset,
-                    "filter data_offset {} must be \
-                     >= data_offset {}",
-                    f.data_offset,
-                    data_offset,
+            for bucket in chunk.filter_buckets.buckets() {
+                assert_eq!(
+                    bucket.slice_index, expected_slice,
+                    "bucket slice_index {} must match data_offset slice {}",
+                    bucket.slice_index, expected_slice,
                 );
             }
         }

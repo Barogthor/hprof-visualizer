@@ -7,11 +7,11 @@ use hprof_api::{MemoryBudget, ProgressNotifier};
 
 use super::hprof_primitives::PARALLEL_THRESHOLD;
 use super::offset_lookup::{EntryPointTracker, SegmentEntryPoint};
-use super::{ClassDumpEntry, FilterEntry, HeapExtractionOutput, RawFrameRoot, RawThreadObject};
+use super::{ClassDumpEntry, HeapExtractionOutput, RawFrameRoot, RawThreadObject};
 use crate::format::IdSize;
 use crate::heap_reader::{HeapSubRecord, HeapSubRecordIter};
 use crate::indexer::HeapRecordRange;
-use crate::indexer::segment::SegmentFilterBuilder;
+use crate::indexer::segment::{SEGMENT_SIZE, SegmentFilterBuilder};
 use crate::warning::{ParseWarning, WarningSink};
 
 /// Estimated average size (in bytes) of a heap
@@ -20,9 +20,79 @@ use crate::warning::{ParseWarning, WarningSink};
 /// typical Java heap dumps.
 const AVG_HEAP_RECORD_SIZE_ESTIMATE: usize = 40;
 
+/// Every object ID found in one 64 MiB file slice.
+///
+/// The unit the [`SegmentFilterBuilder`] consumes: one slice's worth of IDs,
+/// grouped by the worker that decoded them rather than by the main thread.
+pub(super) struct FilterBucket {
+    /// `data_offset / SEGMENT_SIZE` of every ID in `ids`.
+    pub(super) slice_index: usize,
+    /// Object IDs (`u64`) decoded from this slice, in insertion order.
+    pub(super) ids: Vec<u64>,
+}
+
+/// Groups object IDs by the 64 MiB slice that contains them.
+///
+/// `tag_pos` increases monotonically within a chunk, so a new ID can only extend
+/// the last bucket or open a new one — a single comparison, no map lookup.
+pub(super) struct BucketAccumulator {
+    buckets: Vec<FilterBucket>,
+    /// Capacity reserved for the first bucket, from the chunk's record estimate.
+    cap_hint: usize,
+}
+
+impl BucketAccumulator {
+    /// Creates an empty accumulator.
+    ///
+    /// ## Parameters
+    /// - `cap_hint`: estimated ID count for the chunk. Reserved on the first
+    ///   bucket only; a chunk straddling a slice boundary lets later buckets grow
+    ///   normally rather than over-reserving for each.
+    pub(super) fn new(cap_hint: usize) -> Self {
+        Self {
+            buckets: Vec::new(),
+            cap_hint,
+        }
+    }
+
+    /// Records `id`, found at absolute file offset `tag_pos`.
+    pub(super) fn push_id(&mut self, tag_pos: usize, id: u64) {
+        let slice_index = tag_pos / SEGMENT_SIZE;
+        match self.buckets.last_mut() {
+            Some(bucket) if bucket.slice_index == slice_index => bucket.ids.push(id),
+            _ => {
+                let capacity = if self.buckets.is_empty() {
+                    self.cap_hint
+                } else {
+                    0
+                };
+                let mut ids = Vec::with_capacity(capacity);
+                ids.push(id);
+                self.buckets.push(FilterBucket { slice_index, ids });
+            }
+        }
+    }
+
+    /// Returns `true` when no ID was recorded.
+    pub(super) fn is_empty(&self) -> bool {
+        self.buckets.is_empty()
+    }
+
+    /// Consumes the accumulator, yielding its buckets in ascending slice order.
+    pub(super) fn into_buckets(self) -> Vec<FilterBucket> {
+        self.buckets
+    }
+
+    /// Borrows the accumulated buckets in ascending slice order.
+    #[cfg(test)]
+    pub(super) fn buckets(&self) -> &[FilterBucket] {
+        &self.buckets
+    }
+}
+
 /// Per-worker output from heap segment extraction.
 pub(super) struct HeapSegmentResult {
-    pub(super) filter_ids: Vec<FilterEntry>,
+    pub(super) filter_buckets: BucketAccumulator,
     pub(super) segment_entry_points: Vec<SegmentEntryPoint>,
     pub(super) raw_frame_roots: Vec<RawFrameRoot>,
     pub(super) raw_thread_objects: Vec<RawThreadObject>,
@@ -35,18 +105,18 @@ pub(super) struct HeapSegmentResult {
 
 impl HeapSegmentResult {
     fn is_empty(&self) -> bool {
-        self.filter_ids.is_empty()
+        self.filter_buckets.is_empty()
             && self.class_dumps.is_empty()
             && self.raw_frame_roots.is_empty()
             && self.raw_thread_objects.is_empty()
             && self.warnings.is_empty()
     }
 
-    /// Creates a result with pre-allocated capacity for
-    /// `filter_ids` based on an estimated record count.
+    /// Creates a result whose bucket accumulator reserves capacity for an
+    /// estimated `est` object IDs.
     pub(super) fn new_with_capacity(est: usize) -> Self {
         Self {
-            filter_ids: Vec::with_capacity(est),
+            filter_buckets: BucketAccumulator::new(est),
             segment_entry_points: Vec::new(),
             raw_frame_roots: Vec::new(),
             raw_thread_objects: Vec::new(),
@@ -141,23 +211,10 @@ pub(super) fn extract_heap_segment(
                     info,
                 });
             }
-            HeapSubRecord::Instance { id, .. } => {
-                result.filter_ids.push(FilterEntry {
-                    data_offset: tag_pos,
-                    object_id: id,
-                });
-            }
-            HeapSubRecord::ObjectArray { id, .. } => {
-                result.filter_ids.push(FilterEntry {
-                    data_offset: tag_pos,
-                    object_id: id,
-                });
-            }
-            HeapSubRecord::PrimArray { id, .. } => {
-                result.filter_ids.push(FilterEntry {
-                    data_offset: tag_pos,
-                    object_id: id,
-                });
+            HeapSubRecord::Instance { id, .. }
+            | HeapSubRecord::ObjectArray { id, .. }
+            | HeapSubRecord::PrimArray { id, .. } => {
+                result.filter_buckets.push_id(tag_pos, id);
             }
             HeapSubRecord::GcRootOther { .. } => {}
         }
@@ -195,8 +252,10 @@ pub(super) fn merge_segment_result(
     output: &mut HeapExtractionOutput,
     seg_result: HeapSegmentResult,
 ) {
-    for entry in seg_result.filter_ids {
-        output.seg_builder.add(entry.data_offset, entry.object_id);
+    for bucket in seg_result.filter_buckets.into_buckets() {
+        output
+            .seg_builder
+            .add_bucket(bucket.slice_index, bucket.ids);
     }
     for ep in seg_result.segment_entry_points {
         let already = output
@@ -273,7 +332,7 @@ pub(super) fn extract_all(
     notifier: &mut ProgressNotifier,
 ) -> HeapExtractionOutput {
     let mut output = HeapExtractionOutput {
-        seg_builder: SegmentFilterBuilder::new(),
+        seg_builder: SegmentFilterBuilder::new(budget),
         segment_entry_points: Vec::new(),
         raw_frame_roots: Vec::new(),
         raw_thread_objects: Vec::new(),
@@ -385,4 +444,56 @@ pub(super) fn extract_all(
     }
 
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_in_one_slice_yield_one_bucket_in_insertion_order() {
+        let mut acc = BucketAccumulator::new(0);
+        acc.push_id(0, 10);
+        acc.push_id(100, 11);
+        acc.push_id(SEGMENT_SIZE - 1, 12);
+        let buckets = acc.into_buckets();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].slice_index, 0);
+        assert_eq!(buckets[0].ids, vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn crossing_one_boundary_yields_two_ascending_buckets() {
+        let mut acc = BucketAccumulator::new(0);
+        acc.push_id(SEGMENT_SIZE - 1, 10);
+        acc.push_id(SEGMENT_SIZE, 11);
+        acc.push_id(SEGMENT_SIZE + 5, 12);
+        let buckets = acc.into_buckets();
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0].slice_index, 0);
+        assert_eq!(buckets[0].ids, vec![10]);
+        assert_eq!(buckets[1].slice_index, 1);
+        assert_eq!(buckets[1].ids, vec![11, 12]);
+    }
+
+    #[test]
+    fn crossing_two_boundaries_yields_three_ascending_buckets() {
+        let mut acc = BucketAccumulator::new(0);
+        acc.push_id(0, 10);
+        acc.push_id(SEGMENT_SIZE, 11);
+        acc.push_id(2 * SEGMENT_SIZE, 12);
+        let buckets = acc.into_buckets();
+        let indices: Vec<usize> = buckets.iter().map(|b| b.slice_index).collect();
+        assert_eq!(indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn no_ids_yields_no_buckets() {
+        let acc = BucketAccumulator::new(64);
+        assert!(acc.is_empty());
+        assert!(
+            acc.into_buckets().is_empty(),
+            "an empty accumulator must not emit a bucket"
+        );
+    }
 }
