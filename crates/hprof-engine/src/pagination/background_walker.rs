@@ -5,16 +5,19 @@
 //! skip-index checkpoints incrementally. Deep page jumps
 //! become fast once the walker has covered that range.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
-use rustc_hash::FxHashSet;
-
+use crate::cache::MemoryCounter;
+use crate::cache::lru::EVICTION_TRIGGER;
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::decode_fields;
 use crate::resolvers::extract_obj_ref_id;
+use hprof_api::FieldInfo;
 
+use super::chain_walker::{ChainSink, walk_chain};
 use super::skip_index::{SKIP_INTERVAL, SkipCheckpoint};
 
 /// Maximum number of concurrent background walkers.
@@ -22,6 +25,24 @@ pub(crate) const MAX_WALKERS: usize = 8;
 
 /// Number of entries between channel batch sends.
 const BATCH_SEND_INTERVAL: usize = 1000;
+
+/// Number of table heads bulk-resolved per [`HprofAccessor::batch_find_instances`]
+/// call in the pre-resolve phase.
+///
+/// This is a *file-scan* cadence and has nothing to do with
+/// [`BATCH_SEND_INTERVAL`], which is a *channel-send* cadence — conflating the
+/// two is what made the walk pathological. A batch lookup groups its ids by
+/// segment and scans each segment any id maps to, so its cost is driven by the
+/// number of segments touched, **not** by the number of ids: a few hundred
+/// scattered ids already hit every segment of a multi-GB dump. Chunking the
+/// heads therefore re-scans the whole file once per chunk. On the 4.48 GB
+/// fixture, 200k heads in 1000-id chunks meant ~200 full scans and a 24 s
+/// pre-resolve, during which the rayon fan-out inside the scan starved the UI
+/// thread of every core.
+///
+/// Kept finite (rather than resolving all heads in one call) so the D4.3 memory
+/// budget is still checked as the offset cache grows.
+const PRE_RESOLVE_CHUNK: usize = 65_536;
 
 /// Messages sent from the background walker thread to
 /// the engine via `mpsc::channel`.
@@ -34,6 +55,154 @@ pub(crate) enum WalkMessage {
     },
     /// Walk completed — all entries traversed.
     Complete,
+}
+
+/// Checkpoint flavour a [`BackgroundSink`] records. Set per bucket for a HashMap
+/// (the slot index changes); fixed for a LinkedList.
+enum CheckpointStyle {
+    Map { slot: usize },
+    List,
+}
+
+/// D4.3: `true` when live usage — `counter.current()` plus the accessor's live,
+/// non-evictable offset-cache footprint — exceeds `EVICTION_TRIGGER * counter.budget()`.
+///
+/// Deliberate deviation from D4.3 (which specifies a 1.0 cut-off): the walker
+/// self-cancels at the object-cache eviction threshold (`EVICTION_TRIGGER`, 0.80),
+/// not at 100%. The offset cache the walker fills is non-evictable, so stopping it
+/// is the only defence against that growth; erring below the budget is
+/// conservative by design. Accepted per the 2026-07-12 review remediation (MAJ-7).
+///
+/// `budget == 0` means unlimited (D7) — always returns `false` in that case.
+fn budget_exceeded(accessor: &dyn HprofAccessor, counter: &MemoryCounter) -> bool {
+    let budget = counter.budget();
+    if budget == 0 {
+        return false;
+    }
+    used_bytes(accessor, counter) as f64 > budget as f64 * EVICTION_TRIGGER
+}
+
+/// Bytes currently charged against the budget: the counter plus the
+/// non-evictable offset cache.
+fn used_bytes(accessor: &dyn HprofAccessor, counter: &MemoryCounter) -> usize {
+    counter.current() + hprof_api::fxhashmap_memory_size::<u64, u64>(accessor.offset_capacity())
+}
+
+/// How many table heads the next pre-resolve batch may take.
+///
+/// [`PRE_RESOLVE_CHUNK`], capped by the number of offsets the remaining budget
+/// can still hold — the offset cache grows by one entry per head resolved, and
+/// the budget is only checked *between* batches, so an uncapped batch could
+/// overshoot it wholesale. With a real-world budget the cap never binds and the
+/// chunk stays large; with a tight one it shrinks and the guard still trips.
+fn pre_resolve_chunk(accessor: &dyn HprofAccessor, counter: &MemoryCounter) -> usize {
+    let budget = counter.budget();
+    if budget == 0 {
+        return PRE_RESOLVE_CHUNK;
+    }
+    let ceiling = (budget as f64 * EVICTION_TRIGGER) as usize;
+    let headroom = ceiling.saturating_sub(used_bytes(accessor, counter));
+    let per_offset = hprof_api::fxhashmap_memory_size::<u64, u64>(1).max(1);
+    (headroom / per_offset).clamp(1, PRE_RESOLVE_CHUNK)
+}
+
+/// [`ChainSink`] for the background pre-walk: counts entries, drops a checkpoint
+/// every `SKIP_INTERVAL`, batch-sends every `BATCH_SEND_INTERVAL`, and stops the
+/// walk when cancellation is requested.
+struct BackgroundSink<'a> {
+    tx: &'a Sender<WalkMessage>,
+    progress: &'a Arc<AtomicUsize>,
+    cancel: &'a Arc<AtomicBool>,
+    /// Read live every `BATCH_SEND_INTERVAL` for the memory budget guard
+    /// (D4.3) — the offset cache it reports is non-evictable, so growth is
+    /// checked, not just counted.
+    accessor: &'a dyn HprofAccessor,
+    counter: Arc<MemoryCounter>,
+    style: CheckpointStyle,
+    batch_buf: Vec<(usize, SkipCheckpoint)>,
+    entry_count: usize,
+    /// Set when a `tx.send` failed — the driver stops walking further buckets.
+    disconnected: bool,
+}
+
+impl<'a> BackgroundSink<'a> {
+    fn new(
+        tx: &'a Sender<WalkMessage>,
+        progress: &'a Arc<AtomicUsize>,
+        cancel: &'a Arc<AtomicBool>,
+        accessor: &'a dyn HprofAccessor,
+        counter: Arc<MemoryCounter>,
+        style: CheckpointStyle,
+    ) -> Self {
+        Self {
+            tx,
+            progress,
+            cancel,
+            accessor,
+            counter,
+            style,
+            batch_buf: Vec::new(),
+            entry_count: 0,
+            disconnected: false,
+        }
+    }
+
+    fn checkpoint(&self, node_id: u64) -> SkipCheckpoint {
+        match self.style {
+            CheckpointStyle::Map { slot } => SkipCheckpoint::HashMapSlot {
+                slot_index: slot,
+                node_id,
+            },
+            CheckpointStyle::List => SkipCheckpoint::LinkedListNode { node_id },
+        }
+    }
+
+    /// Sends any buffered checkpoints. Marks `disconnected` if the receiver is gone.
+    fn flush(&mut self) {
+        if self.batch_buf.is_empty() {
+            return;
+        }
+        if self
+            .tx
+            .send(WalkMessage::Batch {
+                checkpoints: std::mem::take(&mut self.batch_buf),
+            })
+            .is_err()
+        {
+            self.disconnected = true;
+        }
+    }
+}
+
+impl ChainSink for BackgroundSink<'_> {
+    fn on_node(&mut self, node_id: u64, _fields: &[FieldInfo]) -> ControlFlow<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.flush();
+            return ControlFlow::Break(());
+        }
+        if self.entry_count.is_multiple_of(SKIP_INTERVAL) {
+            let cp = self.checkpoint(node_id);
+            self.batch_buf.push((self.entry_count, cp));
+        }
+        self.entry_count += 1;
+        self.progress.store(self.entry_count, Ordering::Relaxed);
+        if self.entry_count.is_multiple_of(BATCH_SEND_INTERVAL) {
+            self.flush();
+            if self.disconnected {
+                return ControlFlow::Break(());
+            }
+            // D4.3: the offset cache is non-evictable, so once the live budget is
+            // blown the only defence is to stop filling it. Self-cancel through the
+            // shared `cancel` flag (not just this chain's `ControlFlow::Break`) so
+            // the slot loop in `walk_hash_map_entries` stops too, and the driver
+            // does not send a misleading `WalkMessage::Complete`.
+            if budget_exceeded(self.accessor, &self.counter) {
+                self.cancel.store(true, Ordering::Relaxed);
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Handle to a running background walker thread.
@@ -112,6 +281,7 @@ pub(crate) fn walk_collection_background(
     tx: Sender<WalkMessage>,
     progress: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
+    counter: Arc<MemoryCounter>,
 ) {
     let Some(raw) = accessor.read_instance(collection_id) else {
         let _ = tx.send(WalkMessage::Complete);
@@ -125,20 +295,21 @@ pub(crate) fn walk_collection_background(
             return;
         }
     };
-    let short_name = class_name.rsplit('.').next().unwrap_or(class_name.as_str());
-
-    match short_name {
-        "HashMap" | "LinkedHashMap" => {
-            walk_hash_map(&*accessor, &raw, false, &tx, &progress, &cancel);
+    // Dispatch by the package-qualified name, exactly like `get_page` and the
+    // `collection_registry` (MAJ-1): a homonymous user class (e.g.
+    // `com.acme.HashMap`) must not be walked as its JDK namesake.
+    match class_name.as_str() {
+        "java.util.HashMap" | "java.util.LinkedHashMap" => {
+            walk_hash_map(&*accessor, &raw, false, &tx, &progress, &cancel, &counter);
         }
-        "ConcurrentHashMap" => {
-            walk_hash_map(&*accessor, &raw, true, &tx, &progress, &cancel);
+        "java.util.concurrent.ConcurrentHashMap" => {
+            walk_hash_map(&*accessor, &raw, true, &tx, &progress, &cancel, &counter);
         }
-        "LinkedList" => {
-            walk_linked_list(&*accessor, &raw, &tx, &progress, &cancel);
+        "java.util.LinkedList" => {
+            walk_linked_list(&*accessor, &raw, &tx, &progress, &cancel, &counter);
         }
-        "HashSet" | "LinkedHashSet" => {
-            walk_hash_set(&*accessor, &raw, &tx, &progress, &cancel);
+        "java.util.HashSet" | "java.util.LinkedHashSet" => {
+            walk_hash_set(&*accessor, &raw, &tx, &progress, &cancel, &counter);
         }
         _ => {
             // Unsupported collection type
@@ -159,6 +330,7 @@ fn walk_hash_map(
     tx: &Sender<WalkMessage>,
     progress: &Arc<AtomicUsize>,
     cancel: &Arc<AtomicBool>,
+    counter: &Arc<MemoryCounter>,
 ) {
     let fields = decode_fields(raw, accessor);
 
@@ -169,22 +341,33 @@ fn walk_hash_map(
         return;
     };
 
-    // Multi-level chain batching: batch-resolve all
-    // non-zero table heads
+    // Multi-level chain batching: batch-resolve all non-zero table heads, in
+    // PRE_RESOLVE_CHUNK-sized chunks. This bulk resolve is itself a growth path
+    // for the non-evictable offset cache (it can materialise the whole table in
+    // one shot for a shallow/unchained map), so the D4.3 budget guard — and the
+    // cancel flag, which the UI raises when the node is collapsed — are checked
+    // between chunks.
     let uncached_heads: Vec<u64> = table_elements
         .iter()
         .copied()
         .filter(|&id| id != 0 && !accessor.contains_offset(&id))
         .collect();
 
-    if !uncached_heads.is_empty() {
-        let batch = accessor.batch_find_instances(&uncached_heads);
+    // For non-ConcurrentHashMap: decode each head's `next` field to collect
+    // depth-1 node IDs, resolved in a second budget-checked pass below.
+    let mut depth1_ids: Vec<u64> = Vec::new();
+    let mut cursor = 0;
+    while cursor < uncached_heads.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let take = pre_resolve_chunk(accessor, counter);
+        let end = (cursor + take).min(uncached_heads.len());
+        let batch = accessor.batch_find_instances(&uncached_heads[cursor..end]);
         accessor.insert_offset_batch(&batch.offsets);
+        cursor = end;
 
-        // For non-ConcurrentHashMap: decode each head's
-        // `next` field to collect depth-1 node IDs
         if !concurrent {
-            let mut depth1_ids: Vec<u64> = Vec::new();
             for head_raw in batch.instances.values() {
                 let head_fields = decode_fields(head_raw, accessor);
                 let next_id = extract_obj_ref_id(&head_fields, "next").unwrap_or(0);
@@ -192,146 +375,95 @@ fn walk_hash_map(
                     depth1_ids.push(next_id);
                 }
             }
-            if !depth1_ids.is_empty() {
-                let batch2 = accessor.batch_find_instances(&depth1_ids);
-                accessor.insert_offset_batch(&batch2.offsets);
-            }
+        }
+
+        if budget_exceeded(accessor, counter) {
+            cancel.store(true, Ordering::Relaxed);
+            return;
         }
     }
 
-    walk_hash_map_entries(accessor, &table_elements, tx, progress, cancel);
+    let mut cursor = 0;
+    while cursor < depth1_ids.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let take = pre_resolve_chunk(accessor, counter);
+        let end = (cursor + take).min(depth1_ids.len());
+        let batch2 = accessor.batch_find_instances(&depth1_ids[cursor..end]);
+        accessor.insert_offset_batch(&batch2.offsets);
+        cursor = end;
+
+        if budget_exceeded(accessor, counter) {
+            cancel.store(true, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    walk_hash_map_entries(accessor, &table_elements, tx, progress, cancel, counter);
 }
 
-/// Iterates HashMap table slots and chains, emitting
-/// skip-index checkpoints and progress updates.
+/// Iterates HashMap table slots and chains, emitting skip-index checkpoints
+/// and progress updates via a [`BackgroundSink`].
 fn walk_hash_map_entries(
     accessor: &dyn HprofAccessor,
     table_elements: &[u64],
     tx: &Sender<WalkMessage>,
     progress: &Arc<AtomicUsize>,
     cancel: &Arc<AtomicBool>,
+    counter: &Arc<MemoryCounter>,
 ) {
-    let mut batch_buf: Vec<(usize, SkipCheckpoint)> = Vec::new();
-    let mut entry_count: usize = 0;
-    let mut visited = FxHashSet::default();
+    let mut sink = BackgroundSink::new(
+        tx,
+        progress,
+        cancel,
+        accessor,
+        Arc::clone(counter),
+        CheckpointStyle::Map { slot: 0 },
+    );
+    let mut visited = std::collections::HashSet::new();
 
     for (slot_idx, &slot_id) in table_elements.iter().enumerate() {
         if slot_id == 0 {
             continue;
         }
-        let mut node_id = slot_id;
-        while node_id != 0 {
-            if cancel.load(Ordering::Relaxed) {
-                if !batch_buf.is_empty() {
-                    let _ = tx.send(WalkMessage::Batch {
-                        checkpoints: std::mem::take(&mut batch_buf),
-                    });
-                }
-                return;
-            }
-            if !visited.insert(node_id) {
-                break;
-            }
-            let Some(node_raw) = accessor.read_instance(node_id) else {
-                break;
-            };
-
-            if entry_count.is_multiple_of(SKIP_INTERVAL) {
-                batch_buf.push((
-                    entry_count,
-                    SkipCheckpoint::HashMapSlot {
-                        slot_index: slot_idx,
-                        node_id,
-                    },
-                ));
-            }
-
-            let node_fields = decode_fields(&node_raw, accessor);
-            node_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
-            entry_count += 1;
-            progress.store(entry_count, Ordering::Relaxed);
-
-            if entry_count.is_multiple_of(BATCH_SEND_INTERVAL)
-                && tx
-                    .send(WalkMessage::Batch {
-                        checkpoints: std::mem::take(&mut batch_buf),
-                    })
-                    .is_err()
-            {
-                return;
-            }
+        sink.style = CheckpointStyle::Map { slot: slot_idx };
+        let stop = walk_chain(accessor, slot_id, &mut visited, &mut sink);
+        if matches!(stop, super::chain_walker::ChainStop::Halted)
+            && (sink.disconnected || cancel.load(Ordering::Relaxed))
+        {
+            return;
         }
     }
-
-    // Flush remaining checkpoints
-    if !batch_buf.is_empty() {
-        let _ = tx.send(WalkMessage::Batch {
-            checkpoints: batch_buf,
-        });
-    }
+    sink.flush();
 }
 
-/// Background walk for LinkedList.
+/// Background walk for LinkedList via a [`BackgroundSink`].
 fn walk_linked_list(
     accessor: &dyn HprofAccessor,
     raw: &hprof_parser::RawInstance,
     tx: &Sender<WalkMessage>,
     progress: &Arc<AtomicUsize>,
     cancel: &Arc<AtomicBool>,
+    counter: &Arc<MemoryCounter>,
 ) {
     let fields = decode_fields(raw, accessor);
-
-    let mut node_id = extract_obj_ref_id(&fields, "first").unwrap_or(0);
-
-    if node_id == 0 {
+    let first = extract_obj_ref_id(&fields, "first").unwrap_or(0);
+    if first == 0 {
         return;
     }
 
-    let mut batch_buf: Vec<(usize, SkipCheckpoint)> = Vec::new();
-    let mut entry_count: usize = 0;
-    let mut visited = FxHashSet::default();
-
-    while node_id != 0 {
-        if cancel.load(Ordering::Relaxed) {
-            if !batch_buf.is_empty() {
-                let _ = tx.send(WalkMessage::Batch {
-                    checkpoints: std::mem::take(&mut batch_buf),
-                });
-            }
-            return;
-        }
-        if !visited.insert(node_id) {
-            break;
-        }
-        let Some(node_raw) = accessor.read_instance(node_id) else {
-            break;
-        };
-
-        if entry_count.is_multiple_of(SKIP_INTERVAL) {
-            batch_buf.push((entry_count, SkipCheckpoint::LinkedListNode { node_id }));
-        }
-
-        let node_fields = decode_fields(&node_raw, accessor);
-        node_id = extract_obj_ref_id(&node_fields, "next").unwrap_or(0);
-        entry_count += 1;
-        progress.store(entry_count, Ordering::Relaxed);
-
-        if entry_count.is_multiple_of(BATCH_SEND_INTERVAL)
-            && tx
-                .send(WalkMessage::Batch {
-                    checkpoints: std::mem::take(&mut batch_buf),
-                })
-                .is_err()
-        {
-            return;
-        }
-    }
-
-    if !batch_buf.is_empty() {
-        let _ = tx.send(WalkMessage::Batch {
-            checkpoints: batch_buf,
-        });
-    }
+    let mut sink = BackgroundSink::new(
+        tx,
+        progress,
+        cancel,
+        accessor,
+        Arc::clone(counter),
+        CheckpointStyle::List,
+    );
+    let mut visited = std::collections::HashSet::new();
+    walk_chain(accessor, first, &mut visited, &mut sink);
+    sink.flush();
 }
 
 /// HashSet/LinkedHashSet: delegate to HashMap walk via
@@ -342,6 +474,7 @@ fn walk_hash_set(
     tx: &Sender<WalkMessage>,
     progress: &Arc<AtomicUsize>,
     cancel: &Arc<AtomicBool>,
+    counter: &Arc<MemoryCounter>,
 ) {
     let fields = decode_fields(raw, accessor);
 
@@ -355,10 +488,12 @@ fn walk_hash_set(
 
     let concurrent = accessor
         .class_name(map_raw.class_object_id)
-        .map(|cn| cn.rsplit('.').next().unwrap_or(cn) == "ConcurrentHashMap")
+        .map(|cn| cn == "java.util.concurrent.ConcurrentHashMap")
         .unwrap_or(false);
 
-    walk_hash_map(accessor, &map_raw, concurrent, tx, progress, cancel);
+    walk_hash_map(
+        accessor, &map_raw, concurrent, tx, progress, cancel, counter,
+    );
 }
 
 #[cfg(test)]
@@ -377,6 +512,15 @@ mod tests {
     }
 
     // -- Task 1 tests --
+
+    #[test]
+    fn budget_exceeded_trips_at_eviction_trigger_not_full_budget() {
+        // budget 1000, EVICTION_TRIGGER 0.80 -> trips at used > 800.
+        let hfile = hfile_from_bytes(&build_linked_list(0));
+        let counter = MemoryCounter::new(1000);
+        counter.add(850); // 85% -- above trigger, below 100%
+        assert!(budget_exceeded(&*hfile, &counter));
+    }
 
     #[test]
     fn walker_handle_try_drain_returns_pending() {
@@ -621,6 +765,7 @@ mod tests {
             tx,
             Arc::clone(&progress),
             cancel,
+            Arc::new(MemoryCounter::new(u64::MAX)),
         );
         let mut msgs = Vec::new();
         while let Ok(msg) = rx.recv() {
@@ -662,6 +807,44 @@ mod tests {
         }
     }
 
+    /// A cancelled walk must abandon the bulk pre-resolve at once.
+    ///
+    /// The pre-resolve loops in [`walk_hash_map`] call `batch_find_instances` on
+    /// every uncached table head — on a 200k-entry map that is ~200 chunks of
+    /// full-file lookups. They used to check only `budget_exceeded`, never
+    /// `cancel`, so cancellation latency was unbounded. Since `cancel_walker`
+    /// *joins* the walker from the UI thread, that froze the TUI for the whole
+    /// pre-resolve when a walking node was collapsed.
+    ///
+    /// Observable without a spy: the pre-resolve is the only thing that puts the
+    /// table heads in the offset cache, via `insert_offset_batch`.
+    #[test]
+    fn cancelled_walk_skips_the_bulk_pre_resolve() {
+        let hfile = hfile_from_bytes(&build_hashmap(500, 1));
+        let (tx, _rx) = mpsc::channel(); // held: prove `cancel` stops it, not a disconnect
+        let progress = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(true)); // cancelled before it starts
+
+        let hfile_arc: Arc<dyn HprofAccessor + Send + Sync> =
+            Arc::clone(&hfile) as Arc<dyn HprofAccessor + Send + Sync>;
+        walk_collection_background(
+            hfile_arc,
+            0x100,
+            tx,
+            progress,
+            cancel,
+            Arc::new(MemoryCounter::new(u64::MAX)),
+        );
+
+        for i in 0..500usize {
+            let head_id = 0x200u64 + i as u64;
+            assert!(
+                !hfile.index.contains_offset(&head_id),
+                "a cancelled walk must not pre-resolve head 0x{head_id:X}"
+            );
+        }
+    }
+
     #[test]
     fn walk_hashmap_cancel_midway() {
         // Set cancel=true before spawning so the walker sees
@@ -685,7 +868,14 @@ mod tests {
         let cancel_clone = Arc::clone(&cancel);
 
         let jh = std::thread::spawn(move || {
-            walk_collection_background(hfile_for_thread, 0x100, tx, progress_clone, cancel_clone);
+            walk_collection_background(
+                hfile_for_thread,
+                0x100,
+                tx,
+                progress_clone,
+                cancel_clone,
+                Arc::new(MemoryCounter::new(u64::MAX)),
+            );
         });
         jh.join().unwrap();
 
@@ -713,6 +903,72 @@ mod tests {
             cps.iter().any(|(idx, _)| *idx == 0),
             "should have checkpoint at entry 0"
         );
+    }
+
+    /// D4.3 (Task 3 review gap): the HashMap self-cancel test
+    /// (`walker_self_cancels_when_budget_exceeded` in `engine_impl::tests`) uses a
+    /// flat depth-1 map that's fully covered by `walk_hash_map`'s bulk pre-resolve —
+    /// it self-cancels in the chunk-check *before* `BackgroundSink::on_node` ever
+    /// runs, so that guard branch is never exercised. `walk_linked_list` has no
+    /// bulk pre-resolve at all: `BackgroundSink::on_node`'s budget check is its
+    /// ONLY guard. This test targets that path directly.
+    #[test]
+    fn walk_linked_list_self_cancels_when_budget_exceeded() {
+        let n = 5_000;
+        let hfile = hfile_from_bytes(&build_linked_list(n));
+
+        let (tx, rx) = mpsc::channel();
+        let progress = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hfile_arc: Arc<dyn HprofAccessor + Send + Sync> =
+            Arc::clone(&hfile) as Arc<dyn HprofAccessor + Send + Sync>;
+
+        // The offset cache starts empty (lazily filled by `read_instance` as
+        // each node is walked, ~24 bytes/entry per `fxhashmap_memory_size`).
+        // A tiny nonzero budget guarantees the live-usage check trips well
+        // before all 5,000 nodes are walked — the first BATCH_SEND_INTERVAL
+        // (1,000) nodes alone push the offset-cache capacity's footprint
+        // past a few KB.
+        let counter = Arc::new(MemoryCounter::new(4096));
+
+        walk_collection_background(
+            hfile_arc,
+            0x100,
+            tx,
+            Arc::clone(&progress),
+            Arc::clone(&cancel),
+            counter,
+        );
+
+        let mut msgs = Vec::new();
+        while let Ok(msg) = rx.recv() {
+            msgs.push(msg);
+        }
+
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "BackgroundSink::on_node's budget guard must set the shared cancel flag"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(m, WalkMessage::Complete)),
+            "a self-cancelled walk must not send Complete"
+        );
+        let final_progress = progress.load(Ordering::Relaxed);
+        assert!(
+            final_progress < n,
+            "walk should stop short of all {n} entries, got {final_progress}"
+        );
+        // The sink only checks the budget at a BATCH_SEND_INTERVAL boundary —
+        // confirms the trip came from `on_node`'s guard, not some other stop.
+        assert!(
+            final_progress > 0 && final_progress.is_multiple_of(BATCH_SEND_INTERVAL),
+            "expected the guard to trip at a batch boundary, got {final_progress}"
+        );
+
+        // Control (see `walk_linked_list_30_entries` above): under the default
+        // u64::MAX budget used everywhere else in this module, the same builder
+        // runs to completion with cancel left false — proving this test's tiny
+        // budget, not the fixture, is what triggers the self-cancel.
     }
 
     #[test]
@@ -837,6 +1093,62 @@ mod tests {
         assert!(matches!(msgs.last().unwrap(), WalkMessage::Complete));
         // Only 1 entry (cycle broken by visited guard)
         assert_eq!(progress, 1);
+    }
+
+    /// MAJ-1: the background walker must dispatch by the same package-qualified
+    /// name as `get_page`/the registry, not by short name. A user class
+    /// `com.acme.HashMap` is refused by `get_page`, so the walker must not walk it
+    /// as a JDK HashMap — decoding arbitrary `table`/`next` fields and filling the
+    /// non-evictable offset cache for a collection pagination will never serve.
+    #[test]
+    fn walk_homonymous_non_jdk_hashmap_is_not_walked() {
+        let id_size: u32 = 8;
+        let (str_size, str_table, str_key, str_value, str_next) =
+            (10u64, 11u64, 12u64, 13u64, 14u64);
+        let (str_cn, str_node_cn) = (15u64, 16u64);
+
+        let mut hm_data = Vec::new();
+        hm_data.extend_from_slice(&1i32.to_be_bytes());
+        hm_data.extend_from_slice(&0x500u64.to_be_bytes());
+
+        let mut node_data = Vec::new();
+        node_data.extend_from_slice(&0x1000u64.to_be_bytes());
+        node_data.extend_from_slice(&0x2000u64.to_be_bytes());
+        node_data.extend_from_slice(&0u64.to_be_bytes());
+
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+            .add_string(str_size, "size")
+            .add_string(str_table, "table")
+            .add_string(str_key, "key")
+            .add_string(str_value, "value")
+            .add_string(str_next, "next")
+            .add_string(str_cn, "com/acme/HashMap")
+            .add_string(str_node_cn, "com/acme/HashMap$Node")
+            .add_class(1, 1000, 0, str_cn)
+            .add_class(2, 2000, 0, str_node_cn)
+            .add_class_dump(1000, 0, 4 + id_size, &[(str_size, 10), (str_table, 2)])
+            .add_class_dump(
+                2000,
+                0,
+                id_size * 3,
+                &[(str_key, 2), (str_value, 2), (str_next, 2)],
+            )
+            .add_instance(0x100, 0, 1000, &hm_data)
+            .add_object_array(0x500, 0, 2000, &[0x200u64])
+            .add_instance(0x200, 0, 2000, &node_data)
+            .build();
+
+        let hfile = hfile_from_bytes(&bytes);
+        let (_msgs, progress) = run_walk(&hfile, 0x100);
+
+        assert_eq!(
+            progress, 0,
+            "a non-JDK homonym must not be walked as a HashMap"
+        );
+        assert!(
+            !hfile.index.contains_offset(&0x200),
+            "the walker must not have decoded and cached the node's offset"
+        );
     }
 
     #[test]

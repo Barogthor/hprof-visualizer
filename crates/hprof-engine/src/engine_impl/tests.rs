@@ -1,6 +1,6 @@
 use std::io::Write as IoWrite;
 
-use crate::engine::{CollectionBrowser, EngineMetrics, ObjectInspector, ThreadNavigation};
+use hprof_api::{CollectionBrowser, EngineMetrics, ObjectInspector, ThreadNavigation};
 
 use super::*;
 
@@ -45,6 +45,141 @@ fn memory_used_equals_precise_index_static_size_for_empty_file() {
         expected,
         "empty file: memory_used must equal PreciseIndex static size"
     );
+}
+
+/// D4.1 foreground: reading a deep collection page grows the offset cache, and
+/// `memory_used()` must grow with it (measured live), keeping
+/// `memory_used() >= skeleton_bytes()`.
+#[test]
+fn foreground_page_read_grows_live_memory() {
+    use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+    use hprof_api::{CollectionBrowser, EngineMetrics};
+
+    let bytes = build_hashmap_n(2000, 0.0);
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&bytes).unwrap();
+    tmp.flush().unwrap();
+    let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+
+    let before = engine.memory_used();
+    // A deep page forces resolving/inserting many node offsets.
+    let _ = engine.get_page(0x100, 1500, 100).unwrap();
+    let after = engine.memory_used();
+
+    assert!(
+        after > before,
+        "offset-cache growth must be reflected by live memory_used()"
+    );
+    assert!(
+        engine.memory_used() >= engine.skeleton_bytes(),
+        "memory_used {} must be >= skeleton_bytes {}",
+        engine.memory_used(),
+        engine.skeleton_bytes()
+    );
+}
+
+/// D4.1 construction: `memory_used()` must never read below the non-evictable
+/// skeleton, even right after construction before any offset growth occurs.
+#[test]
+fn memory_used_at_least_skeleton_from_construction() {
+    use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+    use hprof_api::EngineMetrics;
+
+    let bytes = build_hashmap_n(500, 0.0);
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&bytes).unwrap();
+    tmp.flush().unwrap();
+    let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+    assert!(engine.memory_used() >= engine.skeleton_bytes());
+}
+
+#[test]
+fn runtime_warnings_empty_after_construction() {
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&minimal_hprof_bytes()).unwrap();
+    tmp.flush().unwrap();
+
+    let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+
+    assert!(engine.runtime_warnings().is_empty());
+    assert_eq!(engine.runtime_warning_seq(), 0);
+    assert_eq!(engine.runtime_warnings_suppressed(), 0);
+}
+
+/// ENG-20: a budget the immovable skeleton already fills past
+/// `EVICTION_TARGET` emits one `BudgetBelowSkeleton` warning at construction.
+#[test]
+fn tiny_budget_warns_below_skeleton_at_construction() {
+    use hprof_api::RuntimeWarning;
+
+    let bytes = minimal_hprof_bytes();
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&bytes).unwrap();
+    tmp.flush().unwrap();
+    let engine = Engine::from_file(
+        tmp.path(),
+        &EngineConfig {
+            budget_bytes: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        engine
+            .runtime_warnings()
+            .iter()
+            .any(|w| matches!(w, RuntimeWarning::BudgetBelowSkeleton { .. })),
+        "a below-skeleton budget must warn at construction"
+    );
+}
+
+/// ENG-20: `budget == 0` means unlimited (D7) and must never warn, even
+/// though the skeleton trivially satisfies `skeleton >= 0 * EVICTION_TARGET`.
+#[test]
+fn zero_budget_never_warns_below_skeleton() {
+    use hprof_api::RuntimeWarning;
+
+    let bytes = minimal_hprof_bytes();
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&bytes).unwrap();
+    tmp.flush().unwrap();
+    let engine = Engine::from_file(
+        tmp.path(),
+        &EngineConfig {
+            budget_bytes: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        !engine
+            .runtime_warnings()
+            .iter()
+            .any(|w| matches!(w, RuntimeWarning::BudgetBelowSkeleton { .. })),
+        "budget_bytes == 0 (unlimited) must never warn"
+    );
+}
+
+#[test]
+fn runtime_warnings_surface_through_metrics() {
+    use hprof_api::RuntimeWarning;
+
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&minimal_hprof_bytes()).unwrap();
+    tmp.flush().unwrap();
+
+    let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+    engine
+        .runtime_warnings
+        .push(RuntimeWarning::DegradedCollection { collection_id: 7 });
+    engine
+        .runtime_warnings
+        .push(RuntimeWarning::DegradedCollection { collection_id: 7 });
+
+    assert_eq!(engine.runtime_warnings().len(), 1);
+    assert_eq!(engine.runtime_warning_seq(), 1);
 }
 
 #[test]
@@ -103,10 +238,13 @@ fn is_fully_indexed_false_for_partial_file() {
 }
 
 #[test]
-fn is_fully_indexed_false_when_file_truncated_mid_record() {
+fn is_fully_indexed_true_when_scan_aborts_before_first_attempted_record() {
     // A file truncated mid-record breaks the scan loop before
-    // incrementing records_attempted, so the ratio stays 100/100.
-    // is_fully_indexed() must detect this via stats.warnings.
+    // incrementing records_attempted (see record_scan.rs), so both
+    // records_attempted and records_indexed stay at 0. is_fully_indexed()
+    // is now counts-only, so the `records_attempted == 0` branch makes this
+    // vacuously true; has_warnings() is the separate channel that surfaces
+    // the truncation.
     use std::io::Write as IoWrite;
     let mut bytes = minimal_hprof_bytes();
     // Append a STRING record header claiming 9999 bytes of payload,
@@ -123,12 +261,47 @@ fn is_fully_indexed_false_when_file_truncated_mid_record() {
     let config = EngineConfig::default();
     let engine = Engine::from_file(tmp.path(), &config).unwrap();
     assert!(
-        !engine.is_fully_indexed(),
-        "truncated file must not be reported as fully indexed"
+        engine.is_fully_indexed(),
+        "records_attempted == 0 must report fully indexed regardless of warnings"
     );
     assert!(
-        !engine.warnings().is_empty(),
-        "truncated file must produce at least one indexing warning"
+        engine.has_warnings(),
+        "truncated file must still surface at least one indexing warning"
+    );
+}
+
+#[test]
+fn is_fully_indexed_true_despite_warnings_when_counts_are_equal() {
+    // A STACK_TRACE record whose declared length includes 2 trailing bytes
+    // beyond what parse_stack_trace() consumes: the record still parses
+    // successfully (records_attempted == records_indexed == 1), but the
+    // unconsumed trailing bytes produce an "extra bytes ignored" warning.
+    // is_fully_indexed() must be counts-only (true here); has_warnings()
+    // is the orthogonal signal that a parse warning was collected.
+    use std::io::Write as IoWrite;
+    let mut bytes = minimal_hprof_bytes();
+    bytes.push(0x05); // tag STACK_TRACE
+    bytes.extend_from_slice(&0u32.to_be_bytes()); // time_offset
+    bytes.extend_from_slice(&22u32.to_be_bytes()); // declared length (2 extra bytes)
+    bytes.extend_from_slice(&1u32.to_be_bytes()); // stack_trace_serial
+    bytes.extend_from_slice(&0u32.to_be_bytes()); // thread_serial
+    bytes.extend_from_slice(&1u32.to_be_bytes()); // num_frames
+    bytes.extend_from_slice(&0xAAu64.to_be_bytes()); // frame_id (8 bytes, id_size=8)
+    bytes.extend_from_slice(&[0x00, 0x00]); // 2 unconsumed trailing bytes
+
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&bytes).unwrap();
+    tmp.flush().unwrap();
+
+    let config = EngineConfig::default();
+    let engine = Engine::from_file(tmp.path(), &config).unwrap();
+    assert!(
+        engine.is_fully_indexed(),
+        "equal attempted/indexed counts must report fully indexed even with a warning"
+    );
+    assert!(
+        engine.has_warnings(),
+        "unconsumed trailing bytes must produce a parse warning"
     );
 }
 
@@ -272,13 +445,77 @@ fn select_thread_returns_none_for_missing_serial() {
     assert!(engine.select_thread(999).is_none());
 }
 
+/// ENG-14: `Drop` must join walkers even after the `walkers` mutex was
+/// poisoned by an earlier walker-thread panic. The OLD body
+/// (`if let Ok(mut walkers) = self.walkers.lock() { .. }`) silently skipped
+/// draining/canceling on poison; `lock_or_recover` must still recover the
+/// guard and drain the map. We observe the drain indirectly: the fake
+/// walker's `cancel` flag is shared via `Arc`, and only `Drop`'s drain loop
+/// calls `handle.cancel()`, so the flag stays `false` under the old,
+/// poison-skipping code and becomes `true` under the fixed code.
+#[test]
+fn drop_after_poison_still_drains_and_cancels_walkers() {
+    use std::panic::{self, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&minimal_hprof_bytes()).unwrap();
+    tmp.flush().unwrap();
+    let config = EngineConfig::default();
+    let engine = Engine::from_file(tmp.path(), &config).unwrap();
+
+    // Insert a fake walker handle directly so `Drop` has something to
+    // drain. Its `cancel` flag is shared with this test via `Arc`.
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let (_tx, rx) = mpsc::channel();
+    let handle = crate::pagination::WalkerHandle::new(
+        rx,
+        std::thread::spawn(|| {}),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::clone(&cancel_flag),
+    );
+    engine.walkers.lock().unwrap().insert(0xDEAD, handle);
+
+    // Poison the walkers mutex: a scoped thread panics while holding the
+    // lock (pattern reused from mutex_ext.rs's poison test).
+    let poisoned = panic::catch_unwind(AssertUnwindSafe(|| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = engine.walkers.lock().unwrap();
+                panic!("intentional panic to poison the walkers mutex");
+            });
+        });
+    }));
+    assert!(poisoned.is_err(), "scoped thread must have panicked");
+    assert!(
+        engine.walkers.lock().is_err(),
+        "walkers mutex must be poisoned before drop"
+    );
+
+    // Old code (`if let Ok(...) = self.walkers.lock()`) would silently
+    // skip here; new code (`lock_or_recover`) must not panic and must
+    // still drain+cancel the walker.
+    let dropped = panic::catch_unwind(AssertUnwindSafe(|| {
+        drop(engine);
+    }));
+    assert!(
+        dropped.is_ok(),
+        "Drop must not panic on a poisoned walkers mutex"
+    );
+    assert!(
+        cancel_flag.load(Ordering::Relaxed),
+        "Drop must still cancel/drain walkers after poison recovery"
+    );
+}
+
 mod stack_frame_tests {
     use std::io::Write as IoWrite;
 
     use hprof_parser::HprofTestBuilder;
 
     use super::*;
-    use crate::engine::{LineNumber, VariableValue};
+    use hprof_api::LineNumber;
 
     fn engine_from_bytes(bytes: &[u8]) -> Engine {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -419,6 +656,34 @@ mod stack_frame_tests {
         assert!(engine.get_stack_frames(999).is_empty());
     }
 
+    /// D4.4: resolving strings (method/class/source-file names, none of which
+    /// are pre-populated `field_names`) populates `string_cache`, and that
+    /// memory is credited to the counter (which live memory accounting
+    /// includes via `memory_used`).
+    #[test]
+    fn string_cache_insert_credits_counter() {
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_string(1, "myMethod")
+            .add_string(2, "()")
+            .add_string(3, "Foo.java")
+            .add_string(4, "com/example/Foo")
+            .add_class(1, 100, 0, 4)
+            .add_stack_frame(50, 1, 2, 3, 1, 5)
+            .add_stack_trace(10, 1, &[50])
+            .add_thread(1, 200, 10, 1, 0, 0)
+            .build();
+        let engine = engine_from_bytes(&bytes);
+        let before = engine.memory_used();
+
+        let frames = engine.get_stack_frames(1);
+
+        assert_eq!(frames.len(), 1);
+        assert!(
+            engine.memory_used() > before,
+            "resolved strings must be credited"
+        );
+    }
+
     #[test]
     fn get_local_variables_non_null_root_returns_object_ref() {
         let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
@@ -438,7 +703,7 @@ mod stack_frame_tests {
         assert_eq!(vars[0].index, 0);
         assert!(matches!(
             vars[0].value,
-            VariableValue::ObjectRef { id: 42, .. }
+            FieldValue::ObjectRef { id: 42, .. }
         ));
     }
 
@@ -458,7 +723,7 @@ mod stack_frame_tests {
         let engine = engine_from_bytes(&bytes);
         let vars = engine.get_local_variables(50);
         assert_eq!(vars.len(), 1);
-        assert_eq!(vars[0].value, VariableValue::Null);
+        assert_eq!(vars[0].value, FieldValue::Null);
     }
 
     #[test]
@@ -490,10 +755,11 @@ mod stack_frame_tests {
         assert_eq!(vars.len(), 1);
         assert_eq!(
             vars[0].value,
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 id: 42,
                 class_name: "sun.misc.NativeReferenceQueue".to_string(),
                 entry_count: None,
+                inline_value: None,
             }
         );
     }
@@ -518,10 +784,11 @@ mod stack_frame_tests {
         assert_eq!(vars.len(), 1);
         assert_eq!(
             vars[0].value,
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 id: 0x999,
                 class_name: "Object".to_string(),
                 entry_count: None,
+                inline_value: None,
             }
         );
     }
@@ -544,7 +811,7 @@ mod stack_frame_tests {
         let vars = engine.get_local_variables(50);
         assert_eq!(vars.len(), 1);
         match &vars[0].value {
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 class_name,
                 entry_count,
                 ..
@@ -575,7 +842,7 @@ mod stack_frame_tests {
         let vars = engine.get_local_variables(50);
         assert_eq!(vars.len(), 1);
         match &vars[0].value {
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 class_name,
                 entry_count,
                 ..
@@ -606,7 +873,7 @@ mod stack_frame_tests {
         let vars = engine.get_local_variables(50);
         assert_eq!(vars.len(), 1);
         match &vars[0].value {
-            VariableValue::ObjectRef { entry_count, .. } => {
+            FieldValue::ObjectRef { entry_count, .. } => {
                 assert_eq!(*entry_count, None);
             }
             _ => panic!("expected ObjectRef"),
@@ -630,7 +897,7 @@ mod stack_frame_tests {
         let engine = engine_from_bytes(&bytes);
         let vars = engine.get_local_variables(50);
         match &vars[0].value {
-            VariableValue::ObjectRef { entry_count, .. } => {
+            FieldValue::ObjectRef { entry_count, .. } => {
                 assert_eq!(*entry_count, Some(0));
             }
             _ => panic!("expected ObjectRef"),
@@ -658,7 +925,7 @@ mod stack_frame_tests {
         let vars = engine.get_local_variables(50);
         assert_eq!(vars.len(), 1);
         match &vars[0].value {
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 class_name,
                 entry_count,
                 ..
@@ -667,6 +934,53 @@ mod stack_frame_tests {
                 assert_eq!(*entry_count, Some(3));
             }
             _ => panic!("expected ObjectRef"),
+        }
+    }
+
+    #[test]
+    fn get_local_variables_string_root_has_inline_value() {
+        // A local variable pointing to a java.lang.String instance must get
+        // the same inline_value metadata a String field would (ENG-09):
+        // FieldValue::ObjectRef { inline_value: Some(_), .. }, not
+        // FieldValue::ObjectRef { inline_value: None, .. }.
+        let content = "hello";
+        let char_bytes: Vec<u8> = content
+            .encode_utf16()
+            .flat_map(|c| c.to_be_bytes())
+            .collect();
+        let num_chars = content.encode_utf16().count() as u32;
+        let array_field_data = 0x300u64.to_be_bytes().to_vec();
+
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_string(1, "foo")
+            .add_string(2, "()")
+            .add_string(3, "")
+            .add_string(4, "Foo")
+            .add_string(5, "value")
+            .add_string(6, "java/lang/String")
+            .add_class(1, 100, 0, 4)
+            .add_class(2, 1000, 0, 6)
+            .add_stack_frame(50, 1, 2, 3, 1, 1)
+            .add_stack_trace(10, 1, &[50])
+            .add_thread(1, 200, 10, 1, 0, 0)
+            .add_class_dump(1000, 0, 8, &[(5, 2u8)]) // one ObjectRef field named "value"
+            .add_instance(0x200, 0, 1000, &array_field_data)
+            .add_prim_array(0x300, 0, num_chars, 5, &char_bytes)
+            .add_java_frame_root(0x200, 1, 0)
+            .build();
+        let engine = engine_from_bytes(&bytes);
+        let vars = engine.get_local_variables(50);
+        assert_eq!(vars.len(), 1);
+        match &vars[0].value {
+            FieldValue::ObjectRef {
+                class_name,
+                inline_value,
+                ..
+            } => {
+                assert_eq!(class_name, "java.lang.String");
+                assert_eq!(inline_value.as_deref(), Some("\"hello\""));
+            }
+            _ => panic!("expected ObjectRef with inline_value"),
         }
     }
 
@@ -734,6 +1048,42 @@ mod stack_frame_tests {
         assert_eq!(
             threads[0].name, "Thread-1",
             "must fall back to Thread-{{serial}}"
+        );
+    }
+
+    #[test]
+    fn expand_object_unknown_field_type_emits_lost_fields_warning() {
+        // Class 0xC0: [int "a" (type 10)], [type 42 "bad" (unknown)], [int "size" (type 10)].
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_string(1, "a")
+            .add_string(2, "bad")
+            .add_string(3, "size")
+            .add_class(1, 0xC0, 0, 1)
+            .add_class_dump(0xC0, 0, 0, &[(1, 10), (2, 42), (3, 10)])
+            .add_instance(0x500, 0, 0xC0, &{
+                let mut d = Vec::new();
+                d.extend_from_slice(&7i32.to_be_bytes()); // a = 7
+                d.extend_from_slice(&99i32.to_be_bytes()); // never reached: stops on "bad"
+                d
+            })
+            .build();
+        let engine = engine_from_bytes(&bytes);
+
+        let fields = engine.expand_object(0x500).expect("instance decodes");
+        // The field before the unknown type is kept; "bad" and "size" are lost.
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "a");
+
+        let warnings = engine.runtime_warnings();
+        assert!(
+            warnings.iter().any(|w| matches!(
+                w,
+                hprof_api::RuntimeWarning::LostInstanceFields {
+                    class_object_id,
+                    field_type,
+                } if *class_object_id == 0xC0 && *field_type == 42
+            )),
+            "expected LostInstanceFields{{class 0xC0, type 42}}, got {warnings:?}"
         );
     }
 }
@@ -865,13 +1215,45 @@ mod resolve_string_tests {
     #[test]
     fn cached_resolve_string_returns_same_arc() {
         let engine = make_engine_with_string(42, "hello");
-        let sref = engine.hfile.index.strings.get(&42).unwrap();
+        let sref = engine.hfile.index.get_string(42).unwrap();
 
         let a = engine.cached_resolve_string(sref);
         let b = engine.cached_resolve_string(sref);
 
         assert_eq!(&*a, "hello");
         assert!(Arc::ptr_eq(&a, &b), "second call should return cached Arc");
+    }
+
+    #[test]
+    fn concurrent_cached_resolve_string_same_id_credits_once() {
+        // ENG-24b/c regression guard: resolving the same string id from N
+        // threads racing `cached_resolve_string` must yield exactly one
+        // cache entry and a single memory_counter credit, even though the
+        // (now out-of-lock) resolution itself may run redundantly on more
+        // than one thread.
+        let engine = make_engine_with_string(42, "hello");
+        let sref = engine.hfile.index.get_string(42).unwrap();
+        let baseline = engine.memory_counter.current();
+
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    engine.cached_resolve_string(sref);
+                });
+            }
+        });
+
+        assert_eq!(
+            engine.string_cache.lock().unwrap().len(),
+            1,
+            "8 concurrent resolves of the same id must produce exactly one cache entry"
+        );
+        let expected_credit = std::mem::size_of::<u64>() + "hello".len();
+        assert_eq!(
+            engine.memory_counter.current() - baseline,
+            expected_credit,
+            "memory_counter must be credited exactly once, not once per racing thread"
+        );
     }
 }
 
@@ -887,22 +1269,16 @@ mod collection_tests {
 
     impl HprofAccessor for TestAccessor {
         fn class_name(&self, class_object_id: u64) -> Option<&str> {
-            self.index
-                .class_names_by_id
-                .get(&class_object_id)
-                .map(|s| s.as_str())
+            self.index.get_class_name(class_object_id)
         }
         fn field_name(&self, name_string_id: u64) -> Option<&str> {
-            self.index
-                .field_names
-                .get(&name_string_id)
-                .map(|s| s.as_str())
+            self.index.get_field_name(name_string_id)
         }
         fn class_dump(&self, class_object_id: u64) -> Option<&hprof_parser::ClassDumpInfo> {
-            self.index.class_dumps.get(&class_object_id)
+            self.index.get_class_dump(class_object_id)
         }
         fn class_by_serial(&self, class_serial: u32) -> Option<&hprof_parser::ClassDef> {
-            self.index.classes.get(&class_serial)
+            self.index.get_class_def(class_serial)
         }
         fn id_size(&self) -> IdSize {
             IdSize::Eight
@@ -936,6 +1312,9 @@ mod collection_tests {
             false
         }
         fn insert_offset_batch(&self, _: &rustc_hash::FxHashMap<u64, u64>) {}
+        fn offset_capacity(&self) -> usize {
+            self.index.offset_capacity()
+        }
         fn thread_count(&self) -> usize {
             0
         }
@@ -971,7 +1350,7 @@ mod collection_tests {
     }
 
     fn push_string(index: &mut PreciseIndex, id: u64, value: &str) {
-        index.field_names.insert(id, value.to_string());
+        index.insert_field_name(id, value.to_string());
     }
 
     fn make_int_accessor(
@@ -981,8 +1360,8 @@ mod collection_tests {
         type_code: u8,
     ) -> TestAccessor {
         let mut index = PreciseIndex::new();
-        index.field_names.insert(1, field_name.to_string());
-        index.class_dumps.insert(
+        index.insert_field_name(1, field_name.to_string());
+        index.insert_class_dump(
             class_id,
             ClassDumpInfo {
                 class_object_id: class_id,
@@ -1003,8 +1382,7 @@ mod collection_tests {
     fn hashmap_with_size_field_returns_entry_count() {
         let mut acc = make_int_accessor(100, 0, "size", 10);
         acc.index
-            .class_names_by_id
-            .insert(100, "java.util.HashMap".to_string());
+            .insert_class_name(100, "java.util.HashMap".to_string());
         let raw = RawInstance {
             class_object_id: 100,
             data: 524288i32.to_be_bytes().to_vec(),
@@ -1013,11 +1391,51 @@ mod collection_tests {
     }
 
     #[test]
+    fn user_class_sharing_jdk_hashmap_short_name_is_not_a_collection() {
+        // `com.acme.HashMap` collides on the short name "HashMap" but is NOT a JDK
+        // collection: it must not advertise an entry_count (it would paginate to
+        // nothing under the package-qualified dispatch).
+        let mut acc = make_int_accessor(100, 0, "size", 10);
+        acc.index
+            .insert_class_name(100, "com.acme.HashMap".to_string());
+        let raw = RawInstance {
+            class_object_id: 100,
+            data: 42i32.to_be_bytes().to_vec(),
+        };
+        assert_eq!(collection_entry_count(&raw, &acc), None);
+    }
+
+    #[test]
+    fn user_class_sharing_jdk_linkedlist_short_name_is_not_a_collection() {
+        // Symmetry with the map case (the recurring LinkedList<->HashMap trap).
+        let mut acc = make_int_accessor(200, 0, "size", 10);
+        acc.index
+            .insert_class_name(200, "com.acme.LinkedList".to_string());
+        let raw = RawInstance {
+            class_object_id: 200,
+            data: 9i32.to_be_bytes().to_vec(),
+        };
+        assert_eq!(collection_entry_count(&raw, &acc), None);
+    }
+
+    #[test]
+    fn qualified_jdk_linkedlist_is_a_collection() {
+        // Positive parity: the genuine JDK LinkedList still advertises entry_count.
+        let mut acc = make_int_accessor(300, 0, "size", 10);
+        acc.index
+            .insert_class_name(300, "java.util.LinkedList".to_string());
+        let raw = RawInstance {
+            class_object_id: 300,
+            data: 4i32.to_be_bytes().to_vec(),
+        };
+        assert_eq!(collection_entry_count(&raw, &acc), Some(4));
+    }
+
+    #[test]
     fn plain_object_returns_none() {
         let mut acc = make_int_accessor(100, 0, "size", 10);
         acc.index
-            .class_names_by_id
-            .insert(100, "com.example.Foo".to_string());
+            .insert_class_name(100, "com.example.Foo".to_string());
         let raw = RawInstance {
             class_object_id: 100,
             data: 42i32.to_be_bytes().to_vec(),
@@ -1041,8 +1459,7 @@ mod collection_tests {
     fn arraylist_with_size_field_returns_entry_count() {
         let mut acc = make_int_accessor(200, 0, "size", 10);
         acc.index
-            .class_names_by_id
-            .insert(200, "java.util.ArrayList".to_string());
+            .insert_class_name(200, "java.util.ArrayList".to_string());
         let raw = RawInstance {
             class_object_id: 200,
             data: 7i32.to_be_bytes().to_vec(),
@@ -1051,24 +1468,25 @@ mod collection_tests {
     }
 
     #[test]
-    fn collection_detection_is_case_insensitive() {
+    fn collection_detection_is_case_sensitive() {
+        // `java.util.hashmap` (lowercased) is not the JDK `java.util.HashMap`;
+        // it must not advertise an entry_count, else it would (like a user
+        // collision) paginate to nothing under the case-sensitive dispatch.
         let mut acc = make_int_accessor(300, 0, "size", 10);
         acc.index
-            .class_names_by_id
-            .insert(300, "java.util.hashmap".to_string());
+            .insert_class_name(300, "java.util.hashmap".to_string());
         let raw = RawInstance {
             class_object_id: 300,
             data: 3i32.to_be_bytes().to_vec(),
         };
-        assert_eq!(collection_entry_count(&raw, &acc), Some(3));
+        assert_eq!(collection_entry_count(&raw, &acc), None);
     }
 
     #[test]
     fn negative_size_field_clamps_to_zero() {
         let mut acc = make_int_accessor(400, 0, "size", 10);
         acc.index
-            .class_names_by_id
-            .insert(400, "java.util.HashMap".to_string());
+            .insert_class_name(400, "java.util.HashMap".to_string());
         let raw = RawInstance {
             class_object_id: 400,
             data: (-1i32).to_be_bytes().to_vec(),
@@ -1101,7 +1519,7 @@ mod collection_tests {
         let abstract_map_id = 50u64;
         let hashmap_id = 100u64;
 
-        index.class_dumps.insert(
+        index.insert_class_dump(
             abstract_map_id,
             ClassDumpInfo {
                 class_object_id: abstract_map_id,
@@ -1121,7 +1539,7 @@ mod collection_tests {
                 partial: false,
             },
         );
-        index.class_dumps.insert(
+        index.insert_class_dump(
             hashmap_id,
             ClassDumpInfo {
                 class_object_id: hashmap_id,
@@ -1157,9 +1575,7 @@ mod collection_tests {
                 partial: false,
             },
         );
-        index
-            .class_names_by_id
-            .insert(hashmap_id, "java.util.HashMap".to_string());
+        index.insert_class_name(hashmap_id, "java.util.HashMap".to_string());
 
         let mut data = Vec::new();
         data.extend_from_slice(&0x10u64.to_be_bytes()); // table
@@ -1202,7 +1618,7 @@ mod collection_tests {
         let hashmap_id = 200u64;
         let linked_hashmap_id = 201u64;
 
-        index.class_dumps.insert(
+        index.insert_class_dump(
             hashmap_id,
             ClassDumpInfo {
                 class_object_id: hashmap_id,
@@ -1226,7 +1642,7 @@ mod collection_tests {
                 partial: false,
             },
         );
-        index.class_dumps.insert(
+        index.insert_class_dump(
             linked_hashmap_id,
             ClassDumpInfo {
                 class_object_id: linked_hashmap_id,
@@ -1250,9 +1666,7 @@ mod collection_tests {
                 partial: false,
             },
         );
-        index
-            .class_names_by_id
-            .insert(linked_hashmap_id, "java.util.LinkedHashMap".to_string());
+        index.insert_class_name(linked_hashmap_id, "java.util.LinkedHashMap".to_string());
 
         let mut data = Vec::new();
         // Leaf class first (LinkedHashMap)
@@ -1280,7 +1694,7 @@ mod expand_object_tests {
     use hprof_parser::HprofTestBuilder;
 
     use super::*;
-    use crate::engine::FieldValue;
+    use hprof_api::FieldValue;
 
     fn engine_from_bytes(bytes: &[u8]) -> Engine {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -1501,11 +1915,11 @@ mod static_fields_tests {
 
         assert_eq!(fields.len(), 2);
         assert_eq!(fields[0].name, "counter");
-        assert_eq!(fields[0].value, crate::engine::FieldValue::Int(42));
+        assert_eq!(fields[0].value, hprof_api::FieldValue::Int(42));
         assert_eq!(fields[1].name, "owner");
         assert_eq!(
             fields[1].value,
-            crate::engine::FieldValue::ObjectRef {
+            hprof_api::FieldValue::ObjectRef {
                 id: 0xDEAD,
                 class_name: "java.lang.String".to_string(),
                 entry_count: None,
@@ -1526,14 +1940,13 @@ mod static_fields_tests {
             .expect("engine must own a unique Arc<HprofFile> in tests");
         hfile
             .index
-            .field_names
-            .insert(1, "counter-from-cache".to_string());
+            .insert_field_name(1, "counter-from-cache".to_string());
 
         let fields = engine.get_static_fields(100);
 
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].name, "counter-from-cache");
-        assert_eq!(fields[0].value, crate::engine::FieldValue::Int(42));
+        assert_eq!(fields[0].value, hprof_api::FieldValue::Int(42));
     }
 
     #[test]
@@ -1594,7 +2007,7 @@ mod resolve_inline_value_tests {
     use hprof_parser::HprofTestBuilder;
 
     use super::*;
-    use crate::engine::FieldValue;
+    use hprof_api::FieldValue;
 
     fn engine_from_bytes(bytes: &[u8]) -> Engine {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -1609,7 +2022,7 @@ mod resolve_inline_value_tests {
         class_name: &str,
         value_type_byte: u8,
         value_bytes: Vec<u8>,
-    ) -> crate::engine::FieldValue {
+    ) -> hprof_api::FieldValue {
         let value_bytes_len = value_bytes.len();
         let child_id: u64 = 0xBBBB;
         let field_data = child_id.to_be_bytes().to_vec();
@@ -1626,7 +2039,7 @@ mod resolve_inline_value_tests {
             .build();
         let engine = engine_from_bytes(&bytes);
         let fields = engine.expand_object(0xAAAA).unwrap();
-        fields.into_iter().next().unwrap().value
+        fields.first().unwrap().value.clone()
     }
 
     #[test]
@@ -1994,9 +2407,65 @@ fn memory_budget_explicit_override() {
 
     let config = EngineConfig {
         budget_bytes: Some(1_000_000),
+        ..Default::default()
     };
     let engine = Engine::from_file(tmp.path(), &config).unwrap();
     assert_eq!(engine.memory_budget(), 1_000_000);
+}
+
+/// Builds an engine over a header-only hprof file with the given config.
+fn engine_with_config(config: &EngineConfig) -> Engine {
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&minimal_hprof_bytes()).unwrap();
+    tmp.flush().unwrap();
+    Engine::from_file(tmp.path(), config).unwrap()
+}
+
+/// With `budget_bytes: None` each end would resolve the budget by probing system
+/// memory on its own, so this is the only path on which the parser's budget and
+/// the cache's `MemoryCounter` can actually drift apart. Pins them to a single
+/// resolution: the budget the parser stored must be the budget the metrics report.
+#[test]
+fn parser_and_metrics_budgets_agree_on_the_auto_detected_path() {
+    let engine = engine_with_config(&EngineConfig::default());
+
+    let metrics_budget = engine.memory_budget();
+    assert!(metrics_budget > 0, "auto-detected budget must be > 0");
+    assert_eq!(
+        engine.hfile.budget(),
+        hprof_api::MemoryBudget::from_bytes(metrics_budget),
+        "parser and metrics must see the same auto-detected budget"
+    );
+}
+
+/// Same invariant on the explicit-override path, plus the guarantee that the
+/// override reaches the parser verbatim rather than being re-derived.
+#[test]
+fn parser_and_metrics_budgets_agree_on_an_explicit_override() {
+    let config = EngineConfig {
+        budget_bytes: Some(42_000),
+        ..Default::default()
+    };
+    let engine = engine_with_config(&config);
+
+    assert_eq!(engine.memory_budget(), 42_000);
+    assert_eq!(engine.hfile.budget().bytes(), Some(42_000));
+}
+
+/// A `Some(0)` override is the unlimited sentinel on both ends: `0` to the
+/// metrics (so `memory_usage_ratio()` is `0.0`, never NaN) and
+/// [`hprof_api::MemoryBudget::Unlimited`] to the parser.
+#[test]
+fn zero_budget_override_reads_as_unlimited_on_both_ends() {
+    let config = EngineConfig {
+        budget_bytes: Some(0),
+        ..Default::default()
+    };
+    let engine = engine_with_config(&config);
+
+    assert_eq!(engine.memory_budget(), 0);
+    assert_eq!(engine.memory_usage_ratio(), 0.0);
+    assert_eq!(engine.hfile.budget(), hprof_api::MemoryBudget::Unlimited);
 }
 
 mod lru_eviction_tests {
@@ -2022,6 +2491,7 @@ mod lru_eviction_tests {
         tmp.flush().unwrap();
         let config = EngineConfig {
             budget_bytes: Some(budget),
+            ..Default::default()
         };
         Engine::from_file(tmp.path(), &config).unwrap()
     }
@@ -2047,6 +2517,7 @@ mod lru_eviction_tests {
         tmp.flush().unwrap();
         let config = EngineConfig {
             budget_bytes: Some(budget),
+            ..Default::default()
         };
         Engine::from_file(tmp.path(), &config).unwrap()
     }
@@ -2139,6 +2610,68 @@ mod lru_eviction_tests {
     }
 
     #[test]
+    fn concurrent_expand_same_id_caches_once_and_returns_to_baseline() {
+        // Large budget → no auto-eviction fires; 8 threads race the same id.
+        let engine = engine_two_objects(10_000_000);
+
+        // Warm the insert-only instance-offset cache: it is populated on the first
+        // decode of 0xAAA and never reclaimed by object-cache eviction, so warming
+        // it here keeps memory_used() stable between baseline and the post-eviction
+        // check. This also pre-caches the field-name string, so the concurrent
+        // decodes below all hit and credit nothing beyond the object entry itself.
+        engine.expand_object(0xAAA).expect("warm-up expand");
+        while let Some(freed) = engine.object_cache.evict_lru() {
+            engine.memory_counter.subtract(freed);
+        }
+        let baseline = engine.memory_used();
+
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    engine.expand_object(0xAAA).expect("expand must succeed");
+                });
+            }
+        });
+
+        assert_eq!(
+            engine.object_cache.len(),
+            1,
+            "8 concurrent expands of the same id must produce exactly one entry"
+        );
+
+        // Fully evict + refund → memory_used returns to the pre-expand baseline,
+        // proving no double-credit leaked into the counter.
+        while let Some(freed) = engine.object_cache.evict_lru() {
+            engine.memory_counter.subtract(freed);
+        }
+        assert_eq!(
+            engine.memory_used(),
+            baseline,
+            "memory must return to baseline after full eviction (no double-count)"
+        );
+    }
+
+    #[test]
+    fn concurrent_oversubtract_saturates_at_zero() {
+        // Two threads each subtract more than the counter holds → saturating
+        // subtract (ENG-21) must floor at 0, never wrap to a huge usize.
+        let engine = engine_two_objects(10_000_000);
+        let held = engine.memory_counter.current();
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    engine.memory_counter.subtract(held + 1_000);
+                });
+            }
+        });
+        assert_eq!(
+            engine.memory_counter.current(),
+            0,
+            "concurrent over-subtract must saturate at 0"
+        );
+    }
+
+    #[test]
     fn expand_object_ac4_usage_below_target_after_eviction() {
         // Budget = 1 byte: baseline already exceeds
         // budget. After expand, either usage < 60%
@@ -2210,43 +2743,88 @@ mod lru_eviction_tests {
         );
     }
 
-    #[test]
-    fn expand_object_evicts_skip_indexes_under_memory_pressure() {
-        let engine = engine_two_objects(1);
+    /// Builds an engine over a `n`-node LinkedList (collection id `0x100`,
+    /// node ids `0x200..0x200+n`) with the given memory budget.
+    fn linked_list_engine(n: usize, budget: u64) -> Engine {
+        use crate::pagination::tests::skip_index_integration::build_linked_list_n;
+        let bytes = build_linked_list_n(n);
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        let config = EngineConfig {
+            budget_bytes: Some(budget),
+            ..Default::default()
+        };
+        Engine::from_file(tmp.path(), &config).unwrap()
+    }
 
-        // Seed skip-index map with multiple entries.
-        {
-            let mut guard = engine.skip_indexes.lock_or_recover();
-            guard.put(
-                0xAAA,
-                crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
-            );
-            guard.put(
-                0xBBB,
-                crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
-            );
-            // Touch AAA so BBB becomes LRU.
-            let _ = guard.get(&0xAAA);
+    /// Builds an engine over a `n`-entry HashMap (collection id `0x100`, node
+    /// ids `0x200..0x200+n`) with the given memory budget.
+    fn hashmap_engine(n: usize, budget: u64) -> Engine {
+        use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+        let bytes = build_hashmap_n(n, 0.0);
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        let config = EngineConfig {
+            budget_bytes: Some(budget),
+            ..Default::default()
+        };
+        Engine::from_file(tmp.path(), &config).unwrap()
+    }
+
+    /// ENG-10: object-cache eviction (triggered by expanding many node
+    /// objects under a tight budget) must not touch the skip-index cache —
+    /// the two caches are decoupled. The collection's skip-index must stay
+    /// present and usable (a subsequent page still resolves correctly)
+    /// across the eviction pressure. Covers both collection kinds, since
+    /// LinkedList/HashMap symmetry is a recurring trap in this crate.
+    fn assert_object_eviction_does_not_drop_skip_index(engine: &Engine, n: usize) {
+        // A deep page read creates and populates the collection's skip-index.
+        let page_before = engine
+            .get_page(0x100, n / 2, 5)
+            .expect("deep page must resolve");
+        assert_eq!(
+            engine.skip_index_count(),
+            1,
+            "a deep page read must create exactly one skip-index"
+        );
+
+        // Force object-cache eviction pressure: expand every node object under
+        // a tight budget, crossing EVICTION_TRIGGER on each insert.
+        for i in 0..n as u64 {
+            let node_id = 0x200 + i;
+            engine
+                .expand_object(node_id)
+                .expect("node object must expand");
         }
 
-        let before = engine.skip_indexes.lock_or_recover().len();
-        assert_eq!(before, 2);
-
-        // Triggers memory pressure and eviction path.
-        engine.expand_object(0xAAA).expect("expand must succeed");
-
-        let after = engine.skip_indexes.lock_or_recover().len();
-        assert_eq!(after, 1, "exactly one skip-index should be evicted");
-
-        let mut guard = engine.skip_indexes.lock_or_recover();
-        assert!(
-            guard.get(&0xAAA).is_some(),
-            "most recently used skip-index must be retained"
+        assert_eq!(
+            engine.skip_index_count(),
+            1,
+            "object-cache eviction must not drop the collection's skip-index (ENG-10)"
         );
-        assert!(
-            guard.get(&0xBBB).is_none(),
-            "least recently used skip-index must be evicted first"
-        );
+
+        // The index is still usable: the same page still resolves identically.
+        let page_after = engine
+            .get_page(0x100, n / 2, 5)
+            .expect("page must still resolve after object-cache eviction");
+        assert_eq!(page_before.entries.len(), page_after.entries.len());
+        for (before, after) in page_before.entries.iter().zip(page_after.entries.iter()) {
+            assert_eq!(before.value, after.value);
+        }
+    }
+
+    #[test]
+    fn expand_object_does_not_evict_skip_index_linked_list() {
+        let engine = linked_list_engine(60, 1);
+        assert_object_eviction_does_not_drop_skip_index(&engine, 60);
+    }
+
+    #[test]
+    fn expand_object_does_not_evict_skip_index_hashmap() {
+        let engine = hashmap_engine(60, 1);
+        assert_object_eviction_does_not_drop_skip_index(&engine, 60);
     }
 }
 
@@ -2269,6 +2847,7 @@ fn budget_e2e_through_engine() {
 
     let config_explicit = EngineConfig {
         budget_bytes: Some(128),
+        ..Default::default()
     };
     let config_auto = EngineConfig::default();
 
@@ -2376,6 +2955,106 @@ fn skip_index_lazy_creation_via_engine() {
         1,
         "first offset>0 access must allocate exactly one skip-index"
     );
+}
+
+// -- L2 Task 4: degraded-collection Engine integration (ENG-04 / D3) --
+
+/// Builds a LinkedList with `n` nodes where node at `cycle_from` links back to
+/// node at `cycle_to` (mirrors `pagination::tests::build_linked_list_with_cycle`,
+/// not reusable here across the crate's separate `#[cfg(test)]` module trees).
+fn build_linked_list_with_cycle_bytes(n: usize, cycle_from: usize, cycle_to: usize) -> Vec<u8> {
+    use hprof_parser::HprofTestBuilder;
+    let id_size: u32 = 8;
+    let (str_size, str_first, str_last, str_item, str_next, str_prev) =
+        (10u64, 11u64, 12u64, 13u64, 14u64, 15u64);
+    let (str_cn, str_node_cn) = (16u64, 17u64);
+
+    let mut ll_data = Vec::new();
+    ll_data.extend_from_slice(&(n as i32).to_be_bytes());
+    ll_data.extend_from_slice(&0x200u64.to_be_bytes());
+    ll_data.extend_from_slice(&(0x200u64 + (n - 1) as u64).to_be_bytes());
+
+    let mut builder = HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+        .add_string(str_size, "size")
+        .add_string(str_first, "first")
+        .add_string(str_last, "last")
+        .add_string(str_item, "item")
+        .add_string(str_next, "next")
+        .add_string(str_prev, "prev")
+        .add_string(str_cn, "java/util/LinkedList")
+        .add_string(str_node_cn, "java/util/LinkedList$Node")
+        .add_class(1, 1000, 0, str_cn)
+        .add_class(2, 2000, 0, str_node_cn)
+        .add_class_dump(
+            1000,
+            0,
+            4 + id_size * 2,
+            &[(str_size, 10), (str_first, 2), (str_last, 2)],
+        )
+        .add_class_dump(
+            2000,
+            0,
+            id_size * 3,
+            &[(str_item, 2), (str_next, 2), (str_prev, 2)],
+        )
+        .add_instance(0x100, 0, 1000, &ll_data);
+
+    for i in 0..n {
+        let node_id = 0x200u64 + i as u64;
+        let item_id = 0x10u64 + i as u64;
+        let next_id = if i == cycle_from {
+            0x200u64 + cycle_to as u64
+        } else if i + 1 < n {
+            0x200u64 + (i + 1) as u64
+        } else {
+            0u64
+        };
+        let mut node_data = Vec::new();
+        node_data.extend_from_slice(&item_id.to_be_bytes());
+        node_data.extend_from_slice(&next_id.to_be_bytes());
+        node_data.extend_from_slice(&0u64.to_be_bytes());
+        builder = builder.add_instance(node_id, 0, 2000, &node_data);
+    }
+
+    builder.build()
+}
+
+/// A resumed walk that lands on corrupt (cyclic) metadata degrades the
+/// collection: it warns once and `spawn_walker` becomes a no-op thereafter, so
+/// the cycle is never re-hit by a background walk.
+#[test]
+fn degraded_collection_warns_once_and_blocks_spawn_walker() {
+    use hprof_api::RuntimeWarning;
+
+    // 105 nodes, node 102 -> node 95: the checkpoint at the production
+    // SKIP_INTERVAL (100) lands just before the cycle re-enters visited
+    // territory, so a resume from it overruns the declared bound.
+    let bytes = build_linked_list_with_cycle_bytes(105, 102, 95);
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&bytes).unwrap();
+    tmp.flush().unwrap();
+
+    let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+
+    // First call at offset=100 lazily allocates the skip-index and records a
+    // checkpoint at 100 while walking from the head (checkpoint_index == 0,
+    // so this call itself is the benign from-head-cycle case).
+    let _ = engine.get_page(0x100, 100, 5);
+    assert!(engine.runtime_warnings().is_empty());
+
+    // Second call resumes from the checkpoint at 100 and hits the bound
+    // before the chain naturally ends: degrade + warn once.
+    let _ = engine.get_page(0x100, 100, 5);
+    assert_eq!(
+        engine.runtime_warnings(),
+        vec![RuntimeWarning::DegradedCollection {
+            collection_id: 0x100
+        }]
+    );
+
+    // spawn_walker refuses to walk a degraded collection.
+    engine.spawn_walker(0x100);
+    assert!(engine.walker_progress(0x100).is_none());
 }
 
 // -- Story 11.7: Background walker Engine integration --
@@ -2505,6 +3184,70 @@ mod walker_integration {
         );
     }
 
+    /// ENG-15: a handle whose channel disconnects without a `Complete`
+    /// message (walker panicked or dropped its sender early) makes
+    /// `drain_walker` emit a `WalkerTerminatedUnexpectedly` warning instead
+    /// of the old `eprintln!`.
+    #[test]
+    fn drain_walker_emits_warning_on_disconnect_without_complete() {
+        let engine = engine_from_bytes(&build_hashmap_bytes(50));
+        let collection_id = 0x999u64;
+
+        // Same disconnected-handle construction as `spawn_walker_cap`: drop
+        // the sender before it ever sends `Complete`, so `try_drain` reports
+        // `disconnected == true` with no `Complete` in the drained messages.
+        {
+            let mut walkers = engine.walkers.lock().unwrap_or_else(|e| e.into_inner());
+            let (tx, rx) = std::sync::mpsc::channel();
+            drop(tx);
+            let handle = crate::pagination::WalkerHandle::new(
+                rx,
+                std::thread::spawn(|| {}),
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            walkers.insert(collection_id, handle);
+        }
+
+        engine.drain_walkers();
+
+        let warnings = engine.runtime_warnings();
+        assert!(
+            warnings.iter().any(|w| matches!(
+                w,
+                hprof_api::RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id: id }
+                    if *id == collection_id
+            )),
+            "expected WalkerTerminatedUnexpectedly({collection_id:#x}), got {warnings:?}"
+        );
+    }
+
+    /// Invariant complement: a walker that completes cleanly (sends
+    /// `Complete` before disconnecting) must NOT emit
+    /// `WalkerTerminatedUnexpectedly`.
+    #[test]
+    fn drain_walker_clean_complete_emits_no_termination_warning() {
+        let engine = engine_from_bytes(&build_hashmap_bytes(50));
+        engine.spawn_walker(0x100);
+
+        for _ in 0..1000 {
+            engine.drain_walkers();
+            if engine.walker_progress(0x100).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let warnings = engine.runtime_warnings();
+        assert!(
+            !warnings.iter().any(|w| matches!(
+                w,
+                hprof_api::RuntimeWarning::WalkerTerminatedUnexpectedly { .. }
+            )),
+            "clean Complete drain must not emit WalkerTerminatedUnexpectedly, got {warnings:?}"
+        );
+    }
+
     #[test]
     fn cancel_walker_removes_handle() {
         let engine = engine_from_bytes(&build_hashmap_bytes(50));
@@ -2542,5 +3285,178 @@ mod walker_integration {
             engine.walker_progress(0x100).is_none(),
             "progress should be None after completion"
         );
+    }
+
+    /// D4.3: a walker whose growth would blow a tiny budget self-cancels rather than
+    /// fill the non-evictable offset cache far past the limit.
+    #[test]
+    fn walker_self_cancels_when_budget_exceeded() {
+        use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+        use hprof_api::{CollectionBrowser, EngineMetrics};
+
+        let bytes = build_hashmap_n(10_000, 0.0);
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        // Build once with a huge budget to read the skeleton, then a budget just above it.
+        let big = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+        let tiny_budget = big.skeleton_bytes() as u64 + 64 * 1024; // ~64 KB headroom
+        drop(big);
+        let engine = Engine::from_file(
+            tmp.path(),
+            &EngineConfig {
+                budget_bytes: Some(tiny_budget),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        engine.spawn_walker(0x100);
+        // Drain to completion deterministically (bounded poll loop).
+        for _ in 0..100_000 {
+            engine.drain_walkers();
+            if engine.walker_progress(0x100).is_none() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        // A full 10k-entry offset footprint would be ~10k*24 = 240 KB > headroom; the
+        // walker must have stopped well short.
+        assert!(
+            engine.memory_used() < tiny_budget as usize + 240 * 1024,
+            "used {} should be near budget {}, not the full walk",
+            engine.memory_used(),
+            tiny_budget
+        );
+    }
+
+    /// D4.3 control: under a huge (unlimited) budget the walker runs to completion
+    /// and `memory_used()` grows by the full offset footprint — proving the
+    /// tiny-budget run above actually self-cancelled rather than the fixture simply
+    /// being too small to ever reach 240 KB of offsets.
+    #[test]
+    fn walker_runs_to_completion_under_huge_budget() {
+        use crate::pagination::tests::skip_index_integration::build_hashmap_n;
+        use hprof_api::{CollectionBrowser, EngineMetrics};
+
+        let bytes = build_hashmap_n(10_000, 0.0);
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+
+        let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+        let before = engine.memory_used();
+
+        engine.spawn_walker(0x100);
+        for _ in 0..100_000 {
+            engine.drain_walkers();
+            if engine.walker_progress(0x100).is_none() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        // Full 10k-entry offset footprint: ~10k*24 = 240 KB.
+        let after = engine.memory_used();
+        assert!(
+            after >= before + 200 * 1024,
+            "used {after} should reflect the full walk (>= before {before} + 200 KB)"
+        );
+    }
+}
+
+/// D4.0: no engine_impl decode path may hand the bare `HprofFile` to an
+/// accessor argument — that seam would bypass the Engine's own `HprofAccessor`
+/// impl. Guards against regressing the bypass fix.
+///
+/// This test's own source (`tests.rs`) is skipped: the detector's match
+/// strings are themselves shaped like the bypass, so scanning this file
+/// would flag the guard's own definition every run.
+#[test]
+fn no_bare_file_accessor_bypass_in_engine_impl() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine_impl");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        for (i, line) in src.lines().enumerate() {
+            // The bypass shape: passing the bare parser file as an accessor.
+            if line.contains("&*self.hfile") || line.contains("(&self.hfile,") {
+                offenders.push(format!("{}:{}", path.display(), i + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "bare-file accessor bypass(es) remain: {offenders:?}"
+    );
+}
+
+// -- ENG-16 (Task 3): checkout/merge-back symmetry regression --
+
+/// A deep page forces a `checkout`/`merge_back` cycle on the skip-index cache
+/// (D4.3's clone-out-walk-merge-back topology). Both LinkedList and HashMap
+/// extractors must still paginate identically to a single from-head walk, and
+/// the cache must never accumulate more than one entry per collection id.
+mod skip_index_checkout_merge_symmetry {
+    use super::*;
+    use crate::pagination::tests::skip_index_integration::{build_hashmap_n, build_linked_list_n};
+    use hprof_api::CollectionBrowser;
+
+    fn engine_from_bytes(bytes: Vec<u8>) -> Engine {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap()
+    }
+
+    /// Builds the ground truth (offset 0, full length — never touches the
+    /// skip-index cache since `offset == 0`), then requests a deep page, an
+    /// earlier page, and a tail page, each forcing a checkout/merge-back
+    /// cycle. Every page must match the ground-truth slice, and the cache
+    /// must hold exactly one entry for the collection throughout.
+    fn assert_checkout_merge_symmetry(bytes: Vec<u8>, n: usize) {
+        let engine = engine_from_bytes(bytes);
+
+        let full = engine.get_page(0x100, 0, n).expect("full page");
+        assert_eq!(
+            full.entries.len(),
+            n,
+            "ground truth must cover the whole chain"
+        );
+        assert_eq!(
+            engine.skip_index_count(),
+            0,
+            "offset 0 must not touch the cache"
+        );
+
+        let deep = engine.get_page(0x100, 220, 10).expect("deep page");
+        assert_eq!(engine.skip_index_count(), 1);
+        assert_eq!(deep.entries.as_slice(), &full.entries[220..230]);
+
+        let earlier = engine.get_page(0x100, 50, 10).expect("earlier page");
+        assert_eq!(engine.skip_index_count(), 1, "no duplicate cache entry");
+        assert_eq!(earlier.entries.as_slice(), &full.entries[50..60]);
+
+        let tail = engine.get_page(0x100, 240, 10).expect("tail page");
+        assert_eq!(engine.skip_index_count(), 1);
+        assert_eq!(tail.entries.as_slice(), &full.entries[240..250]);
+        assert!(!tail.has_more);
+    }
+
+    #[test]
+    fn linked_list_deep_page_stable_across_checkout_merge_cycles() {
+        assert_checkout_merge_symmetry(build_linked_list_n(250), 250);
+    }
+
+    #[test]
+    fn hashmap_deep_page_stable_across_checkout_merge_cycles() {
+        assert_checkout_merge_symmetry(build_hashmap_n(250, 0.0), 250);
     }
 }

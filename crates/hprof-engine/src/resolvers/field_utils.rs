@@ -1,6 +1,6 @@
 //! Helpers for extracting values from decoded field lists.
 
-use crate::engine::{FieldInfo, FieldValue};
+use hprof_api::{FieldInfo, FieldValue};
 
 /// Returns the value of the first field matching `name`,
 /// or `None` if no such field exists.

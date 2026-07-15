@@ -12,7 +12,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Widget},
 };
 
-use crate::{keymap::Keymap, theme::THEME};
+use crate::{keymap::Keymap, messages, theme::THEME};
 
 /// Expected number of keymap entries in the help panel.
 ///
@@ -174,7 +174,7 @@ pub(crate) fn build_rows(ctx: HelpContext, keymap: &Keymap) -> Vec<Line<'static>
         let (key_a, action_a, mask_a) = &entries[i];
         // Override Esc label when navigating.
         let action_a: &str = if ctx == HelpContext::Navigating && key_a == "Esc" {
-            "Cancel navigation"
+            messages::CANCEL_NAVIGATION
         } else {
             action_a
         };
@@ -185,7 +185,7 @@ pub(crate) fn build_rows(ctx: HelpContext, keymap: &Keymap) -> Vec<Line<'static>
         let spans: Vec<Span<'static>> = if i + 1 < entries.len() {
             let (key_b, action_b, mask_b) = &entries[i + 1];
             let action_b: &str = if ctx == HelpContext::Navigating && key_b == "Esc" {
-                "Cancel navigation"
+                messages::CANCEL_NAVIGATION
             } else {
                 action_b
             };

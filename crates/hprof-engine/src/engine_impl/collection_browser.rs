@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use crate::engine::CollectionBrowser;
 use crate::hprof_accessor::HprofAccessor;
 use crate::mutex_ext::MutexExt;
+use hprof_api::CollectionBrowser;
 
 use super::Engine;
 
@@ -46,11 +46,8 @@ impl Engine {
                 .any(|m| matches!(m, crate::pagination::WalkMessage::Complete));
             if !has_complete {
                 if let Some(mut handle) = removed {
-                    eprintln!(
-                        "Walker for collection \
-                         0x{:X} terminated \
-                         unexpectedly",
-                        collection_id,
+                    self.runtime_warnings.push(
+                        hprof_api::RuntimeWarning::WalkerTerminatedUnexpectedly { collection_id },
                     );
                     if let Some(jh) = handle.join_handle.take() {
                         let _ = jh.join();
@@ -67,27 +64,15 @@ impl Engine {
         // Walker checkpoints may be dropped by record()
         // if an on-demand walk already extended the
         // skip-index further. This is expected.
-        let mut guard = self.skip_indexes.lock_or_recover();
         for msg in &messages {
             match msg {
                 crate::pagination::WalkMessage::Batch { checkpoints } => {
-                    if guard.get_mut(&collection_id).is_none() {
-                        guard.put(
-                            collection_id,
-                            crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
-                        );
-                    }
-                    if let Some(si) = guard.get_mut(&collection_id) {
-                        for (idx, cp) in checkpoints {
-                            si.record(*idx, cp.clone());
-                        }
-                    }
+                    self.skip_indexes
+                        .apply_checkpoints(collection_id, checkpoints);
                 }
                 crate::pagination::WalkMessage::Complete => {
-                    if let Some(si) = guard.get_mut(&collection_id) {
-                        si.mark_complete();
-                    }
-                    dbg_log!("walker completed for 0x{:X}", collection_id,);
+                    self.skip_indexes.mark_complete(collection_id);
+                    dbg_log!("walker completed for 0x{:X}", collection_id);
                 }
             }
         }
@@ -106,14 +91,15 @@ impl Engine {
             return;
         }
 
+        // Degraded (corrupt, cyclic metadata): no skip-index to build, and
+        // walking it again would just re-hit the cycle.
+        if self.degraded.contains(collection_id) {
+            return;
+        }
+
         // Already complete: skip re-walk
-        {
-            let mut si_guard = self.skip_indexes.lock_or_recover();
-            if let Some(si) = si_guard.get(&collection_id)
-                && si.is_complete()
-            {
-                return;
-            }
+        if self.skip_indexes.is_complete(collection_id) {
+            return;
         }
 
         // Cap reached
@@ -128,9 +114,10 @@ impl Engine {
             Arc::clone(&self.hfile) as Arc<dyn HprofAccessor + Send + Sync>;
         let p = Arc::clone(&progress);
         let c = Arc::clone(&cancel);
+        let counter = Arc::clone(&self.memory_counter);
 
         let jh = std::thread::spawn(move || {
-            walk_collection_background(accessor, collection_id, tx, p, c);
+            walk_collection_background(accessor, collection_id, tx, p, c, counter);
         });
 
         dbg_log!("walker spawned for collection 0x{:X}", collection_id,);
@@ -141,14 +128,17 @@ impl Engine {
         );
     }
 
-    /// Cancels an active walker, joining its thread.
+    /// Cancels an active walker: raises its cancel flag and drops its handle.
+    ///
+    /// Deliberately does **not** join. This runs on the UI thread (collapsing a
+    /// node, switching threads, cancelling a navigation), and a walker's unit of
+    /// work is a file scan — joining one froze the TUI for as long as the walk
+    /// had left to run. The thread observes the flag between chunks and exits on
+    /// its own; its sends then find a dropped receiver, which stops it anyway.
     pub fn cancel_walker(&self, collection_id: u64) {
         let mut walkers = self.walkers.lock_or_recover();
-        if let Some(mut handle) = walkers.remove(&collection_id) {
+        if let Some(handle) = walkers.remove(&collection_id) {
             handle.cancel();
-            if let Some(jh) = handle.join_handle.take() {
-                let _ = jh.join();
-            }
         }
     }
 
@@ -166,7 +156,7 @@ impl CollectionBrowser for Engine {
         collection_id: u64,
         offset: usize,
         limit: usize,
-    ) -> Option<crate::engine::CollectionPage> {
+    ) -> Option<hprof_api::CollectionPage> {
         // Phase 1: drain walker (acquires+releases
         // both walkers AND skip_indexes locks).
         // Intentional two-phase approach for deadlock
@@ -175,21 +165,26 @@ impl CollectionBrowser for Engine {
         // additive and record() is idempotent.
         self.drain_walker(collection_id);
 
-        // Phase 2: existing pagination (acquires
-        // skip_indexes lock independently)
-        let mut guard = self.skip_indexes.lock_or_recover();
-        if offset > 0 && guard.get_mut(&collection_id).is_none() {
-            guard.put(
-                collection_id,
-                crate::pagination::SkipIndex::new(crate::pagination::SKIP_INTERVAL),
-            );
-        }
-        let si = guard.get_mut(&collection_id);
-        crate::pagination::get_page(
+        // Check out a private clone so the global lock is not held during the
+        // walk (ENG-16). offset == 0 never needs a skip-index.
+        let mut work = if offset > 0 {
+            Some(self.skip_indexes.checkout(collection_id))
+        } else {
+            None
+        };
+
+        let page = crate::pagination::get_page(
             self,
             collection_id,
-            crate::pagination::PaginationContext::new(offset, limit, si),
-        )
+            crate::pagination::PaginationContext::new(offset, limit, work.as_mut())
+                .with_warnings(&self.runtime_warnings)
+                .with_degraded(&self.degraded),
+        );
+
+        if let Some(updated) = work {
+            self.skip_indexes.merge_back(collection_id, updated);
+        }
+        page
     }
 
     fn drain_walkers(&self) {
@@ -217,12 +212,11 @@ impl CollectionBrowser for Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Ok(mut walkers) = self.walkers.lock() {
-            for (_, mut handle) in walkers.drain() {
-                handle.cancel();
-                if let Some(jh) = handle.join_handle.take() {
-                    let _ = jh.join();
-                }
+        let mut walkers = self.walkers.lock_or_recover();
+        for (_, mut handle) in walkers.drain() {
+            handle.cancel();
+            if let Some(jh) = handle.join_handle.take() {
+                let _ = jh.join();
             }
         }
     }

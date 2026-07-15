@@ -1,15 +1,14 @@
-//! `NavigationEngine` trait and view model types for the TUI frontend.
+//! View models returned by the [`crate::NavigationEngine`] contract.
 //!
-//! Defines the high-level API consumed by the TUI without exposing any
-//! `hprof-parser` internals. All concrete types returned by the trait are
-//! defined here alongside the trait itself.
+//! Plain data: every type here is what a frontend renders, with no reference to the parser's
+//! internals. Each carries a [`MemorySize`] impl so the engine can bill its cache for them.
 
-use hprof_api::MemorySize;
+use crate::MemorySize;
 
 /// Thread execution state, inferred from heap dump object data.
 ///
-/// `Unknown` is returned until Story 3.4 resolves state from the
-/// Thread object's instance dump via the object resolver.
+/// `Unknown` means the dump carried no state for the thread, or the
+/// implementation could not read it — not that the thread has no state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadState {
     Unknown,
@@ -23,11 +22,10 @@ pub enum ThreadState {
 pub struct ThreadInfo {
     /// The serial number assigned to this thread in the `START_THREAD` record.
     pub thread_serial: u32,
-    /// Thread name resolved from structural strings, or `"<unknown:{id}>"` if
-    /// the string record is missing.
+    /// Thread name as recorded in the dump. May be a synthetic placeholder
+    /// (e.g. `Thread-{thread_serial}`) when the dump carries no name.
     pub name: String,
-    /// Execution state. `Unknown` until Story 3.4 resolves it via object
-    /// resolution.
+    /// Execution state, or `Unknown` when it cannot be resolved.
     pub state: ThreadState,
 }
 
@@ -78,32 +76,20 @@ pub struct FrameInfo {
     pub has_variables: bool,
 }
 
-/// The value of a local variable (GC root) for a stack frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VariableValue {
-    /// Null reference (object_id == 0).
-    Null,
-    /// Non-null object reference with resolved class name.
-    ObjectRef {
-        /// Heap object ID.
-        id: u64,
-        /// Resolved class name, or `"Object"` if unresolvable.
-        class_name: String,
-        /// Element count if the object is a collection or array, `None` otherwise.
-        entry_count: Option<u64>,
-    },
-}
-
 /// One local variable entry for a stack frame.
 ///
 /// hprof `GC_ROOT_JAVA_FRAME` records carry object IDs but no variable names.
 /// Variables are numbered by their 0-based position in the root list.
+///
+/// A frame-root value is always [`FieldValue::Null`] or [`FieldValue::ObjectRef`]
+/// (never a primitive variant); it reuses `FieldValue` so a local variable pointing
+/// to a `java.lang.String` gets the same `inline_value` metadata a String field would.
 #[derive(Debug, Clone)]
 pub struct VariableInfo {
     /// 0-based index in the frame's root list (used as display label).
     pub index: usize,
     /// Resolved variable value.
-    pub value: VariableValue,
+    pub value: FieldValue,
 }
 
 /// Value of one object field, decoded from instance data bytes.
@@ -160,7 +146,7 @@ pub struct EntryInfo {
 }
 
 /// A page of collection entries returned by
-/// [`NavigationEngine::get_page`].
+/// [`CollectionBrowser::get_page`](crate::CollectionBrowser::get_page).
 #[derive(Debug, Clone)]
 pub struct CollectionPage {
     /// Resolved entries for this page.
@@ -188,20 +174,12 @@ impl MemorySize for FrameInfo {
     }
 }
 
-impl MemorySize for VariableValue {
-    fn memory_size(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + match self {
-                VariableValue::Null => 0,
-                VariableValue::ObjectRef { class_name, .. } => class_name.capacity(),
-            }
-    }
-}
-
 impl MemorySize for VariableInfo {
     fn memory_size(&self) -> usize {
-        std::mem::size_of::<Self>() + self.value.memory_size()
-            - std::mem::size_of::<VariableValue>()
+        // Invariant: `FieldValue::memory_size() >= size_of::<FieldValue>()` (its impl opens
+        // with `size_of::<Self>()`), so subtracting the inline `FieldValue` already counted in
+        // `size_of::<Self>()` avoids double-counting and never underflows this `usize`.
+        std::mem::size_of::<Self>() + self.value.memory_size() - std::mem::size_of::<FieldValue>()
     }
 }
 
@@ -221,6 +199,7 @@ impl MemorySize for FieldValue {
 
 impl MemorySize for FieldInfo {
     fn memory_size(&self) -> usize {
+        // See FieldValue invariant above: subtraction removes the inline value, never underflows.
         std::mem::size_of::<Self>() + self.name.capacity() + self.value.memory_size()
             - std::mem::size_of::<FieldValue>()
     }
@@ -228,6 +207,8 @@ impl MemorySize for FieldInfo {
 
 impl MemorySize for EntryInfo {
     fn memory_size(&self) -> usize {
+        // `key`/`value` uphold the FieldValue invariant above (each >= size_of::<FieldValue>());
+        // subtracting the inline FieldValue twice avoids double-counting, never underflows.
         std::mem::size_of::<Self>()
             + self
                 .key
@@ -240,6 +221,8 @@ impl MemorySize for EntryInfo {
 
 impl MemorySize for CollectionPage {
     fn memory_size(&self) -> usize {
+        // `EntryInfo::memory_size() >= size_of::<EntryInfo>()` (opens with size_of::<Self>()),
+        // so removing the inline EntryInfo per entry never underflows.
         std::mem::size_of::<Self>()
             + self.entries.capacity() * std::mem::size_of::<EntryInfo>()
             + self
@@ -250,220 +233,9 @@ impl MemorySize for CollectionPage {
     }
 }
 
-/// Thread listing and stack inspection.
-pub trait ThreadNavigation {
-    /// Returns all threads indexed in the heap dump,
-    /// with names resolved from structural strings.
-    /// Sorted by `thread_serial` for determinism.
-    fn list_threads(&self) -> Vec<ThreadInfo>;
-
-    /// Returns `Some(ThreadInfo)` for the given
-    /// `thread_serial`, `None` if not found.
-    fn select_thread(&self, thread_serial: u32) -> Option<ThreadInfo>;
-
-    /// Returns the stack frames for the given thread
-    /// serial.
-    fn get_stack_frames(&self, thread_serial: u32) -> Vec<FrameInfo>;
-
-    /// Returns the local variables for the given frame
-    /// ID.
-    fn get_local_variables(&self, frame_id: u64) -> Vec<VariableInfo>;
-}
-
-/// Object field expansion and class inspection.
-pub trait ObjectInspector {
-    /// Expands an object and returns its decoded fields.
-    ///
-    /// Returns `None` if the object cannot be resolved
-    /// (not in file or BinaryFuse8 false positive).
-    fn expand_object(&self, object_id: u64) -> Option<Vec<FieldInfo>>;
-
-    /// Returns the class object ID of an instance
-    /// object.
-    ///
-    /// Returns `None` when `object_id` cannot be
-    /// resolved to an instance.
-    fn class_of_object(&self, object_id: u64) -> Option<u64>;
-
-    /// Returns static fields for a class object as
-    /// resolved [`FieldInfo`] rows.
-    ///
-    /// Returns an empty vector when the class has no
-    /// static fields or the class dump is unavailable.
-    fn get_static_fields(&self, class_object_id: u64) -> Vec<FieldInfo>;
-
-    /// Resolves the content of a `java.lang.String`
-    /// object from the hprof file.
-    ///
-    /// Returns `Some(value)` if the String's backing
-    /// primitive array is found and decoded, `None` if
-    /// the object or its backing array cannot be
-    /// located.
-    fn resolve_string(&self, object_id: u64) -> Option<String>;
-}
-
-/// Collection pagination and background walkers.
-pub trait CollectionBrowser {
-    /// Returns a page of entries from a paginated
-    /// collection.
-    ///
-    /// Returns `None` if the object is not found, not a
-    /// supported collection type, or cannot be paginated.
-    fn get_page(&self, collection_id: u64, offset: usize, limit: usize) -> Option<CollectionPage>;
-
-    /// Spawns a background walker for the given
-    /// collection. Default no-op for engines that don't
-    /// support it.
-    fn spawn_walker(&self, _collection_id: u64) {}
-
-    /// Cancels an active walker for the given
-    /// collection. Default no-op.
-    fn cancel_walker(&self, _collection_id: u64) {}
-
-    /// Drains completed background walkers, applying
-    /// pending skip-index checkpoints. Call once per
-    /// tick to keep walker state up-to-date.
-    fn drain_walkers(&self) {}
-
-    /// Returns the walker progress (entry count) for
-    /// the given collection, or `None` if no walker is
-    /// active.
-    fn walker_progress(&self, _collection_id: u64) -> Option<usize> {
-        None
-    }
-}
-
-/// Memory budget and indexing status.
-pub trait EngineMetrics {
-    /// Returns total bytes currently tracked by the
-    /// memory budget counter (PreciseIndex + thread
-    /// cache + any expanded objects/pages).
-    fn memory_used(&self) -> usize;
-
-    /// Returns the memory budget in bytes.
-    ///
-    /// Auto-calculated (50% of RAM) or explicitly set
-    /// via `--memory-limit` / config.
-    fn memory_budget(&self) -> u64;
-
-    /// Returns the byte size of the non-evictable
-    /// skeleton — the `PreciseIndex` held permanently
-    /// in `HprofFile`.
-    fn skeleton_bytes(&self) -> usize;
-
-    /// Returns the byte size of the evictable LRU
-    /// object cache.
-    fn cache_bytes(&self) -> usize;
-
-    /// Returns the percentage of attempted records
-    /// successfully indexed (100.0 when the file is
-    /// complete, < 100.0 for truncated/corrupt files).
-    fn indexing_ratio(&self) -> f64;
-
-    /// Returns `true` when every attempted record was
-    /// successfully indexed.
-    ///
-    /// Uses integer comparison to avoid floating-point
-    /// imprecision. Prefer this over
-    /// `indexing_ratio() == 100.0`.
-    fn is_fully_indexed(&self) -> bool;
-
-    /// Returns non-fatal parse warnings collected
-    /// during indexing.
-    fn warnings(&self) -> &[String];
-}
-
-/// Composite trait providing full navigation access.
-///
-/// The TUI takes `Box<dyn NavigationEngine>`. Future
-/// consumers (CLI) can depend on individual sub-traits.
-pub trait NavigationEngine:
-    ThreadNavigation + ObjectInspector + CollectionBrowser + EngineMetrics
-{
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct DummyEngine;
-
-    impl ThreadNavigation for DummyEngine {
-        fn list_threads(&self) -> Vec<ThreadInfo> {
-            vec![]
-        }
-        fn select_thread(&self, _thread_serial: u32) -> Option<ThreadInfo> {
-            None
-        }
-        fn get_stack_frames(&self, _thread_serial: u32) -> Vec<FrameInfo> {
-            vec![FrameInfo {
-                frame_id: 1,
-                method_name: "foo".to_string(),
-                class_name: "Bar".to_string(),
-                source_file: "Bar.java".to_string(),
-                line: LineNumber::Line(42),
-                has_variables: false,
-            }]
-        }
-        fn get_local_variables(&self, _frame_id: u64) -> Vec<VariableInfo> {
-            vec![VariableInfo {
-                index: 0,
-                value: VariableValue::Null,
-            }]
-        }
-    }
-
-    impl ObjectInspector for DummyEngine {
-        fn expand_object(&self, _object_id: u64) -> Option<Vec<FieldInfo>> {
-            Some(vec![])
-        }
-        fn class_of_object(&self, _object_id: u64) -> Option<u64> {
-            None
-        }
-        fn get_static_fields(&self, _class_object_id: u64) -> Vec<FieldInfo> {
-            vec![]
-        }
-        fn resolve_string(&self, _object_id: u64) -> Option<String> {
-            None
-        }
-    }
-
-    impl CollectionBrowser for DummyEngine {
-        fn get_page(
-            &self,
-            _collection_id: u64,
-            _offset: usize,
-            _limit: usize,
-        ) -> Option<CollectionPage> {
-            None
-        }
-    }
-
-    impl EngineMetrics for DummyEngine {
-        fn memory_used(&self) -> usize {
-            0
-        }
-        fn memory_budget(&self) -> u64 {
-            u64::MAX
-        }
-        fn skeleton_bytes(&self) -> usize {
-            0
-        }
-        fn cache_bytes(&self) -> usize {
-            0
-        }
-        fn indexing_ratio(&self) -> f64 {
-            100.0
-        }
-        fn is_fully_indexed(&self) -> bool {
-            true
-        }
-        fn warnings(&self) -> &[String] {
-            &[]
-        }
-    }
-
-    impl NavigationEngine for DummyEngine {}
 
     mod enum_variants {
         //! Smoke-tests verifying that enum variants can be constructed and are distinct.
@@ -487,32 +259,6 @@ mod tests {
             let _int = FieldValue::Int(42);
             let _long = FieldValue::Long(i64::MAX);
             assert_eq!(_null, FieldValue::Null);
-        }
-
-        #[test]
-        fn variable_value_null_and_object_ref_variants_exist() {
-            assert_eq!(VariableValue::Null, VariableValue::Null);
-            let oref = VariableValue::ObjectRef {
-                id: 1,
-                class_name: "Object".to_string(),
-                entry_count: None,
-            };
-            assert_eq!(
-                oref,
-                VariableValue::ObjectRef {
-                    id: 1,
-                    class_name: "Object".to_string(),
-                    entry_count: None,
-                }
-            );
-            assert_ne!(
-                VariableValue::Null,
-                VariableValue::ObjectRef {
-                    id: 0,
-                    class_name: "Object".to_string(),
-                    entry_count: None,
-                }
-            );
         }
 
         #[test]
@@ -558,19 +304,21 @@ mod tests {
         fn variable_info_has_index_and_value() {
             let v = VariableInfo {
                 index: 2,
-                value: VariableValue::ObjectRef {
+                value: FieldValue::ObjectRef {
                     id: 0xDEAD,
                     class_name: "Object".to_string(),
                     entry_count: None,
+                    inline_value: None,
                 },
             };
             assert_eq!(v.index, 2);
             assert_eq!(
                 v.value,
-                VariableValue::ObjectRef {
+                FieldValue::ObjectRef {
                     id: 0xDEAD,
                     class_name: "Object".to_string(),
                     entry_count: None,
+                    inline_value: None,
                 }
             );
         }
@@ -583,41 +331,6 @@ mod tests {
                 state: ThreadState::Unknown,
             };
             assert_eq!(info.state, ThreadState::Unknown);
-        }
-    }
-
-    mod navigation_engine_trait {
-        //! Validates that the `NavigationEngine` trait compiles and that `DummyEngine`
-        //! covers all methods with coherent values.
-        use super::*;
-
-        #[test]
-        fn navigation_engine_trait_compiles_with_all_methods() {
-            let engine = DummyEngine;
-            assert!(engine.warnings().is_empty());
-            assert!(engine.list_threads().is_empty());
-            assert!(engine.select_thread(0).is_none());
-            assert_eq!(engine.get_stack_frames(0).len(), 1);
-            assert_eq!(engine.get_local_variables(0).len(), 1);
-            assert!(engine.expand_object(0).unwrap().is_empty());
-            assert!(engine.class_of_object(0).is_none());
-            assert!(engine.get_static_fields(0).is_empty());
-            assert!(engine.get_page(0, 0, 10).is_none());
-        }
-
-        #[test]
-        fn indexing_ratio_100_for_complete_file() {
-            assert_eq!(DummyEngine.indexing_ratio(), 100.0);
-        }
-
-        #[test]
-        fn is_fully_indexed_true_for_complete_file() {
-            assert!(DummyEngine.is_fully_indexed());
-        }
-
-        #[test]
-        fn skeleton_bytes_zero_for_dummy() {
-            assert_eq!(DummyEngine.skeleton_bytes(), 0);
         }
     }
 
@@ -655,8 +368,8 @@ mod tests {
 
     mod memory_size {
         //! Validates the `MemorySize` trait implementation for all domain types:
-        //! `ThreadInfo`, `FrameInfo`, `FieldValue`, `FieldInfo`, `VariableValue`,
-        //! `VariableInfo`, `EntryInfo`, `CollectionPage`.
+        //! `ThreadInfo`, `FrameInfo`, `FieldValue`, `FieldInfo`, `VariableInfo`,
+        //! `EntryInfo`, `CollectionPage`.
         use super::*;
 
         #[test]
@@ -717,27 +430,10 @@ mod tests {
         }
 
         #[test]
-        fn variable_value_null_returns_static_size() {
-            let v = VariableValue::Null;
-            assert_eq!(v.memory_size(), std::mem::size_of::<VariableValue>());
-        }
-
-        #[test]
-        fn variable_value_obj_ref_includes_class_name() {
-            let v = VariableValue::ObjectRef {
-                id: 1,
-                class_name: "Object".to_string(),
-                entry_count: None,
-            };
-            let expected = std::mem::size_of::<VariableValue>() + "Object".len();
-            assert!(v.memory_size() >= expected);
-        }
-
-        #[test]
         fn variable_info_memory_size() {
             let v = VariableInfo {
                 index: 0,
-                value: VariableValue::Null,
+                value: FieldValue::Null,
             };
             assert_eq!(v.memory_size(), std::mem::size_of::<VariableInfo>());
         }

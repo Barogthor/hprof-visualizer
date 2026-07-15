@@ -1,6 +1,4 @@
-use hprof_engine::{
-    CollectionPage, FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo, VariableValue,
-};
+use hprof_api::{CollectionPage, FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo};
 use ratatui::widgets::{List, ListItem};
 
 use super::expansion::ExpansionRegistry;
@@ -22,12 +20,13 @@ fn make_var(index: usize, object_id: u64) -> VariableInfo {
     VariableInfo {
         index,
         value: if object_id == 0 {
-            VariableValue::Null
+            FieldValue::Null
         } else {
-            VariableValue::ObjectRef {
+            FieldValue::ObjectRef {
                 id: object_id,
                 class_name: "Object".to_string(),
                 entry_count: None,
+                inline_value: None,
             }
         },
     }
@@ -36,10 +35,25 @@ fn make_var(index: usize, object_id: u64) -> VariableInfo {
 fn make_var_object_ref(index: usize, object_id: u64) -> VariableInfo {
     VariableInfo {
         index,
-        value: VariableValue::ObjectRef {
+        value: FieldValue::ObjectRef {
             id: object_id,
             class_name: "Object".to_string(),
             entry_count: None,
+            inline_value: None,
+        },
+    }
+}
+
+/// A collection-typed local variable (`ObjectRef` carrying `entry_count`), used
+/// to build a walker-visible collection whose entry/field rows are emitted.
+fn make_collection_var(index: usize, object_id: u64, entry_count: u64) -> VariableInfo {
+    VariableInfo {
+        index,
+        value: FieldValue::ObjectRef {
+            id: object_id,
+            class_name: "Object[]".to_string(),
+            entry_count: Some(entry_count),
+            inline_value: None,
         },
     }
 }
@@ -163,7 +177,6 @@ fn rc_chunk_section(
     RenderCursor::ChunkSection(path, ChunkOffset(chunk_offset))
 }
 
-#[allow(dead_code)]
 fn rc_static_obj_field(
     frame_id: u64,
     var_idx: usize,
@@ -182,7 +195,6 @@ fn rc_static_obj_field(
     RenderCursor::At(b.build())
 }
 
-#[allow(dead_code)]
 fn rc_coll_entry_static_field(
     frame_id: u64,
     var_idx: usize,
@@ -203,7 +215,7 @@ fn rc_coll_entry_static_field(
     RenderCursor::At(b.static_field(StaticFieldIdx(static_idx)).build())
 }
 
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn rc_coll_entry_static_obj_field(
     frame_id: u64,
     var_idx: usize,
@@ -468,7 +480,7 @@ mod expansion_lifecycle_tests {
 
     #[test]
     fn set_expansion_failed_recovers_cursor_from_loading_node_nested_field() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -532,7 +544,7 @@ mod flat_items_tests {
 
     #[test]
     fn flat_items_expanded_with_two_fields_includes_two_object_field_nodes() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -555,7 +567,7 @@ mod flat_items_tests {
 
     #[test]
     fn move_down_from_on_var_expanded_moves_to_first_object_field() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -573,7 +585,7 @@ mod flat_items_tests {
 
     #[test]
     fn move_down_past_last_object_field_moves_to_next_frame() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10), make_frame(20)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -603,8 +615,9 @@ mod flat_items_tests {
     }
 
     #[test]
-    fn flat_items_expanded_with_zero_fields_has_no_loading_node() {
-        let frames = vec![make_frame(10), make_frame(20)];
+    fn flat_items_expanded_zero_field_object_emits_info_row() {
+        // Frame(10) with one ObjectRef var expanded to a resolved 0-field object.
+        let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
         state.toggle_expand(10, vars);
@@ -618,14 +631,21 @@ mod flat_items_tests {
             "Expanded object with 0 fields must NOT emit \
              LoadingNode: {flat:?}"
         );
-        // Cursor should be able to move past var to next
-        // frame without getting stuck.
-        state.move_down(); // Frame(10) → Var(10,0)
-        state.move_down(); // Var(10,0) → Frame(20)
+        // Alignment: one cursor per rendered line, including "(no fields)".
+        assert_eq!(state.flat_items().len(), state.build_items().len());
+        state.move_down(); // Frame(10) -> Var(10,0)
+        state.move_down(); // Var(10,0) -> InfoRow "(no fields)"
+        assert!(matches!(state.cursor(), RenderCursor::InfoRow(_)));
+
+        // R3: the ONLY test that drives classify_cursor(InfoRow) -> Inert end-to-end.
+        // Inert-but-navigable: Expand/Toggle no-op, Collapse -> parent (Left).
+        use crate::app::cursor_command::{Intent, NodeCommand, classify_cursor, command_for};
+        let node = classify_cursor(&state);
+        assert_eq!(command_for(node.clone(), Intent::Expand), None);
+        assert_eq!(command_for(node.clone(), Intent::Toggle), None);
         assert_eq!(
-            state.cursor(),
-            &rc_frame(20),
-            "must skip past empty-field object to next frame"
+            command_for(node, Intent::Collapse),
+            Some(NodeCommand::NavigateToParent)
         );
     }
 
@@ -633,7 +653,7 @@ mod flat_items_tests {
 
     #[test]
     fn flat_items_depth2_expansion_emits_correct_cursor_sequence() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -660,7 +680,7 @@ mod flat_items_tests {
 
     #[test]
     fn selected_field_ref_id_returns_object_ref_id_for_nested_field() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -681,7 +701,7 @@ mod flat_items_tests {
 
     #[test]
     fn selected_field_ref_id_returns_none_for_non_object_ref_field() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -697,7 +717,7 @@ mod flat_items_tests {
 
     #[test]
     fn build_items_depth1_field_has_correct_indent() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -718,7 +738,7 @@ mod flat_items_tests {
 
     #[test]
     fn build_items_depth2_field_has_correct_indent() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -805,7 +825,7 @@ mod flat_items_tests {
 
     #[test]
     fn enter_on_failed_collection_entry_is_noop() {
-        use hprof_engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
+        use hprof_api::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -875,7 +895,7 @@ mod flat_items_tests {
 
     #[test]
     fn failed_collection_entry_obj_no_phantom_cursor() {
-        use hprof_engine::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
+        use hprof_api::{CollectionPage, EntryInfo, FieldInfo, FieldValue};
         let frames = vec![make_frame(10), make_frame(20)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 99)];
@@ -930,9 +950,14 @@ mod flat_items_tests {
         state.move_down(); // → Var
         state.move_down(); // → ObjField[0]
         state.move_down(); // → CollEntry{0}
+        let RenderCursor::At(p) = state.cursor() else {
+            panic!("expected RenderCursor::At, got {:?}", state.cursor());
+        };
         assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::CollectionEntry(_, EntryIdx(0))))),
+            matches!(
+                p.segments().last(),
+                Some(PathSegment::CollectionEntry(_, EntryIdx(0)))
+            ),
             "expected CollectionEntry, got {:?}",
             state.cursor()
         );
@@ -979,7 +1004,7 @@ mod flat_items_tests {
 
     #[test]
     fn flat_items_build_items_equal_length_invariant() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         {
             let state = StackState::new(vec![make_frame(1)]);
             assert_eq!(
@@ -1045,6 +1070,588 @@ mod flat_items_tests {
                 "(f) nested Failed"
             );
         }
+        {
+            // (g) TUI-19: a chain alternating a plain object (one field
+            // pointing at a one-entry collection) and that collection's
+            // entry (pointing at the next round's object), deep enough
+            // to exceed 18 path segments. Before the depth-guard fix,
+            // `append_fields_expanded`/`append_collection_items_inner`
+            // counted only object-field hops in a `depth: usize`
+            // counter that never incremented while crossing a
+            // collection, so the render traversal kept recursing well
+            // past where the cursor traversal's
+            // `segments().len() >= 18` guard truncates it.
+            let frames = vec![make_frame(10)];
+            let mut state = StackState::new(frames);
+            let root_id = 1000u64;
+            state.toggle_expand(10, vec![make_var_object_ref(0, root_id)]);
+
+            let rounds = 12;
+            let mut obj_id = root_id;
+            let mut anchor_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
+            for i in 0..rounds {
+                let coll_id = 2000 + i as u64 * 2;
+                let next_obj_id = 2001 + i as u64 * 2;
+                state.set_expansion_done_at_path(
+                    &anchor_path,
+                    obj_id,
+                    vec![FieldInfo {
+                        name: "items".to_string(),
+                        value: FieldValue::ObjectRef {
+                            id: coll_id,
+                            class_name: "java.util.ArrayList".to_string(),
+                            entry_count: Some(1),
+                            inline_value: None,
+                        },
+                    }],
+                );
+                let field_path = NavigationPathBuilder::extend(anchor_path.clone())
+                    .field(FieldIdx(0))
+                    .build();
+                state
+                    .expansion
+                    .expansion_phases
+                    .insert(field_path.clone(), ExpansionPhase::Expanded);
+                state.expansion.collection_chunks.insert(
+                    coll_id,
+                    CollectionChunks {
+                        total_count: 1,
+                        eager_page: Some(CollectionPage {
+                            entries: vec![hprof_api::EntryInfo {
+                                index: 0,
+                                key: None,
+                                value: FieldValue::ObjectRef {
+                                    id: next_obj_id,
+                                    class_name: "Node".to_string(),
+                                    entry_count: None,
+                                    inline_value: None,
+                                },
+                            }],
+                            total_count: 1,
+                            offset: 0,
+                            has_more: false,
+                        }),
+                        chunk_pages: std::collections::HashMap::new(),
+                    },
+                );
+                anchor_path = NavigationPathBuilder::extend(field_path)
+                    .collection_entry(CollectionId(coll_id), EntryIdx(0))
+                    .build();
+                obj_id = next_obj_id;
+            }
+            assert_eq!(
+                state.flat_items().len(),
+                state.build_items().len(),
+                "(g) deep nested collection/object chain must truncate identically"
+            );
+        }
+    }
+
+    /// Two calls without an intervening mutation share the same buffer:
+    /// `flat_items` no longer deep-clones the list (L4 review, R3).
+    #[test]
+    fn flat_items_shares_the_cached_buffer() {
+        let state = StackState::new(vec![make_frame(1)]);
+        let a = state.flat_items();
+        let b = state.flat_items();
+        assert!(
+            std::rc::Rc::ptr_eq(&a, &b),
+            "without mutation, both calls must share the same Rc"
+        );
+    }
+}
+
+/// Task 1.4: deterministic adversarial-tree alignment matrix (TUI-04/05/18/19).
+///
+/// Each `st_*` helper builds a `StackState` shaped to stress one traversal
+/// edge case. The oracle is `flat_items().len() == build_items().len()` for
+/// every shape — this locks in the walker-unification invariant that
+/// Phases 2-5 of the L4 chantier rely on before touching the traversal code.
+mod alignment_matrix_tests {
+    use super::*;
+    use hprof_api::EntryInfo;
+
+    fn st_collapsed() -> StackState {
+        StackState::new(vec![make_frame(1)])
+    }
+
+    fn st_zero_field() -> StackState {
+        let mut state = StackState::new(vec![make_frame(10)]);
+        state.toggle_expand(10, vec![make_var_object_ref(0, 99)]);
+        state.set_expansion_done_at_path(&path_field(10, 0, &[]), 99, vec![]);
+        state
+    }
+
+    fn st_zero_field_static() -> StackState {
+        let mut state = StackState::new(vec![make_frame(10)]);
+        state.toggle_expand(10, vec![make_var_object_ref(0, 0xA00)]);
+        state.set_expansion_done_at_path(
+            &path_field(10, 0, &[]),
+            0xA00,
+            vec![FieldInfo {
+                name: "instance".to_string(),
+                value: FieldValue::Int(1),
+            }],
+        );
+        state.set_static_fields(
+            0xA00,
+            vec![FieldInfo {
+                name: "S_CHILD".to_string(),
+                value: FieldValue::ObjectRef {
+                    id: 0xB00,
+                    class_name: "Child".to_string(),
+                    entry_count: None,
+                    inline_value: None,
+                },
+            }],
+        );
+        let static_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0))
+            .static_field(StaticFieldIdx(0))
+            .build();
+        state.set_expansion_done_at_path(&static_path, 0xB00, vec![]);
+        state
+            .expansion
+            .toggle_static_section(&path_field(10, 0, &[]));
+        state
+    }
+
+    fn st_self_ref() -> StackState {
+        let mut state = StackState::new(vec![make_frame(10)]);
+        state.toggle_expand(10, vec![make_var_object_ref(0, 100)]);
+        state.set_expansion_done_at_path(
+            &path_field(10, 0, &[]),
+            100,
+            vec![FieldInfo {
+                name: "self".to_string(),
+                value: FieldValue::ObjectRef {
+                    id: 100,
+                    class_name: "Node".to_string(),
+                    entry_count: None,
+                    inline_value: None,
+                },
+            }],
+        );
+        state
+    }
+
+    fn st_indirect_cycle() -> StackState {
+        let mut state = StackState::new(vec![make_frame(10)]);
+        state.toggle_expand(10, vec![make_var_object_ref(0, 100)]);
+        state.set_expansion_done_at_path(
+            &path_field(10, 0, &[]),
+            100,
+            vec![FieldInfo {
+                name: "child".to_string(),
+                value: FieldValue::ObjectRef {
+                    id: 200,
+                    class_name: "B".to_string(),
+                    entry_count: None,
+                    inline_value: None,
+                },
+            }],
+        );
+        state.set_expansion_done_at_path(
+            &path_field(10, 0, &[0]),
+            200,
+            vec![FieldInfo {
+                name: "parent".to_string(),
+                value: FieldValue::ObjectRef {
+                    id: 100,
+                    class_name: "A".to_string(),
+                    entry_count: None,
+                    inline_value: None,
+                },
+            }],
+        );
+        state
+    }
+
+    /// A chain alternating a plain object (one field pointing at a
+    /// one-entry collection) and that collection's entry (pointing at the
+    /// next round's object), deep enough to exceed 18 path segments.
+    fn st_nested_collections_20() -> StackState {
+        let mut state = StackState::new(vec![make_frame(10)]);
+        let root_id = 1000u64;
+        state.toggle_expand(10, vec![make_var_object_ref(0, root_id)]);
+
+        let rounds = 12;
+        let mut obj_id = root_id;
+        let mut anchor_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
+        for i in 0..rounds {
+            let coll_id = 2000 + i as u64 * 2;
+            let next_obj_id = 2001 + i as u64 * 2;
+            state.set_expansion_done_at_path(
+                &anchor_path,
+                obj_id,
+                vec![FieldInfo {
+                    name: "items".to_string(),
+                    value: FieldValue::ObjectRef {
+                        id: coll_id,
+                        class_name: "java.util.ArrayList".to_string(),
+                        entry_count: Some(1),
+                        inline_value: None,
+                    },
+                }],
+            );
+            let field_path = NavigationPathBuilder::extend(anchor_path.clone())
+                .field(FieldIdx(0))
+                .build();
+            state
+                .expansion
+                .expansion_phases
+                .insert(field_path.clone(), ExpansionPhase::Expanded);
+            state.expansion.collection_chunks.insert(
+                coll_id,
+                CollectionChunks {
+                    total_count: 1,
+                    eager_page: Some(CollectionPage {
+                        entries: vec![EntryInfo {
+                            index: 0,
+                            key: None,
+                            value: FieldValue::ObjectRef {
+                                id: next_obj_id,
+                                class_name: "Node".to_string(),
+                                entry_count: None,
+                                inline_value: None,
+                            },
+                        }],
+                        total_count: 1,
+                        offset: 0,
+                        has_more: false,
+                    }),
+                    chunk_pages: std::collections::HashMap::new(),
+                },
+            );
+            anchor_path = NavigationPathBuilder::extend(field_path)
+                .collection_entry(CollectionId(coll_id), EntryIdx(0))
+                .build();
+            obj_id = next_obj_id;
+        }
+        state
+    }
+
+    /// TUI-19 follow-up: a chain of DISTINCT nested collections with NO
+    /// intervening plain-object hop — each entry points directly at a
+    /// fresh collection id, so the `visited_collections` cycle guard in
+    /// `emit_collection_children_inner` never fires (all ids are unique).
+    /// Only a path-length guard can stop this from outrunning the
+    /// render-side truncation at `MAX_PATH_SEGMENTS` (18).
+    fn st_pure_nested_collections_20() -> StackState {
+        let mut state = StackState::new(vec![make_frame(10)]);
+        let root_coll_id = 5000u64;
+        state.toggle_expand(
+            10,
+            vec![VariableInfo {
+                index: 0,
+                value: FieldValue::ObjectRef {
+                    id: root_coll_id,
+                    class_name: "java.util.ArrayList".to_string(),
+                    entry_count: Some(1),
+                    inline_value: None,
+                },
+            }],
+        );
+        let var_path = NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build();
+        state
+            .expansion
+            .expansion_phases
+            .insert(var_path.clone(), ExpansionPhase::Expanded);
+
+        let rounds = 20;
+        let mut coll_id = root_coll_id;
+        let mut parent_path = var_path;
+        for i in 0..rounds {
+            let next_coll_id = root_coll_id + 1 + i as u64;
+            state.expansion.collection_chunks.insert(
+                coll_id,
+                CollectionChunks {
+                    total_count: 1,
+                    eager_page: Some(CollectionPage {
+                        entries: vec![EntryInfo {
+                            index: 0,
+                            key: None,
+                            value: FieldValue::ObjectRef {
+                                id: next_coll_id,
+                                class_name: "java.util.ArrayList".to_string(),
+                                entry_count: Some(1),
+                                inline_value: None,
+                            },
+                        }],
+                        total_count: 1,
+                        offset: 0,
+                        has_more: false,
+                    }),
+                    chunk_pages: std::collections::HashMap::new(),
+                },
+            );
+            let entry_path = NavigationPathBuilder::extend(parent_path.clone())
+                .collection_entry(CollectionId(coll_id), EntryIdx(0))
+                .build();
+            state
+                .expansion
+                .expansion_phases
+                .insert(entry_path.clone(), ExpansionPhase::Expanded);
+            parent_path = entry_path;
+            coll_id = next_coll_id;
+        }
+        state
+    }
+
+    fn st_coll_zero_field() -> StackState {
+        let mut state = StackState::new(vec![make_frame(10)]);
+        state.toggle_expand(10, vec![make_var_object_ref(0, 99)]);
+        state.set_expansion_done_at_path(
+            &path_field(10, 0, &[]),
+            99,
+            vec![FieldInfo {
+                name: "items".to_string(),
+                value: FieldValue::ObjectRef {
+                    id: 200,
+                    class_name: "java.util.ArrayList".to_string(),
+                    entry_count: Some(1),
+                    inline_value: None,
+                },
+            }],
+        );
+        state
+            .expansion
+            .expansion_phases
+            .insert(path_field(10, 0, &[0]), ExpansionPhase::Expanded);
+        state.expansion.collection_chunks.insert(
+            200,
+            CollectionChunks {
+                total_count: 1,
+                eager_page: Some(CollectionPage {
+                    entries: vec![EntryInfo {
+                        index: 0,
+                        key: None,
+                        value: FieldValue::ObjectRef {
+                            id: 700,
+                            class_name: "Node".to_string(),
+                            entry_count: None,
+                            inline_value: None,
+                        },
+                    }],
+                    total_count: 1,
+                    offset: 0,
+                    has_more: false,
+                }),
+                chunk_pages: std::collections::HashMap::new(),
+            },
+        );
+        state.set_expansion_done_at_path(&path_coll_entry(10, 0, &[0], 200, 0), 700, vec![]);
+        state
+    }
+
+    fn st_static_overflow() -> StackState {
+        let mut state = StackState::new(vec![make_frame(10)]);
+        state.toggle_expand(10, vec![make_var_object_ref(0, 0xB00)]);
+        state.set_expansion_done_at_path(
+            &path_field(10, 0, &[]),
+            0xB00,
+            vec![FieldInfo {
+                name: "instance".to_string(),
+                value: FieldValue::Int(1),
+            }],
+        );
+        let static_fields: Vec<FieldInfo> = (0..21)
+            .map(|idx| FieldInfo {
+                name: format!("STATIC_{idx}"),
+                value: FieldValue::Int(idx),
+            })
+            .collect();
+        state.set_static_fields(0xB00, static_fields);
+        state
+            .expansion
+            .toggle_static_section(&path_field(10, 0, &[]));
+        state
+    }
+
+    fn st_loading() -> StackState {
+        let mut state = StackState::new(vec![make_frame(10)]);
+        state.toggle_expand(10, vec![make_var_object_ref(0, 42)]);
+        state.set_expansion_loading(&path_field(10, 0, &[]));
+        state
+    }
+
+    fn st_failed() -> StackState {
+        let mut state = StackState::new(vec![make_frame(10)]);
+        state.toggle_expand(10, vec![make_var_object_ref(0, 99)]);
+        state.set_expansion_failed(&path_field(10, 0, &[]), 99, "boom".to_string());
+        state
+    }
+
+    fn st_no_locals() -> StackState {
+        let mut state = StackState::new(vec![make_frame(10)]);
+        state.toggle_expand(10, vec![]);
+        state
+    }
+
+    /// R4: fields that would be hidden in a favorites snapshot (see
+    /// `HideKey` in `favorites.rs`) but `StackState`/Live has no
+    /// `hidden_fields` concept at all — `build_items_with_object_ids`
+    /// always passes `hidden_fields: None` to `render_variable_tree`.
+    /// This locks in the contract: hiding is Snapshot-only, so Live
+    /// alignment must hold regardless of any hide state on the object.
+    fn st_hidden_fields() -> StackState {
+        let mut state = StackState::new(vec![make_frame(10)]);
+        state.toggle_expand(10, vec![make_var_object_ref(0, 99)]);
+        state.set_expansion_done_at_path(
+            &path_field(10, 0, &[]),
+            99,
+            vec![
+                FieldInfo {
+                    name: "a".to_string(),
+                    value: FieldValue::Int(1),
+                },
+                FieldInfo {
+                    name: "b".to_string(),
+                    value: FieldValue::Int(2),
+                },
+                FieldInfo {
+                    name: "secret1".to_string(),
+                    value: FieldValue::Int(3),
+                },
+                FieldInfo {
+                    name: "secret2".to_string(),
+                    value: FieldValue::Int(4),
+                },
+            ],
+        );
+        state
+    }
+
+    #[test]
+    fn tree_traversals_align_on_adversarial_shapes() {
+        let cases: Vec<(&str, StackState)> = vec![
+            ("collapsed", st_collapsed()),
+            ("zero_field_object", st_zero_field()),
+            ("zero_field_static", st_zero_field_static()),
+            ("self_ref_cycle", st_self_ref()),
+            ("indirect_cycle", st_indirect_cycle()),
+            ("nested_collections_depth_20", st_nested_collections_20()),
+            (
+                "pure_nested_collections_depth_20",
+                st_pure_nested_collections_20(),
+            ),
+            ("collection_of_zero_field_objects", st_coll_zero_field()),
+            ("static_overflow", st_static_overflow()),
+            ("loading_object", st_loading()),
+            ("failed_object", st_failed()),
+            ("empty_frame_no_locals", st_no_locals()),
+            // R4: object with hidden fields — Live must ignore `hidden`
+            // entirely (see `st_hidden_fields` doc comment).
+            ("object_with_hidden_fields_live", st_hidden_fields()),
+        ];
+        for (label, state) in &cases {
+            assert_eq!(
+                state.flat_items().len(),
+                state.build_items().len(),
+                "live cursor/render length mismatch: {label}"
+            );
+        }
+    }
+
+    /// R2 — the §5-L4 pixel-level net. The length oracle above counts rows;
+    /// it never proves the *highlighted* row lands on the right line, which
+    /// is TUI-18's user-visible manifestation. `StackView` is the only
+    /// widget rendered to a `TestBackend` buffer, so these tests catch a
+    /// one-line highlight offset that a pure length check would miss.
+    mod buffer_tests {
+        use super::*;
+        use ratatui::style::Modifier;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        fn render_stack_view(
+            f: &mut ratatui::Frame,
+            area: ratatui::layout::Rect,
+            state: &mut StackState,
+        ) {
+            f.render_stateful_widget(
+                StackView {
+                    focused: true,
+                    show_object_ids: false,
+                },
+                area,
+                state,
+            );
+        }
+
+        /// Scans the buffer for the row carrying the `List` selection style
+        /// (`THEME.selection_bg` = `Modifier::REVERSED`) and returns its y.
+        fn highlighted_line_index(buf: &ratatui::buffer::Buffer) -> u16 {
+            let area = buf.area;
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    if let Some(cell) = buf.cell((x, y))
+                        && cell.modifier.contains(Modifier::REVERSED)
+                    {
+                        return y;
+                    }
+                }
+            }
+            panic!("no highlighted row found in buffer");
+        }
+
+        fn line_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+            let area = buf.area;
+            (area.left()..area.right())
+                .filter_map(|x| buf.cell((x, y)))
+                .map(|c| c.symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+
+        #[test]
+        fn stackview_buffer_highlights_no_fields_row_without_offset() {
+            // 0-field expanded object, cursor moved onto the "(no fields)" InfoRow.
+            let mut state = st_zero_field();
+            state.move_down(); // Frame(10) -> Var(10,0)
+            state.move_down(); // Var(10,0) -> InfoRow "(no fields)"
+            let backend = TestBackend::new(40, 10);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| render_stack_view(f, f.area(), &mut state))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            // The highlighted line must be the "(no fields)" row, and the row
+            // BELOW it must be the next real line (not shifted up by a
+            // missing cursor row).
+            let hl = highlighted_line_index(buf);
+            assert!(
+                line_text(buf, hl).contains("(no fields)"),
+                "highlight must sit on (no fields), got: {:?}",
+                line_text(buf, hl)
+            );
+        }
+
+        #[test]
+        fn stackview_buffer_highlights_deep_truncated_row_without_offset() {
+            // Deep truncated tree (past 18 segments): walk the cursor to the
+            // last reachable interactive row, then verify the buffer's
+            // highlighted row is at the same offset as that row's index in
+            // `flat_items()` (no cumulative drift from the truncation).
+            let mut state = st_nested_collections_20();
+            for _ in 0..500 {
+                state.move_down();
+            }
+            let cursor = state.cursor().clone();
+            let backend = TestBackend::new(60, 30);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| render_stack_view(f, f.area(), &mut state))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let hl = highlighted_line_index(buf);
+            let flat = state.flat_items();
+            let cursor_idx = flat.iter().position(|c| c == &cursor).unwrap();
+            assert_eq!(
+                usize::from(hl) - 1, // minus the top border row
+                cursor_idx,
+                "highlighted buffer row must match cursor's flat_items index"
+            );
+        }
     }
 }
 
@@ -1056,7 +1663,7 @@ mod cycle_tests {
 
     #[test]
     fn flat_items_self_ref_emits_cyclic_node() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1093,7 +1700,7 @@ mod cycle_tests {
 
     #[test]
     fn flat_items_multi_self_ref_emits_two_cyclic_nodes() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1129,7 +1736,7 @@ mod cycle_tests {
 
     #[test]
     fn build_items_self_ref_renders_self_ref_marker() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1163,7 +1770,7 @@ mod cycle_tests {
 
     #[test]
     fn flat_items_indirect_cycle_emits_cyclic_node() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1210,7 +1817,7 @@ mod cycle_tests {
 
     #[test]
     fn build_items_indirect_cycle_renders_cyclic_marker() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1252,7 +1859,7 @@ mod cycle_tests {
 
     #[test]
     fn move_down_up_across_cyclic_node() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1292,7 +1899,7 @@ mod cycle_tests {
 
     #[test]
     fn flat_items_acyclic_tree_no_cyclic_nodes() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1335,7 +1942,7 @@ mod cycle_tests {
 
     #[test]
     fn flat_items_diamond_shared_object_no_false_positive() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1390,7 +1997,7 @@ mod cycle_tests {
 
     #[test]
     fn collapse_object_recursive_removes_nested_expanded_child() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let fields_100 = vec![FieldInfo {
@@ -1431,7 +2038,7 @@ mod cycle_tests {
 
     #[test]
     fn collapse_object_recursive_cycle_guard_does_not_infinite_loop() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let fields_100 = vec![FieldInfo {
@@ -1470,8 +2077,8 @@ mod cycle_tests {
     // --- Task 8.2: frame collapse clears nested expansion ---
 
     #[test]
-    fn toggle_expand_collapse_frame_clears_nested_object_phases() {
-        use hprof_engine::{FieldInfo, FieldValue};
+    fn toggle_expand_collapse_frame_clears_nested_expansion_phases() {
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 100)];
@@ -1492,7 +2099,7 @@ mod cycle_tests {
 
     #[test]
     fn collapse_cyclic_child_resyncs_cursor_to_var() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10), make_frame(20)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 1000)];
@@ -1546,7 +2153,7 @@ mod cycle_tests {
 
     #[test]
     fn collapse_nested_non_recursive_preserves_parent() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![make_var_object_ref(0, 1000)];
@@ -1784,7 +2391,7 @@ mod collection_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -1863,18 +2470,6 @@ mod collection_tests {
         );
     }
 
-    #[test]
-    fn selected_collection_entry_obj_field_ref_id_is_none_for_cyclic_row() {
-        let mut state = setup_collection_entry_self_ref_state();
-        // collection 200 at field[0] of var[0], entry[0], then obj_field[0]
-        state.set_cursor(rc_coll_entry_field(10, 0, &[0], 200, 0, &[0]));
-        assert_eq!(state.selected_collection_entry_obj_field_ref_id(), None);
-        assert_eq!(
-            state.selected_collection_entry_obj_field_collection_info(),
-            None
-        );
-    }
-
     // --- selected_var_entry_count tests ---
 
     #[test]
@@ -1883,10 +2478,11 @@ mod collection_tests {
         let mut state = StackState::new(frames);
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 0xA00,
                 class_name: "Object[]".to_string(),
                 entry_count: Some(42),
+                inline_value: None,
             },
         }];
         state.toggle_expand(10, vars);
@@ -1900,10 +2496,11 @@ mod collection_tests {
         let mut state = StackState::new(frames);
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 0xA01,
                 class_name: "Foo".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         }];
         state.toggle_expand(10, vars);
@@ -1924,10 +2521,11 @@ mod collection_tests {
         let mut state = StackState::new(frames);
         let vars = vec![VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 0xA00,
                 class_name: "Object[]".to_string(),
                 entry_count: Some(3),
+                inline_value: None,
             },
         }];
         state.toggle_expand(10, vars);
@@ -1940,16 +2538,22 @@ mod collection_tests {
 
     #[test]
     fn selected_collection_entry_count_returns_some_for_nested_array_entry() {
+        // setup rebuilt to a walker-visible tree (Option A, L4 Task 5.2) — the old
+        // detached-cursor state is unreachable in production.
         let coll_id = 0xC011u64;
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
-        state.toggle_expand(10, vec![make_var_object_ref(0, 0xA00)]);
+        state.toggle_expand(10, vec![make_collection_var(0, coll_id, 1)]);
+        state.expansion.expansion_phases.insert(
+            NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build(),
+            ExpansionPhase::Expanded,
+        );
         state.expansion.collection_chunks.insert(
             coll_id,
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -1966,23 +2570,29 @@ mod collection_tests {
                 chunk_pages: std::collections::HashMap::new(),
             },
         );
-        // cursor: var[0] of frame 10, no field path, collection entry 0
+        // cursor: entry 0 of the expanded collection var[0] (a walked row)
         state.set_cursor(rc_coll_entry(10, 0, &[], coll_id, 0));
         assert_eq!(state.selected_collection_entry_count(), Some(3));
     }
 
     #[test]
     fn selected_collection_entry_count_returns_none_when_entry_not_collection() {
+        // setup rebuilt to a walker-visible tree (Option A, L4 Task 5.2) — the old
+        // detached-cursor state is unreachable in production.
         let coll_id = 0xC012u64;
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
-        state.toggle_expand(10, vec![make_var_object_ref(0, 0xA00)]);
+        state.toggle_expand(10, vec![make_collection_var(0, coll_id, 1)]);
+        state.expansion.expansion_phases.insert(
+            NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build(),
+            ExpansionPhase::Expanded,
+        );
         state.expansion.collection_chunks.insert(
             coll_id,
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -2011,102 +2621,6 @@ mod collection_tests {
     }
 
     #[test]
-    fn selected_collection_entry_obj_field_collection_info_returns_some_for_array_field() {
-        let coll_id = 0xC100u64;
-        let frames = vec![make_frame(10)];
-        let mut state = StackState::new(frames);
-        state.toggle_expand(10, vec![make_var_object_ref(0, 0xA00)]);
-        state.expansion.collection_chunks.insert(
-            coll_id,
-            CollectionChunks {
-                total_count: 1,
-                eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
-                        index: 0,
-                        key: None,
-                        value: FieldValue::ObjectRef {
-                            id: 0x700,
-                            class_name: "Node".to_string(),
-                            entry_count: None,
-                            inline_value: None,
-                        },
-                    }],
-                    total_count: 1,
-                    offset: 0,
-                    has_more: false,
-                }),
-                chunk_pages: std::collections::HashMap::new(),
-            },
-        );
-        state.set_expansion_done_at_path(
-            &path_coll_entry(10, 0, &[], coll_id, 0),
-            0x700,
-            vec![FieldInfo {
-                name: "arr".to_string(),
-                value: FieldValue::ObjectRef {
-                    id: 0x888,
-                    class_name: "Object[]".to_string(),
-                    entry_count: Some(3),
-                    inline_value: None,
-                },
-            }],
-        );
-        state.set_cursor(rc_coll_entry_field(10, 0, &[], coll_id, 0, &[0]));
-        assert_eq!(
-            state.selected_collection_entry_obj_field_collection_info(),
-            Some((0x888, 3))
-        );
-    }
-
-    #[test]
-    fn selected_collection_entry_obj_field_collection_info_returns_none_without_entry_count() {
-        let coll_id = 0xC101u64;
-        let frames = vec![make_frame(10)];
-        let mut state = StackState::new(frames);
-        state.toggle_expand(10, vec![make_var_object_ref(0, 0xA00)]);
-        state.expansion.collection_chunks.insert(
-            coll_id,
-            CollectionChunks {
-                total_count: 1,
-                eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
-                        index: 0,
-                        key: None,
-                        value: FieldValue::ObjectRef {
-                            id: 0x701,
-                            class_name: "Node".to_string(),
-                            entry_count: None,
-                            inline_value: None,
-                        },
-                    }],
-                    total_count: 1,
-                    offset: 0,
-                    has_more: false,
-                }),
-                chunk_pages: std::collections::HashMap::new(),
-            },
-        );
-        state.set_expansion_done_at_path(
-            &path_coll_entry(10, 0, &[], coll_id, 0),
-            0x701,
-            vec![FieldInfo {
-                name: "child".to_string(),
-                value: FieldValue::ObjectRef {
-                    id: 0x889,
-                    class_name: "Foo".to_string(),
-                    entry_count: None,
-                    inline_value: None,
-                },
-            }],
-        );
-        state.set_cursor(rc_coll_entry_field(10, 0, &[], coll_id, 0, &[0]));
-        assert_eq!(
-            state.selected_collection_entry_obj_field_collection_info(),
-            None
-        );
-    }
-
-    #[test]
     fn flat_items_include_nested_collection_entries_for_multidimensional_arrays() {
         let outer_id = 0xD100u64;
         let inner_id = 0xD101u64;
@@ -2116,10 +2630,11 @@ mod collection_tests {
             10,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::ObjectRef {
+                value: FieldValue::ObjectRef {
                     id: outer_id,
                     class_name: "Object[]".to_string(),
                     entry_count: Some(1),
+                    inline_value: None,
                 },
             }],
         );
@@ -2133,7 +2648,7 @@ mod collection_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -2161,12 +2676,12 @@ mod collection_tests {
                 total_count: 2,
                 eager_page: Some(CollectionPage {
                     entries: vec![
-                        hprof_engine::EntryInfo {
+                        hprof_api::EntryInfo {
                             index: 0,
                             key: None,
                             value: FieldValue::Int(1),
                         },
-                        hprof_engine::EntryInfo {
+                        hprof_api::EntryInfo {
                             index: 1,
                             key: None,
                             value: FieldValue::Int(2),
@@ -2216,10 +2731,11 @@ mod collection_tests {
         let mut state = StackState::new(frames);
         let collection_var = VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 0xAB,
                 class_name: "ArrayList".to_string(),
                 entry_count: Some(5),
+                inline_value: None,
             },
         };
         state.toggle_expand(10, vec![collection_var]);
@@ -2244,10 +2760,11 @@ mod collection_tests {
         let mut state = StackState::new(frames);
         let obj_var = VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 100,
                 class_name: "MyObject".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         };
         state.toggle_expand(10, vec![obj_var]);
@@ -2288,7 +2805,7 @@ mod collection_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -2330,78 +2847,6 @@ mod collection_tests {
         let mut state = StackState::new(frames);
         state.set_cursor(rc_coll_entry(1, 0, &[], 0xBB, 0));
         assert_eq!(state.parent_cursor(), Some(rc_var(1, 0)));
-    }
-
-    #[test]
-    fn left_on_collection_entry_obj_field_with_open_collection_detects_collapse() {
-        let frames = vec![make_frame(10)];
-        let mut state = StackState::new(frames);
-        state.toggle_expand(10, vec![make_var_object_ref(0, 0xAB)]);
-        state.expansion.expansion_phases.insert(
-            NavigationPathBuilder::new(FrameId(10), VarIdx(0)).build(),
-            ExpansionPhase::Expanded,
-        );
-        state.expansion.collection_chunks.insert(
-            0xAA,
-            CollectionChunks {
-                total_count: 1,
-                eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
-                        index: 0,
-                        key: None,
-                        value: FieldValue::ObjectRef {
-                            id: 200,
-                            class_name: "CustomType".to_string(),
-                            entry_count: None,
-                            inline_value: None,
-                        },
-                    }],
-                    total_count: 1,
-                    offset: 0,
-                    has_more: false,
-                }),
-                chunk_pages: std::collections::HashMap::new(),
-            },
-        );
-        state.set_expansion_done_at_path(
-            &path_coll_entry(10, 0, &[], 0xAA, 0),
-            200,
-            vec![
-                FieldInfo {
-                    name: "x".to_string(),
-                    value: FieldValue::Int(1),
-                },
-                FieldInfo {
-                    name: "y".to_string(),
-                    value: FieldValue::Int(2),
-                },
-                FieldInfo {
-                    name: "items".to_string(),
-                    value: FieldValue::ObjectRef {
-                        id: 300,
-                        class_name: "int[]".to_string(),
-                        entry_count: Some(5),
-                        inline_value: None,
-                    },
-                },
-            ],
-        );
-        state.expansion.collection_chunks.insert(
-            300,
-            CollectionChunks {
-                total_count: 5,
-                eager_page: None,
-                chunk_pages: std::collections::HashMap::new(),
-            },
-        );
-        state.set_cursor(rc_coll_entry_field(10, 0, &[], 0xAA, 0, &[2]));
-        let coll_info = state.selected_collection_entry_obj_field_collection_info();
-        assert_eq!(
-            coll_info,
-            Some((300, 5)),
-            "must detect inner array collection info"
-        );
-        assert!(state.expansion.collection_chunks.contains_key(&300));
     }
 }
 
@@ -2648,7 +3093,7 @@ mod static_fields_rendering_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -2722,7 +3167,7 @@ mod static_fields_rendering_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -2763,33 +3208,26 @@ mod static_fields_rendering_tests {
         state.move_down(); // items field -> entry[0]
         state.move_down(); // entry[0] -> entry obj field[0]
         // Should be on coll_entry_field: field[0] within entry[0] of coll 0xC10
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if p.segments().iter().any(|s| matches!(s, PathSegment::CollectionEntry(CollectionId(0xC10), EntryIdx(0))))
-                && matches!(p.segments().last(), Some(PathSegment::Field(FieldIdx(0))))),
-            "cursor must be on entry obj field[0], got: {:?}",
-            state.cursor()
+        assert_eq!(
+            state.cursor(),
+            &rc_coll_entry_field(10, 0, &[0], 0xC10, 0, &[0])
         );
 
         // Navigate through [static fields] header
         state.move_down(); // → SectionHeader
         state.move_down(); // → static field 0
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if p.segments().last().is_some_and(|s| matches!(s, PathSegment::StaticField(StaticFieldIdx(0))))),
-            "cursor must be on static field 0, got: {:?}",
-            state.cursor()
+        assert_eq!(
+            state.cursor(),
+            &rc_coll_entry_static_field(10, 0, &[0], 0xC10, 0, &[], 0)
         );
 
         // Reach last rendered static field (idx 19)
         for _ in 0..19 {
             state.move_down();
         }
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if p.segments().last().is_some_and(|s| matches!(s, PathSegment::StaticField(StaticFieldIdx(19))))),
-            "cursor must be on static field 19, got: {:?}",
-            state.cursor()
+        assert_eq!(
+            state.cursor(),
+            &rc_coll_entry_static_field(10, 0, &[0], 0xC10, 0, &[], 19)
         );
 
         // Skip non-interactive overflow row
@@ -2798,11 +3236,9 @@ mod static_fields_rendering_tests {
 
         // Moving up must also skip overflow and land back on static idx 19
         state.move_up();
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if p.segments().last().is_some_and(|s| matches!(s, PathSegment::StaticField(StaticFieldIdx(19))))),
-            "cursor must be on static field 19 after move_up, got: {:?}",
-            state.cursor()
+        assert_eq!(
+            state.cursor(),
+            &rc_coll_entry_static_field(10, 0, &[0], 0xC10, 0, &[], 19)
         );
     }
 
@@ -2837,12 +3273,7 @@ mod static_fields_rendering_tests {
         // Navigate through [static fields] header
         state.move_down(); // → SectionHeader
         state.move_down(); // → StaticField[0]
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::StaticField(StaticFieldIdx(0))))),
-            "cursor must be on static field 0, got: {:?}",
-            state.cursor()
-        );
+        assert_eq!(state.cursor(), &rc_static_field(10, 0, &[], 0));
 
         // Move up lands on SectionHeader (now navigable)
         state.move_up();
@@ -2887,12 +3318,7 @@ mod static_fields_rendering_tests {
         for _ in 0..19 {
             state.move_down();
         }
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::StaticField(StaticFieldIdx(19))))),
-            "cursor must be on static field 19, got: {:?}",
-            state.cursor()
-        );
+        assert_eq!(state.cursor(), &rc_static_field(10, 0, &[], 19));
 
         // Must skip non-interactive overflow row to next interactive row
         state.move_down();
@@ -2900,12 +3326,7 @@ mod static_fields_rendering_tests {
 
         // And skip overflow row when navigating upward
         state.move_up();
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::StaticField(StaticFieldIdx(19))))),
-            "cursor must be on static field 19 after move_up, got: {:?}",
-            state.cursor()
-        );
+        assert_eq!(state.cursor(), &rc_static_field(10, 0, &[], 19));
     }
 
     #[test]
@@ -2956,21 +3377,10 @@ mod static_fields_rendering_tests {
         state.move_down(); // Var -> instance field
         state.move_down(); // instance field -> SectionHeader
         state.move_down(); // SectionHeader -> static field[0]
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::StaticField(StaticFieldIdx(0))))),
-            "cursor must be on static field 0, got: {:?}",
-            state.cursor()
-        );
+        assert_eq!(state.cursor(), &rc_static_field(10, 0, &[], 0));
 
         state.move_down(); // static field -> static object child field
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::Field(FieldIdx(0))))
-                && p.segments().iter().any(|s| matches!(s, PathSegment::StaticField(_)))),
-            "cursor must be on static obj field[0], got: {:?}",
-            state.cursor()
-        );
+        assert_eq!(state.cursor(), &rc_static_obj_field(10, 0, &[], 0, &[0]));
 
         // parent_cursor of static obj field[0] = static field[0]
         assert_eq!(state.parent_cursor(), Some(rc_static_field(10, 0, &[], 0)));
@@ -3010,7 +3420,7 @@ mod static_fields_rendering_tests {
             CollectionChunks {
                 total_count: 1,
                 eager_page: Some(CollectionPage {
-                    entries: vec![hprof_engine::EntryInfo {
+                    entries: vec![hprof_api::EntryInfo {
                         index: 0,
                         key: None,
                         value: FieldValue::ObjectRef {
@@ -3070,20 +3480,15 @@ mod static_fields_rendering_tests {
         state.move_down(); // entry[0] -> entry obj field[0]
         state.move_down(); // -> SectionHeader
         state.move_down(); // -> StaticField[0]
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if p.segments().last().is_some_and(|s| matches!(s, PathSegment::StaticField(StaticFieldIdx(0))))),
-            "cursor must be on static field 0, got: {:?}",
-            state.cursor()
+        assert_eq!(
+            state.cursor(),
+            &rc_coll_entry_static_field(10, 0, &[0], 0xD00, 0, &[], 0)
         );
 
         state.move_down(); // -> static child field
-        assert!(
-            matches!(state.cursor(), RenderCursor::At(p)
-                if matches!(p.segments().last(), Some(PathSegment::Field(FieldIdx(0))))
-                && p.segments().iter().any(|s| matches!(s, PathSegment::StaticField(_)))),
-            "cursor must be on static obj child field[0], got: {:?}",
-            state.cursor()
+        assert_eq!(
+            state.cursor(),
+            &rc_coll_entry_static_obj_field(10, 0, &[0], 0xD00, 0, &[], 0, &[0])
         );
 
         let rendered: Vec<String> = state.build_items().into_iter().map(item_text).collect();
@@ -3290,7 +3695,7 @@ mod navigation_path_tests {
 
     #[test]
     fn expansion_at_path_a_does_not_affect_path_b() {
-        use hprof_engine::{FieldInfo, FieldValue};
+        use hprof_api::{FieldInfo, FieldValue};
         let frames = vec![make_frame(10)];
         let mut state = StackState::new(frames);
         let vars = vec![
@@ -3319,7 +3724,7 @@ mod navigation_path_tests {
 /// Path-based expand state isolation tests (Story 12.1, Task 6).
 mod path_isolation_tests {
     use super::*;
-    use hprof_engine::{FieldInfo, FieldValue};
+    use hprof_api::{FieldInfo, FieldValue};
 
     fn path_var(frame_id: u64, var_idx: usize) -> NavigationPath {
         NavigationPathBuilder::new(FrameId(frame_id), VarIdx(var_idx)).build()
@@ -3740,7 +4145,7 @@ fn emit_collection_entry_static_rows_collapsed() {
         CollectionChunks {
             total_count: 1,
             eager_page: Some(CollectionPage {
-                entries: vec![hprof_engine::EntryInfo {
+                entries: vec![hprof_api::EntryInfo {
                     index: 0,
                     key: None,
                     value: FieldValue::ObjectRef {
@@ -3881,11 +4286,6 @@ fn render_variable_tree_snapshot_static_collapsed() {
         &object_fields,
         &object_static_fields,
         &std::collections::HashMap::new(),
-        &{
-            let mut m = std::collections::HashMap::new();
-            m.insert(10, ExpansionPhase::Expanded);
-            m
-        },
         &std::collections::HashMap::new(),
         RenderOptions {
             show_object_ids: false,
@@ -3894,8 +4294,8 @@ fn render_variable_tree_snapshot_static_collapsed() {
         },
         None,
         None,
-        None,
-        None, // static_section_expanded = None → collapsed
+        Some(&std::collections::HashSet::new()), // local_collapsed empty => has_data
+        None,                                    // static_section_expanded = None
     );
     let texts: Vec<String> = items.into_iter().map(item_text).collect();
     // Static section not shown at all in snapshot mode
@@ -4116,10 +4516,11 @@ fn expand_target_at_collection_entry_path() {
     // Var 0 is a collection (entry_count = Some(3))
     let vars = vec![VariableInfo {
         index: 0,
-        value: VariableValue::ObjectRef {
+        value: FieldValue::ObjectRef {
             id: 42,
             class_name: "ArrayList".to_string(),
             entry_count: Some(3),
+            inline_value: None,
         },
     }];
     let mut state = StackState::new(frames);
@@ -4132,7 +4533,7 @@ fn expand_target_at_collection_entry_path() {
         total_count: 3,
         has_more: false,
         entries: vec![
-            hprof_engine::EntryInfo {
+            hprof_api::EntryInfo {
                 index: 0,
                 key: None,
                 value: FieldValue::ObjectRef {
@@ -4142,7 +4543,7 @@ fn expand_target_at_collection_entry_path() {
                     inline_value: None,
                 },
             },
-            hprof_engine::EntryInfo {
+            hprof_api::EntryInfo {
                 index: 1,
                 key: None,
                 value: FieldValue::ObjectRef {
@@ -4205,10 +4606,11 @@ fn expand_target_at_collection_entry_child_field() {
     let frames = vec![make_frame(10)];
     let vars = vec![VariableInfo {
         index: 0,
-        value: VariableValue::ObjectRef {
+        value: FieldValue::ObjectRef {
             id: 42,
             class_name: "ArrayList".to_string(),
             entry_count: Some(3),
+            inline_value: None,
         },
     }];
     let mut state = StackState::new(frames);
@@ -4220,7 +4622,7 @@ fn expand_target_at_collection_entry_child_field() {
         offset: 0,
         total_count: 1,
         has_more: false,
-        entries: vec![hprof_engine::EntryInfo {
+        entries: vec![hprof_api::EntryInfo {
             index: 0,
             key: None,
             value: FieldValue::ObjectRef {
@@ -4357,58 +4759,65 @@ fn scenario_expand_through_collection_field_into_entry_children() {
     let vars = vec![
         VariableInfo {
             index: 0,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 100,
                 class_name: "FixtureOptions".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         },
         VariableInfo {
             index: 1,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 101,
                 class_name: "ProfileSpec".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         },
         VariableInfo {
             index: 2,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 102,
                 class_name: "Scenario01StackFrameTypes".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         },
         VariableInfo {
             index: 3,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 103,
                 class_name: "UnixPath".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         },
         VariableInfo {
             index: 4,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 400,
                 class_name: "ScenarioHandle".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         },
         VariableInfo {
             index: 5,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 105,
                 class_name: "ArrayList".to_string(),
                 entry_count: Some(1),
+                inline_value: None,
             },
         },
         VariableInfo {
             index: 6,
-            value: VariableValue::ObjectRef {
+            value: FieldValue::ObjectRef {
                 id: 106,
                 class_name: "UnixPath".to_string(),
                 entry_count: None,
+                inline_value: None,
             },
         },
     ];
@@ -4467,7 +4876,7 @@ fn scenario_expand_through_collection_field_into_entry_children() {
         offset: 0,
         total_count: 1,
         has_more: false,
-        entries: vec![hprof_engine::EntryInfo {
+        entries: vec![hprof_api::EntryInfo {
             index: 0,
             key: None,
             value: FieldValue::ObjectRef {
@@ -4788,5 +5197,57 @@ fn scenario_expand_through_collection_field_into_entry_children() {
         flat.iter()
             .any(|c| matches!(c, RenderCursor::At(p) if *p == f16)),
         "flat_items must contain profileSpec field"
+    );
+}
+
+/// Two constructions with no intervening mutation only walk once; a
+/// mutation of the tree invalidates the memo (TUI-06).
+#[test]
+fn build_items_is_memoized_until_the_tree_changes() {
+    let mut state = StackState::new(vec![make_frame(1)]);
+    state.toggle_expand(1, vec![make_var(0, 0xAAA)]);
+
+    let first = state.build_items_with_object_ids(false);
+    let count_after_first = state.debug_build_count();
+    let second = state.build_items_with_object_ids(false);
+    assert_eq!(
+        state.debug_build_count(),
+        count_after_first,
+        "no mutation: the memo must be served"
+    );
+    assert_eq!(first.len(), second.len());
+
+    // `show_object_ids` is part of the key.
+    state.build_items_with_object_ids(true);
+    assert_eq!(
+        state.debug_build_count(),
+        count_after_first + 1,
+        "changing show_object_ids must invalidate the memo"
+    );
+
+    // A tree mutation must also invalidate (re-toggle collapses the frame).
+    state.toggle_expand(1, vec![make_var(0, 0xAAA)]);
+    state.build_items_with_object_ids(true);
+    assert_eq!(
+        state.debug_build_count(),
+        count_after_first + 2,
+        "a tree mutation must invalidate the memo"
+    );
+}
+
+/// Pins `frame_epoch` as a required component of the memo key. The `expand`
+/// branch of `toggle_expand` only mutates `vars`/`expanded` — it performs no
+/// `ExpansionRegistry` retain, so `expansion.generation()` does not move; only
+/// `frame_epoch` does. If `frame_epoch` were dropped from the key, this warm
+/// cache would keep serving the pre-expand (collapsed) items.
+#[test]
+fn build_items_memo_is_invalidated_by_expand_alone() {
+    let mut state = StackState::new(vec![make_frame(1), make_frame(2)]);
+    let before = state.build_items_with_object_ids(false);
+    state.toggle_expand(1, vec![make_var(0, 0xAAA)]);
+    let after = state.build_items_with_object_ids(false);
+    assert!(
+        after.len() > before.len(),
+        "frame_epoch must invalidate the memo on the expand branch"
     );
 }

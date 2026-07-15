@@ -2,13 +2,11 @@
 
 use hprof_parser::jvm_to_java;
 
-use crate::engine::{
-    FrameInfo, LineNumber, ThreadInfo, ThreadNavigation, VariableInfo, VariableValue,
-};
 use crate::hprof_accessor::HprofAccessor;
+use hprof_api::{FieldValue, FrameInfo, LineNumber, ThreadInfo, ThreadNavigation, VariableInfo};
 
 use super::Engine;
-use super::{collection_entry_count, field_byte_size, prim_array_type_name};
+use super::resolve_object_metadata;
 
 impl ThreadNavigation for Engine {
     fn list_threads(&self) -> Vec<ThreadInfo> {
@@ -88,32 +86,14 @@ impl ThreadNavigation for Engine {
             .map(|(idx, &object_id)| VariableInfo {
                 index: idx,
                 value: if object_id == 0 {
-                    VariableValue::Null
+                    FieldValue::Null
                 } else {
-                    let (class_name, entry_count) =
-                        if let Some(raw) = HprofAccessor::read_instance(self, object_id) {
-                            let cn = self
-                                .class_name(raw.class_object_id)
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| "Object".to_string());
-                            let ec = collection_entry_count(&raw, &*self.hfile);
-                            (cn, ec)
-                        } else if let Some(meta) = self.find_object_array_meta(object_id) {
-                            ("Object[]".to_string(), Some(meta.num_elements as u64))
-                        } else if let Some((etype, bytes)) =
-                            HprofAccessor::find_prim_array(self, object_id)
-                        {
-                            let type_name = prim_array_type_name(etype).to_string();
-                            let esz = field_byte_size(etype, self.id_size());
-                            let cnt = bytes.len().checked_div(esz).unwrap_or(0);
-                            (format!("{type_name}[]"), Some(cnt as u64))
-                        } else {
-                            ("Object".to_string(), None)
-                        };
-                    VariableValue::ObjectRef {
+                    let meta = resolve_object_metadata(self, object_id);
+                    FieldValue::ObjectRef {
                         id: object_id,
-                        class_name,
-                        entry_count,
+                        class_name: meta.class_name,
+                        entry_count: meta.entry_count,
+                        inline_value: meta.inline_value,
                     }
                 },
             })

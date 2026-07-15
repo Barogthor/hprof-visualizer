@@ -194,21 +194,34 @@ impl HprofStringRef {
     /// Resolves this reference into an owned `String` by
     /// reading content bytes from `data`.
     ///
-    /// `data` must be the records section slice (offsets
-    /// are relative to records section start). Returns an
-    /// empty string if the offset/length is out of bounds.
+    /// `data` must be the records section slice (offsets are
+    /// relative to records section start). Returns `None`
+    /// when the offset/length lies out of bounds — corruption
+    /// is then distinguishable from a legitimately empty
+    /// string (`len == 0` in bounds → `Some(String::new())`).
     /// Invalid UTF-8 bytes are replaced with `\u{FFFD}`.
-    pub fn resolve(&self, data: &[u8]) -> String {
+    ///
+    /// # Returns
+    /// `Option<String>` — `None` on out-of-bounds.
+    pub fn resolve(&self, data: &[u8]) -> Option<String> {
         let start = self.offset as usize;
-        // Intentional: we want usize::MAX (not
-        // saturating_add) so the subsequent
-        // `data.get(start..end)` returns None on overflow.
+        // Intentional: usize::MAX (not saturating) so the
+        // `data.get(start..end)` below returns None on overflow.
         #[allow(clippy::manual_saturating_arithmetic)]
         let end = start.checked_add(self.len as usize).unwrap_or(usize::MAX);
-        match data.get(start..end) {
-            Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            None => String::new(),
-        }
+        data.get(start..end)
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    /// Resolves for display, mapping out-of-bounds to `""`.
+    ///
+    /// Use on pure display paths where a blank is acceptable
+    /// and the indexing-time warning has already been emitted.
+    ///
+    /// # Returns
+    /// `String` — content, or empty on out-of-bounds.
+    pub fn resolve_lossy(&self, data: &[u8]) -> String {
+        self.resolve(data).unwrap_or_default()
     }
 }
 
@@ -403,14 +416,36 @@ mod tests {
     // ── String tests ────────────────────────────
 
     #[test]
-    fn resolve_overflow_offset_plus_len_returns_empty() {
+    fn resolve_out_of_bounds_returns_none() {
         let s = HprofStringRef {
             id: 1,
             offset: u64::MAX - 1,
             len: 10,
         };
         let data = [0u8; 32];
-        assert_eq!(s.resolve(&data), "");
+        assert_eq!(s.resolve(&data), None);
+    }
+
+    #[test]
+    fn resolve_zero_length_in_bounds_returns_some_empty() {
+        let s = HprofStringRef {
+            id: 1,
+            offset: 0,
+            len: 0,
+        };
+        let data = [1u8; 8];
+        assert_eq!(s.resolve(&data), Some(String::new()));
+    }
+
+    #[test]
+    fn resolve_lossy_out_of_bounds_returns_empty() {
+        let s = HprofStringRef {
+            id: 1,
+            offset: 100,
+            len: 4,
+        };
+        let data = [0u8; 8];
+        assert_eq!(s.resolve_lossy(&data), "");
     }
 
     #[test]

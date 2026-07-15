@@ -1,53 +1,43 @@
 //! [`ObjectInspector`] implementation for [`Engine`].
 
 use crate::cache::lru::{EVICTION_TARGET, EVICTION_TRIGGER};
-use crate::engine::{FieldInfo, ObjectInspector};
 use crate::hprof_accessor::HprofAccessor;
-use crate::mutex_ext::MutexExt;
 use crate::resolvers::extract_obj_ref_id;
+use hprof_api::{EngineMetrics, FieldInfo, ObjectInspector};
 
 use super::Engine;
 use super::decode_prim_array_as_string;
 
 impl ObjectInspector for Engine {
-    fn expand_object(&self, object_id: u64) -> Option<Vec<FieldInfo>> {
-        // Cache hit: return clone, entry promoted to MRU
+    fn expand_object(&self, object_id: u64) -> Option<std::sync::Arc<[FieldInfo]>> {
+        // Fast path: cache hit returns an Arc clone (refcount bump), MRU-promoted.
         if let Some(fields) = self.object_cache.get(object_id) {
             return Some(fields);
         }
-        // Cache miss: decode from mmap
-        let fields = self.decode_object_fields(object_id)?;
-        // Re-check after decode — another thread may
-        // have inserted while we were decoding
-        // (concurrent expand_object calls).
-        if let Some(fields) = self.object_cache.get(object_id) {
-            return Some(fields);
-        }
-        // Insert into cache, track memory
-        let mem = self.object_cache.insert(object_id, fields.clone());
-        self.memory_counter.add(mem);
-        // Evict LRU entries: trigger at 80%, target 60%
-        while self.memory_counter.usage_ratio() >= EVICTION_TRIGGER {
-            if let Some(freed) = self.object_cache.evict_lru() {
-                let current = self.memory_counter.current();
-                self.memory_counter.subtract(freed.min(current));
-                // Evict oldest skip-index entry to
-                // reclaim memory.
-                let mut si_guard = self.skip_indexes.lock_or_recover();
-                si_guard.pop_lru();
-                drop(si_guard);
-                if self.memory_counter.usage_ratio() < EVICTION_TARGET {
-                    break;
+        // Miss: decode outside the lock, then get-or-insert under a single lock.
+        // A racing thread may have inserted meanwhile — get_or_insert returns
+        // its entry and 0 bytes, so we credit nothing and skip eviction.
+        let decoded: std::sync::Arc<[FieldInfo]> =
+            std::sync::Arc::from(self.decode_object_fields(object_id)?);
+        let (fields, mem) = self.object_cache.get_or_insert(object_id, decoded);
+        if mem > 0 {
+            self.memory_counter.add(mem);
+            while self.memory_usage_ratio() >= EVICTION_TRIGGER {
+                if let Some(freed) = self.object_cache.evict_lru() {
+                    self.memory_counter.subtract(freed);
+                    if self.memory_usage_ratio() < EVICTION_TARGET {
+                        break;
+                    }
+                } else {
+                    break; // cache empty
                 }
-            } else {
-                break; // cache empty
             }
         }
         Some(fields)
     }
 
     fn class_of_object(&self, object_id: u64) -> Option<u64> {
-        let Some(raw) = Engine::read_instance(&self.hfile, object_id) else {
+        let Some(raw) = HprofAccessor::read_instance(self, object_id) else {
             dbg_log!("class_of_object(0x{:X}) -> <none>", object_id);
             return None;
         };
@@ -94,8 +84,8 @@ impl ObjectInspector for Engine {
     }
 
     fn resolve_string(&self, object_id: u64) -> Option<String> {
-        let raw = Engine::read_instance(&self.hfile, object_id)?;
-        let fields = crate::resolvers::decode_fields(&raw, &*self.hfile);
+        let raw = HprofAccessor::read_instance(self, object_id)?;
+        let fields = crate::resolvers::decode_fields(&raw, self);
         let value_id = extract_obj_ref_id(&fields, "value").filter(|id| *id != 0)?;
         let (elem_type, bytes) = self.find_prim_array(value_id)?;
         Some(decode_prim_array_as_string(elem_type, &bytes))

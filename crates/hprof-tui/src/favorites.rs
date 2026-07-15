@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hprof_engine::{FieldInfo, FieldValue, VariableInfo, VariableValue};
+use hprof_api::{FieldInfo, FieldValue, VariableInfo};
 
 use crate::views::stack_view::{
     ChunkState, CollectionChunks, NavigationPath, PathSegment, RenderCursor, StackState, ThreadId,
@@ -47,6 +47,7 @@ impl PartialEq for PinKey {
 }
 
 /// Frozen content captured at pin time.
+#[derive(Debug)]
 pub enum PinnedSnapshot {
     /// Whole frame: all variables and their expanded object/collection trees.
     Frame {
@@ -178,7 +179,7 @@ impl DescendantsCollector<'_> {
         false
     }
 
-    fn walk_collection_entries(&mut self, entries: &[hprof_engine::EntryInfo]) -> bool {
+    fn walk_collection_entries(&mut self, entries: &[hprof_api::EntryInfo]) -> bool {
         for entry in entries {
             if let FieldValue::ObjectRef { id, .. } = &entry.value
                 && self.walk_child(*id)
@@ -264,7 +265,7 @@ impl<'a> PinnedItemFactory<'a> {
         if segs.len() == 2 {
             // Var-level pin.
             let var = self.state.vars().get(&frame_id)?.get(var_idx)?;
-            return Some(self.snapshot_for_variable_value(&var.value));
+            return Some(self.snapshot_for_field_value(&var.value));
         }
 
         // Deeper path — walk to the leaf segment.
@@ -310,7 +311,7 @@ impl<'a> PinnedItemFactory<'a> {
                 any_truncated = true;
                 break;
             }
-            if let VariableValue::ObjectRef { id, .. } = var.value {
+            if let FieldValue::ObjectRef { id, .. } = var.value {
                 let (fields, static_fields, chunks, trunc) =
                     self.subtree_snapshot(id, &mut reachable);
                 all_fields.extend(fields);
@@ -344,7 +345,7 @@ impl<'a> PinnedItemFactory<'a> {
         };
         let var = self.state.vars().get(&frame_id)?.get(var_idx)?;
         let root_id = match var.value {
-            VariableValue::ObjectRef { id, .. } => id,
+            FieldValue::ObjectRef { id, .. } => id,
             _ => return None,
         };
         // Walk all segments except the last.
@@ -371,7 +372,7 @@ impl<'a> PinnedItemFactory<'a> {
         };
         let var = self.state.vars().get(&frame_id)?.get(var_idx)?;
         let root_id = match var.value {
-            VariableValue::ObjectRef { id, .. } => id,
+            FieldValue::ObjectRef { id, .. } => id,
             _ => return None,
         };
         let mut current = root_id;
@@ -510,17 +511,6 @@ impl<'a> PinnedItemFactory<'a> {
         }
     }
 
-    fn snapshot_for_variable_value(&self, value: &VariableValue) -> PinnedSnapshot {
-        match value {
-            VariableValue::ObjectRef { id, class_name, .. } => {
-                self.snapshot_for_object_ref(*id, class_name)
-            }
-            VariableValue::Null => PinnedSnapshot::Primitive {
-                value_label: "null".to_string(),
-            },
-        }
-    }
-
     fn snapshot_for_field_value(&self, value: &FieldValue) -> PinnedSnapshot {
         match value {
             FieldValue::ObjectRef { id, class_name, .. } => {
@@ -591,7 +581,7 @@ fn build_label_from_path(state: &StackState, path: &NavigationPath) -> String {
         .get(&frame_id)
         .and_then(|vars| vars.get(var_idx))
         .and_then(|var| {
-            if let VariableValue::ObjectRef { id, .. } = var.value {
+            if let FieldValue::ObjectRef { id, .. } = var.value {
                 Some(id)
             } else {
                 None
@@ -686,7 +676,7 @@ fn format_primitive_field_value(v: &FieldValue) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hprof_engine::{FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo, VariableValue};
+    use hprof_api::{FieldInfo, FieldValue, FrameInfo, LineNumber, VariableInfo};
 
     use super::*;
     use crate::views::stack_view::{FieldIdx, FrameId, NavigationPathBuilder, StackState, VarIdx};
@@ -713,7 +703,7 @@ mod tests {
             1,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::Null,
+                value: FieldValue::Null,
             }],
         );
         let cursor = make_cursor_at(1);
@@ -727,7 +717,7 @@ mod tests {
             1,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::Null,
+                value: FieldValue::Null,
             }],
         );
         let cursor = make_cursor_at(1);
@@ -744,7 +734,7 @@ mod tests {
             1,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::Null,
+                value: FieldValue::Null,
             }],
         );
         let cursor = make_cursor_at(1);
@@ -764,7 +754,7 @@ mod tests {
             1,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::Null,
+                value: FieldValue::Null,
             }],
         );
         let cursor = make_cursor_at(1);
@@ -843,7 +833,7 @@ mod tests {
             1,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::Null,
+                value: FieldValue::Null,
             }],
         );
         let cursor = make_cursor_at(1);
@@ -859,14 +849,15 @@ mod tests {
             1,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::Null,
+                value: FieldValue::Null,
             }],
         );
         let cursor = make_cursor_var(1, 0);
         let item = snapshot_from_cursor(&cursor, &state, "main", thread_id()).unwrap();
-        assert!(
-            matches!(&item.snapshot, PinnedSnapshot::Primitive { value_label } if value_label == "null")
-        );
+        let PinnedSnapshot::Primitive { value_label } = &item.snapshot else {
+            panic!("expected a primitive snapshot, got {:?}", item.snapshot);
+        };
+        assert_eq!(value_label, "null");
     }
 
     #[test]
@@ -875,10 +866,11 @@ mod tests {
             1,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::ObjectRef {
+                value: FieldValue::ObjectRef {
                     id: 99,
                     class_name: "java.util.ArrayList".to_string(),
                     entry_count: None,
+                    inline_value: None,
                 },
             }],
         );
@@ -896,10 +888,11 @@ mod tests {
             1,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::ObjectRef {
+                value: FieldValue::ObjectRef {
                     id: 42,
                     class_name: "Foo".to_string(),
                     entry_count: None,
+                    inline_value: None,
                 },
             }],
         );
@@ -926,10 +919,11 @@ mod tests {
             1,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::ObjectRef {
+                value: FieldValue::ObjectRef {
                     id: 10,
                     class_name: "Outer".to_string(),
                     entry_count: None,
+                    inline_value: None,
                 },
             }],
         );
@@ -947,9 +941,10 @@ mod tests {
             .build();
         let cursor = RenderCursor::At(path);
         let item = snapshot_from_cursor(&cursor, &state, "main", thread_id()).unwrap();
-        assert!(
-            matches!(&item.snapshot, PinnedSnapshot::Primitive { value_label } if value_label == "5")
-        );
+        let PinnedSnapshot::Primitive { value_label } = &item.snapshot else {
+            panic!("expected a primitive snapshot, got {:?}", item.snapshot);
+        };
+        assert_eq!(value_label, "5");
         assert!(
             item.item_label.contains("count"),
             "expected field name in label, got: {}",
@@ -983,10 +978,11 @@ mod tests {
             1,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::ObjectRef {
+                value: FieldValue::ObjectRef {
                     id: 0,
                     class_name: "Node".to_string(),
                     entry_count: None,
+                    inline_value: None,
                 },
             }],
         );
@@ -1043,10 +1039,11 @@ mod tests {
             1,
             vec![VariableInfo {
                 index: 0,
-                value: VariableValue::ObjectRef {
+                value: FieldValue::ObjectRef {
                     id: 10,
                     class_name: "Root".to_string(),
                     entry_count: None,
+                    inline_value: None,
                 },
             }],
         );

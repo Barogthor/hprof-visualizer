@@ -12,8 +12,8 @@ use hprof_parser::{
 
 use crate::hprof_accessor::HprofAccessor;
 
-use crate::engine::FieldValue;
 use crate::resolvers::{extract_obj_ref_id, field_value, find_collection_size};
+use hprof_api::FieldValue;
 
 /// Resolved metadata for an object reference.
 pub(crate) struct ObjectMetadata {
@@ -25,18 +25,16 @@ pub(crate) struct ObjectMetadata {
 /// Returns the entry count for known collection types,
 /// or `None` for plain objects.
 ///
-/// Detects collection type by matching the short class
-/// name (after last `.`) against
-/// `crate::collection_registry::is_collection`. Then
-/// searches the immediate class hierarchy for an `Int` or
-/// `Long` field named `size`, `elementCount`, or `count`.
+/// Detects collection type by matching the **package-qualified** class name
+/// against `crate::collection_registry::is_collection`. Then searches the
+/// immediate class hierarchy for an `Int` or `Long` field named `size`,
+/// `elementCount`, or `count`.
 pub(crate) fn collection_entry_count(
     raw: &RawInstance,
     accessor: &dyn HprofAccessor,
 ) -> Option<u64> {
     let class_name = accessor.class_name(raw.class_object_id)?;
-    let short_name = class_name.rsplit('.').next().unwrap_or(class_name);
-    if !crate::collection_registry::is_collection(short_name) {
+    if !crate::collection_registry::is_collection(class_name) {
         return None;
     }
 

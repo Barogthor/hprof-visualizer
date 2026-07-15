@@ -4,9 +4,9 @@ use hprof_parser::RawInstance;
 
 use super::PaginationContext;
 use super::hashmap::{MapKind, extract_hash_map};
-use crate::engine::{CollectionPage, EntryInfo, FieldValue};
 use crate::hprof_accessor::HprofAccessor;
 use crate::resolvers::{decode_fields, extract_obj_ref_id};
+use hprof_api::{CollectionPage, EntryInfo, FieldValue};
 
 /// HashSet delegates to its backing HashMap `map` field.
 pub(super) fn extract_hash_set(
@@ -16,6 +16,9 @@ pub(super) fn extract_hash_set(
 ) -> Option<CollectionPage> {
     let offset = ctx.offset;
     let limit = ctx.limit;
+    let collection_id = ctx.collection_id;
+    let warnings = ctx.warnings;
+    let degraded = ctx.degraded;
     let skip_index = ctx.skip_index;
     let fields = decode_fields(raw, accessor);
 
@@ -30,6 +33,9 @@ pub(super) fn extract_hash_set(
             offset,
             limit,
             skip_index,
+            collection_id,
+            warnings,
+            degraded,
         },
     )?;
 

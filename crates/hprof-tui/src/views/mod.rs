@@ -6,3 +6,4 @@ pub mod stack_view;
 pub mod status_bar;
 pub mod thread_list;
 pub mod tree_render;
+pub(crate) mod tree_walk;

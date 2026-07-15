@@ -6,8 +6,11 @@ use hprof_parser::{
     PRIM_TYPE_INT, PRIM_TYPE_LONG, PRIM_TYPE_SHORT,
 };
 
-use crate::engine::{CollectionPage, EntryInfo, FieldValue};
+use hprof_api::RuntimeWarning;
+
 use crate::hprof_accessor::HprofAccessor;
+use crate::runtime_warning::RuntimeWarningLog;
+use hprof_api::FieldValue;
 
 /// Minimum number of uncached head IDs required to use
 /// `batch_find_instances`. Below this threshold the fixed
@@ -57,38 +60,43 @@ pub(super) fn preresolve_kv_page(
     }
 }
 
-/// Paginates key-value pairs collected from hash maps.
+/// Pushes `warning` when a sink is attached.
+pub(super) fn emit(warnings: Option<&RuntimeWarningLog>, warning: RuntimeWarning) {
+    if let Some(log) = warnings {
+        log.push(warning);
+    }
+}
+
+/// Returns the entry count a page should report.
 ///
-/// `base_index` is the logical index of the first element in `all`
-/// (non-zero when resuming from a skip-index checkpoint).
-pub(super) fn paginate_kv_entries(
-    all: &[(FieldValue, FieldValue)],
-    total: u64,
-    offset: usize,
-    limit: usize,
-    base_index: usize,
-) -> Option<CollectionPage> {
-    let clamped_offset = offset.min(all.len());
-    let remaining = all.len() - clamped_offset;
-    let actual_limit = limit.min(remaining);
-
-    let entries: Vec<EntryInfo> = all[clamped_offset..clamped_offset + actual_limit]
-        .iter()
-        .enumerate()
-        .map(|(i, (k, v))| EntryInfo {
-            index: base_index + clamped_offset + i,
-            key: Some(k.clone()),
-            value: v.clone(),
-        })
-        .collect();
-    let actual_end = base_index + clamped_offset + entries.len();
-
-    Some(CollectionPage {
-        entries,
-        total_count: total,
-        offset: base_index + clamped_offset,
-        has_more: (actual_end as u64) < total,
-    })
+/// When the walk `exhausted` the chain and saw fewer entries than the dump
+/// declared, the declared count is a lie: cap it to `observed` and warn once per
+/// collection. An unreadable node counts as exhaustion here — callers treat
+/// [`ChainStop::ReadFailed`](super::chain_walker::ChainStop::ReadFailed) the same
+/// as [`ChainStop::Ended`](super::chain_walker::ChainStop::Ended), so a truncated
+/// list caps and warns. This conflation is intentional: the warning is how a
+/// mid-chain read failure surfaces. A cycle is capped silently by the caller (a
+/// resume that re-enters it degrades and emits `DegradedCollection` instead), and
+/// any stop that may leave the chain live (page full) leaves `declared` untouched.
+pub(super) fn resolve_total_count(
+    exhausted: bool,
+    observed: u64,
+    declared: u64,
+    collection_id: u64,
+    warnings: Option<&RuntimeWarningLog>,
+) -> u64 {
+    if exhausted && observed < declared {
+        emit(
+            warnings,
+            RuntimeWarning::ChainShorterThanSize {
+                collection_id,
+                declared,
+                observed,
+            },
+        );
+        return observed;
+    }
+    declared
 }
 
 /// Converts an object ID to a `FieldValue`.

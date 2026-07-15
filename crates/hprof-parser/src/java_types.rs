@@ -43,6 +43,29 @@ pub(crate) fn value_byte_size(type_code: u8, id_size: crate::format::IdSize) -> 
     }
 }
 
+/// Byte size of one element of a `PRIM_ARRAY_DUMP`.
+///
+/// Returns `None` for `PRIM_TYPE_OBJECT_REF` and for any
+/// unassigned type byte: a primitive array cannot hold object
+/// references, so such a byte means the stream is corrupt and
+/// the caller must stop.
+///
+/// This is deliberately narrower than [`value_byte_size`], which
+/// sizes *field and constant-pool values* — where an object ref
+/// is legal and occupies `id_size` bytes.
+///
+/// # Returns
+/// `Option<usize>` — element width in bytes.
+pub(crate) fn prim_array_elem_size(type_byte: u8) -> Option<usize> {
+    match type_byte {
+        PRIM_TYPE_BOOLEAN | PRIM_TYPE_BYTE => Some(1),
+        PRIM_TYPE_CHAR | PRIM_TYPE_SHORT => Some(2),
+        PRIM_TYPE_FLOAT | PRIM_TYPE_INT => Some(4),
+        PRIM_TYPE_DOUBLE | PRIM_TYPE_LONG => Some(8),
+        _ => None,
+    }
+}
+
 /// Converts a JVM type descriptor or binary class name to a human-readable
 /// Java simple name.
 ///
@@ -128,6 +151,26 @@ mod tests {
     #[test]
     fn already_simple_name_returned_as_is() {
         assert_eq!(jvm_to_java("HashMap"), "HashMap");
+    }
+
+    #[test]
+    fn prim_array_elem_size_contract() {
+        let cases = [
+            (PRIM_TYPE_BOOLEAN, Some(1)),
+            (PRIM_TYPE_BYTE, Some(1)),
+            (PRIM_TYPE_CHAR, Some(2)),
+            (PRIM_TYPE_SHORT, Some(2)),
+            (PRIM_TYPE_FLOAT, Some(4)),
+            (PRIM_TYPE_INT, Some(4)),
+            (PRIM_TYPE_DOUBLE, Some(8)),
+            (PRIM_TYPE_LONG, Some(8)),
+            (PRIM_TYPE_OBJECT_REF, None),
+            (0x00, None),
+            (0xFF, None),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(prim_array_elem_size(code), expected, "type code {code:#x}");
+        }
     }
 
     #[test]

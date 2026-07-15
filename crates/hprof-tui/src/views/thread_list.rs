@@ -7,7 +7,7 @@
 //! Selection tracks `thread_serial` (not list index), so filtered views
 //! preserve the highlighted thread across filter changes (AC #4).
 
-use hprof_engine::{ThreadInfo, ThreadState};
+use hprof_api::{ThreadInfo, ThreadState};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
@@ -16,6 +16,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, List, ListItem, StatefulWidget, Widget},
 };
 
+use crate::messages;
 use crate::theme::THEME;
 use crate::views::cursor::CursorState;
 
@@ -228,7 +229,10 @@ impl StatefulWidget for SearchableList {
                 Span::styled(state.filter(), THEME.search_active),
             ])
         } else {
-            Line::from(Span::styled("Press / to search", THEME.null_value))
+            Line::from(Span::styled(
+                messages::PRESS_SLASH_TO_SEARCH,
+                THEME.null_value,
+            ))
         };
         search_line.render(search_area, buf);
 
@@ -247,7 +251,7 @@ impl StatefulWidget for SearchableList {
         // Thread list or empty message
         if state.filtered_serials.is_empty() {
             let msg = if state.filter().is_empty() {
-                "No threads".to_string()
+                messages::NO_THREADS.to_string()
             } else {
                 format!("No threads match \"{}\"", state.filter())
             };
@@ -285,7 +289,7 @@ impl StatefulWidget for SearchableList {
 
 #[cfg(test)]
 mod tests {
-    use hprof_engine::{ThreadInfo, ThreadState};
+    use hprof_api::{ThreadInfo, ThreadState};
 
     use super::*;
 
@@ -456,7 +460,7 @@ mod tests {
     const RENDER_H: u16 = 20;
 
     fn render_thread_list(
-        threads: Vec<hprof_engine::ThreadInfo>,
+        threads: Vec<hprof_api::ThreadInfo>,
         filter: &str,
         focused: bool,
     ) -> (ratatui::buffer::Buffer, ratatui::layout::Rect) {

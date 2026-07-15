@@ -35,6 +35,7 @@ pub mod app;
 pub mod favorites;
 pub mod input;
 pub mod keymap;
+pub(crate) mod messages;
 pub mod theme;
 pub mod views;
 pub(crate) mod warnings;

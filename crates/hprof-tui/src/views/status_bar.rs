@@ -3,7 +3,7 @@
 //!
 //! Displays: `<filename>  |  <N> threads  |  <thread-name>  <STATE>`
 
-use hprof_engine::{ThreadInfo, ThreadState};
+use hprof_api::{ThreadInfo, ThreadState};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -173,7 +173,7 @@ impl Widget for StatusBar<'_> {
 
 #[cfg(test)]
 mod tests {
-    use hprof_engine::{ThreadInfo, ThreadState};
+    use hprof_api::{ThreadInfo, ThreadState};
 
     use super::*;
 

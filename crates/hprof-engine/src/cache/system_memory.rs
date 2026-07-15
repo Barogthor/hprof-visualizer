@@ -1,21 +1,31 @@
 //! Cross-platform system memory detection for automatic
 //! budget calculation.
 
-/// Detects total physical memory in bytes using `sysinfo`.
+use hprof_api::RuntimeWarning;
+
+/// Auto-calculated budget with an optional warning if detection failed.
 ///
-/// Returns `total_memory() / 2` as the auto-calculated
-/// budget. Falls back to 512 MB if `total_memory()`
-/// returns 0 (containers, broken cgroups).
-pub fn auto_budget() -> u64 {
-    let total = detect_total_memory();
+/// Returns `(total / 2, None)` when physical memory is detected, or the
+/// 512 MB fallback paired with a [`RuntimeWarning::MemoryDetectionFailed`]
+/// when `detect_total_memory()` returns 0 (containers, broken cgroups). The
+/// warning is returned rather than printed because `auto_budget` runs before
+/// the engine's warning store exists (see `Engine::from_file`).
+pub fn auto_budget() -> (u64, Option<RuntimeWarning>) {
+    budget_from_total(detect_total_memory())
+}
+
+/// Pure budget decision from a total-memory reading. Extracted for testing.
+fn budget_from_total(total: u64) -> (u64, Option<RuntimeWarning>) {
+    const FALLBACK: u64 = 512 * 1024 * 1024;
     if total == 0 {
-        eprintln!(
-            "[warn] total_memory() returned 0 — \
-             falling back to 512 MB budget"
+        return (
+            FALLBACK,
+            Some(RuntimeWarning::MemoryDetectionFailed {
+                fallback_bytes: FALLBACK,
+            }),
         );
-        return 512 * 1024 * 1024;
     }
-    total / 2
+    (total / 2, None)
 }
 
 /// Returns total physical memory in bytes.
@@ -35,7 +45,7 @@ mod tests {
 
     #[test]
     fn auto_budget_returns_half_of_total() {
-        let budget = auto_budget();
+        let (budget, _) = auto_budget();
         let total = detect_total_memory();
         if total > 0 {
             assert_eq!(budget, total / 2);
@@ -46,7 +56,7 @@ mod tests {
 
     #[test]
     fn auto_budget_is_reasonable() {
-        let budget = auto_budget();
+        let (budget, _) = auto_budget();
         // At least 256 MB on any dev machine
         assert!(budget >= 256 * 1024 * 1024, "budget {budget} too low");
         // Under 1 TB
@@ -54,5 +64,24 @@ mod tests {
             budget < 1024 * 1024 * 1024 * 1024,
             "budget {budget} unreasonably high"
         );
+    }
+
+    #[test]
+    fn budget_from_total_zero_returns_fallback_and_warning() {
+        let (budget, warn) = budget_from_total(0);
+        assert_eq!(budget, 512 * 1024 * 1024);
+        assert_eq!(
+            warn,
+            Some(hprof_api::RuntimeWarning::MemoryDetectionFailed {
+                fallback_bytes: 512 * 1024 * 1024,
+            })
+        );
+    }
+
+    #[test]
+    fn budget_from_total_nonzero_halves_and_no_warning() {
+        let (budget, warn) = budget_from_total(8 * 1024 * 1024 * 1024);
+        assert_eq!(budget, 4 * 1024 * 1024 * 1024);
+        assert!(warn.is_none());
     }
 }

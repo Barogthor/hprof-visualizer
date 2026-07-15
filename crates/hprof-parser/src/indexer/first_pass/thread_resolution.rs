@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use hprof_api::ProgressNotifier;
 
 use super::offset_lookup::{SegmentEntryPoint, batch_lookup_by_filter};
-use super::{RawFrameRoot, RawThreadObject, ResolveOutput, push_warning_capped};
+use super::{RawFrameRoot, RawThreadObject, ResolveOutput};
 use crate::HprofThread;
 use crate::format::IdSize;
 use crate::indexer::HeapRecordRange;
@@ -20,6 +20,7 @@ use crate::java_types::PRIM_TYPE_OBJECT_REF;
 use crate::java_types::value_byte_size;
 use crate::reader::{InstanceDumpBody, RecordReader};
 use crate::tags::HeapSubTag;
+use crate::warning::{ParseWarning, WarningSink};
 
 /// An object-reference field extracted by name from
 /// an instance's field data.
@@ -109,7 +110,7 @@ fn run_batch_round(
     ids: &HashSet<u64>,
     notifier: &mut ProgressNotifier,
     phase: &str,
-) -> (FxHashMap<u64, u64>, Vec<String>) {
+) -> (FxHashMap<u64, u64>, Vec<ParseWarning>) {
     notifier.phase_changed(phase);
     let (found, warns) = batch_lookup_by_filter(
         ctx.filters,
@@ -132,6 +133,7 @@ pub(super) struct ResolveCtx<'a> {
     pub heap_record_ranges: &'a [HeapRecordRange],
     pub filters: &'a [SegmentFilter],
     pub entry_points: &'a [SegmentEntryPoint],
+    pub thread_field_spec: &'a crate::ThreadFieldSpec,
 }
 
 /// Synthesises threads, correlates GC roots, and
@@ -159,8 +161,7 @@ pub(super) fn resolve_all(
         entry_points: ctx.entry_points,
     };
 
-    let mut warnings: Vec<String> = Vec::new();
-    let mut suppressed: u64 = 0;
+    let mut warnings = WarningSink::default();
 
     #[cfg(feature = "test-utils")]
     let t0 = Instant::now();
@@ -169,39 +170,47 @@ pub(super) fn resolve_all(
 
     if !thread_ids.is_empty() {
         // Round 0: locate thread object instances.
-        let (_, w0) = run_batch_round(
+        let (found0, w0) = run_batch_round(
             &lookup,
             index,
             &thread_ids,
             notifier,
             "Resolving threads (round 1/3)\u{2026}",
         );
-        for w in w0 {
-            push_warning_capped(&mut warnings, &mut suppressed, || w);
-        }
+        warnings.extend(w0);
 
-        // Round 1: collect name/holder refs.
+        let name_fields = ctx.thread_field_spec.name_fields_refs();
+        let value_fields = ctx.thread_field_spec.value_fields_refs();
+
+        // Round 1: collect name/holder refs from round-0 instances only.
         let mut round1_ids: HashSet<u64> = HashSet::new();
         let mut name_ref_ids: HashSet<u64> = HashSet::new();
-        for offset in index.instance_offsets.values() {
+        let mut any_name_ref = false;
+        for &offset in found0.values() {
             let Some(inst) = read_raw_instance_at(ctx.data, offset, ctx.id_size) else {
                 continue;
             };
             for r in extract_obj_refs(
                 inst.field_data,
                 inst.class_object_id,
-                &["name", "holder"],
+                &name_fields,
                 index,
                 ctx.id_size,
-                ctx.data,
             ) {
+                any_name_ref = true;
                 if !index.instance_offsets.contains(&r.ref_id) {
                     round1_ids.insert(r.ref_id);
-                    if r.field_name == "name" {
+                    if name_fields.first() == Some(&r.field_name.as_str()) {
                         name_ref_ids.insert(r.ref_id);
                     }
                 }
             }
+        }
+        if !found0.is_empty() && !any_name_ref {
+            warnings.push(ParseWarning::NoThreadFieldMatch {
+                round: 1,
+                fields: name_fields.join(", "),
+            });
         }
 
         if !round1_ids.is_empty() {
@@ -212,13 +221,12 @@ pub(super) fn resolve_all(
                 notifier,
                 "Resolving threads (round 2/3)\u{2026}",
             );
-            for w in w1 {
-                push_warning_capped(&mut warnings, &mut suppressed, || w);
-            }
+            warnings.extend(w1);
 
             // Round 2: collect value refs from String
             // instances.
             let mut round2_ids: HashSet<u64> = HashSet::new();
+            let mut any_value_ref = false;
             for id in &name_ref_ids {
                 let Some(&str_offset) = found1.get(id) else {
                     continue;
@@ -229,15 +237,21 @@ pub(super) fn resolve_all(
                 for r in extract_obj_refs(
                     str_inst.field_data,
                     str_inst.class_object_id,
-                    &["value"],
+                    &value_fields,
                     index,
                     ctx.id_size,
-                    ctx.data,
                 ) {
+                    any_value_ref = true;
                     if !index.instance_offsets.contains(&r.ref_id) {
                         round2_ids.insert(r.ref_id);
                     }
                 }
+            }
+            if !name_ref_ids.is_empty() && !any_value_ref {
+                warnings.push(ParseWarning::NoThreadFieldMatch {
+                    round: 2,
+                    fields: value_fields.join(", "),
+                });
             }
 
             if !round2_ids.is_empty() {
@@ -249,16 +263,13 @@ pub(super) fn resolve_all(
                     "Resolving threads (round 3/3)\
                      \u{2026}",
                 );
-                for w in w2 {
-                    push_warning_capped(&mut warnings, &mut suppressed, || w);
-                }
+                warnings.extend(w2);
             }
         }
     }
 
     ResolveOutput {
         warnings,
-        suppressed_warnings: suppressed,
         #[cfg(feature = "test-utils")]
         filter_lookup_ms: t0.elapsed().as_millis() as u64,
     }
@@ -291,7 +302,6 @@ fn extract_obj_refs(
     target_names: &[&str],
     index: &PreciseIndex,
     id_size: IdSize,
-    records_data: &[u8],
 ) -> Vec<ObjRef> {
     let mut chain: Vec<u64> = Vec::new();
     let mut visited = HashSet::new();
@@ -327,14 +337,13 @@ fn extract_obj_refs(
                     return results;
                 };
                 if ref_id != 0 {
-                    let name: String = index
-                        .strings
-                        .get(&field.name_string_id)
-                        .map(|sref| sref.resolve(records_data))
-                        .unwrap_or_default();
-                    if target_names.contains(&name.as_str()) {
+                    // field_names is preloaded in phase 3; look up by
+                    // name_string_id without re-parsing strings (PAR-13).
+                    if let Some(name) = index.field_names.get(&field.name_string_id)
+                        && target_names.contains(&name.as_str())
+                    {
                         results.push(ObjRef {
-                            field_name: name,
+                            field_name: name.clone(),
                             ref_id,
                         });
                     }
@@ -345,4 +354,122 @@ fn extract_obj_refs(
         }
     }
     results
+}
+
+#[cfg(test)]
+mod par_tests {
+    use super::*;
+    use crate::indexer::precise::PreciseIndex;
+    use crate::warning::ParseWarning;
+
+    #[test]
+    fn extract_obj_refs_reads_names_from_field_names_map() {
+        for id_size in [IdSize::Four, IdSize::Eight] {
+            // class 100 has one object-ref field "name" (name_string_id = 7).
+            let mut index = PreciseIndex::new();
+            index.class_dumps.insert(
+                100,
+                crate::types::ClassDumpInfo {
+                    class_object_id: 100,
+                    super_class_id: 0,
+                    instance_size: id_size.as_usize() as u32,
+                    static_fields: vec![],
+                    instance_fields: vec![crate::types::FieldDef {
+                        name_string_id: 7,
+                        field_type: PRIM_TYPE_OBJECT_REF,
+                    }],
+                    partial: false,
+                },
+            );
+            index.field_names.insert(7, "name".to_string());
+            // field_data: one object ref = 0xABCD.
+            let field_data_full = 0xABCDu64.to_be_bytes();
+            let field_data = &field_data_full[8 - id_size.as_usize()..];
+            let refs = extract_obj_refs(field_data, 100, &["name"], &index, id_size);
+            assert_eq!(refs.len(), 1, "id_size {id_size:?}");
+            assert_eq!(refs[0].field_name, "name", "id_size {id_size:?}");
+            assert_eq!(refs[0].ref_id, 0xABCD, "id_size {id_size:?}");
+        }
+    }
+
+    /// Builds raw `INSTANCE_DUMP` sub-record bytes for `obj_id` (class
+    /// `class_id`, one object-ref field pointing at `ref_id`), mirroring
+    /// the `make_instance` encoding in `heap_reader.rs` tests. Returns
+    /// `(data, offset)`; since this is the only record in `data`, the
+    /// offset is always `0`.
+    fn build_raw_instance_block(
+        obj_id: u64,
+        class_id: u64,
+        ref_id: u64,
+        id_size: IdSize,
+    ) -> (Vec<u8>, u64) {
+        let sz = id_size.as_usize();
+        let ref_bytes_full = ref_id.to_be_bytes();
+        let field_data = &ref_bytes_full[8 - sz..];
+        let mut buf = vec![0x21u8];
+        buf.extend_from_slice(&obj_id.to_be_bytes()[8 - sz..]);
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&class_id.to_be_bytes()[8 - sz..]);
+        buf.extend_from_slice(&(field_data.len() as u32).to_be_bytes());
+        buf.extend_from_slice(field_data);
+        (buf, 0)
+    }
+
+    /// Seeds `index` with a `CLASS_DUMP` for `class_id` declaring a
+    /// single object-ref field named `"name"` keyed by `name_string_id`.
+    fn seed_class_with_name_field(index: &mut PreciseIndex, class_id: u64, name_string_id: u64) {
+        index.class_dumps.insert(
+            class_id,
+            crate::types::ClassDumpInfo {
+                class_object_id: class_id,
+                super_class_id: 0,
+                instance_size: 8,
+                static_fields: vec![],
+                instance_fields: vec![crate::types::FieldDef {
+                    name_string_id,
+                    field_type: PRIM_TYPE_OBJECT_REF,
+                }],
+                partial: false,
+            },
+        );
+        index.field_names.insert(name_string_id, "name".to_string());
+    }
+
+    #[test]
+    fn round1_ignores_preseeded_non_thread_cache_entries() {
+        let id_size = IdSize::Eight;
+        // Ghost instance 0x99 (class 100, one "name" ref -> 0x777) placed
+        // at offset 0 of `data`; 0x777 exists nowhere.
+        let (data, ghost_offset) = build_raw_instance_block(0x99, 100, 0x777, id_size);
+        let mut index = PreciseIndex::new();
+        // class 100 + field_names as in the PAR-13 test above.
+        seed_class_with_name_field(&mut index, 100, 7);
+        index.instance_offsets.insert(0x99, ghost_offset);
+        // Rounds are skipped entirely when thread_object_ids is empty
+        // (resolve_all guard) — seed one thread whose instance is absent
+        // so round 0 runs and returns an empty found0.
+        index.thread_object_ids.insert(1, 0x10);
+
+        let spec = crate::ThreadFieldSpec::default();
+        let ctx = ResolveCtx {
+            data: &data,
+            id_size,
+            heap_record_ranges: &[],
+            filters: &[],
+            entry_points: &[],
+            thread_field_spec: &spec,
+        };
+        let mut obs = hprof_api::NullProgressObserver;
+        let mut notifier = ProgressNotifier::new(&mut obs);
+        let out = resolve_all(&ctx, &mut index, vec![], vec![], &mut notifier);
+
+        assert!(
+            out.warnings.as_slice().iter().all(|w| !matches!(
+                w,
+                ParseWarning::ObjectIdsNotFound { lowest, .. } if *lowest == 0x777
+            )),
+            "round 1 must not harvest refs from pre-seeded non-thread entries: {:?}",
+            out.warnings
+        );
+    }
 }

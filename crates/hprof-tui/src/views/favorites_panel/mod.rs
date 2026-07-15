@@ -3,9 +3,9 @@
 //! [`FavoritesPanel`] is a [`StatefulWidget`] that renders each [`PinnedItem`]
 //! with a header and its frozen variable tree via [`render_variable_tree`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use hprof_engine::{EntryInfo, FieldInfo, FieldValue, VariableInfo, VariableValue};
+use hprof_api::FieldInfo;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -15,21 +15,19 @@ use ratatui::{
 
 use crate::{
     favorites::{HideKey, PinnedItem, PinnedSnapshot},
+    messages,
     theme::THEME,
     views::{
-        stack_view::{
-            ChunkState, CollectionChunks, CollectionId, EntryIdx, ExpansionPhase, FieldIdx,
-            FrameId, NavigationPath, NavigationPathBuilder, VarIdx, compute_chunk_ranges,
-        },
+        stack_view::{CollectionChunks, NavigationPath},
         tree_render::{RenderOptions, TreeRoot, render_variable_tree},
+        tree_walk::{MetadataVisitor, TreeData, WalkMode, walk_tree},
     },
 };
 
 type RowKindMap = HashMap<usize, (u64, bool)>;
-type ChunkSentinelMap = HashMap<usize, (u64, usize)>;
 type FieldRowMap = HashMap<usize, (HideKey, bool)>;
 type PathMap = Vec<Option<NavigationPath>>;
-type RowMetadata = (usize, RowKindMap, ChunkSentinelMap, FieldRowMap, PathMap);
+type RowMetadata = (usize, RowKindMap, FieldRowMap, PathMap);
 
 /// Render-time data for the favorites panel (non-mutable).
 pub struct FavoritesPanel<'a> {
@@ -53,8 +51,6 @@ pub struct FavoritesPanelState {
     row_counts: Vec<usize>,
     /// Per-item row-kind map: sub_row -> (object_id, is_collapsed).
     row_kind_maps: Vec<RowKindMap>,
-    /// Per-item chunk sentinel map: sub_row -> (collection_id, chunk_offset).
-    chunk_sentinel_maps: Vec<ChunkSentinelMap>,
     /// Per-item field-row map: sub_row -> (HideKey, is_hidden).
     field_row_maps: Vec<FieldRowMap>,
     /// Per-item path map: sub_row -> NavigationPath for toggleable rows.
@@ -77,7 +73,6 @@ impl FavoritesPanelState {
             self.sub_row = 0;
             self.row_counts.clear();
             self.row_kind_maps.clear();
-            self.chunk_sentinel_maps.clear();
             self.field_row_maps.clear();
             self.path_maps.clear();
             self.list_state.select(None);
@@ -87,7 +82,6 @@ impl FavoritesPanelState {
         self.selected_item = self.selected_item.min(len.saturating_sub(1));
         self.row_counts.resize(len, 1);
         self.row_kind_maps.resize_with(len, HashMap::new);
-        self.chunk_sentinel_maps.resize_with(len, HashMap::new);
         self.field_row_maps.resize_with(len, HashMap::new);
         self.path_maps.resize_with(len, Vec::new);
         self.clamp_sub_row();
@@ -123,7 +117,6 @@ impl FavoritesPanelState {
         &mut self,
         row_counts: Vec<usize>,
         row_kind_maps: Vec<RowKindMap>,
-        chunk_sentinel_maps: Vec<ChunkSentinelMap>,
         field_row_maps: Vec<FieldRowMap>,
         path_maps: Vec<PathMap>,
     ) {
@@ -138,11 +131,6 @@ impl FavoritesPanelState {
             "row_kind_maps length mismatch"
         );
         debug_assert_eq!(
-            chunk_sentinel_maps.len(),
-            self.items_len,
-            "chunk_sentinel_maps length mismatch"
-        );
-        debug_assert_eq!(
             field_row_maps.len(),
             self.items_len,
             "field_row_maps length mismatch"
@@ -151,10 +139,17 @@ impl FavoritesPanelState {
 
         self.row_counts = row_counts;
         self.row_kind_maps = row_kind_maps;
-        self.chunk_sentinel_maps = chunk_sentinel_maps;
         self.field_row_maps = field_row_maps;
         self.path_maps = path_maps;
         self.clamp_sub_row();
+    }
+
+    /// Syncs the ratatui list-state selection to the current absolute row so
+    /// the panel highlight tracks the cursor. Called from every nav/metadata
+    /// mutator; the widget's `render` no longer touches selection (TUI-11).
+    fn sync_list_selection(&mut self) {
+        let sel = (self.items_len != 0).then(|| self.abs_row());
+        self.list_state.select(sel);
     }
 
     pub fn move_up(&mut self) {
@@ -163,9 +158,7 @@ impl FavoritesPanelState {
         }
         if self.sub_row > 0 {
             self.sub_row -= 1;
-            return;
-        }
-        if self.selected_item > 0 {
+        } else if self.selected_item > 0 {
             self.selected_item -= 1;
             self.sub_row = self
                 .row_counts
@@ -174,6 +167,7 @@ impl FavoritesPanelState {
                 .unwrap_or(1)
                 .saturating_sub(1);
         }
+        self.sync_list_selection();
     }
 
     pub fn move_down(&mut self) {
@@ -187,12 +181,11 @@ impl FavoritesPanelState {
             .unwrap_or(1);
         if self.sub_row + 1 < rows {
             self.sub_row += 1;
-            return;
-        }
-        if self.selected_item + 1 < self.items_len {
+        } else if self.selected_item + 1 < self.items_len {
             self.selected_item += 1;
             self.sub_row = 0;
         }
+        self.sync_list_selection();
     }
 
     pub fn list_state_mut(&mut self) -> &mut ListState {
@@ -220,13 +213,6 @@ impl FavoritesPanelState {
             .get(self.selected_item)?
             .get(self.sub_row)?
             .as_ref()
-    }
-
-    pub fn current_chunk_sentinel(&self) -> Option<(u64, usize)> {
-        self.chunk_sentinel_maps
-            .get(self.selected_item)?
-            .get(&self.sub_row)
-            .copied()
     }
 
     /// Returns the `HideKey` and hidden status for the row currently under the
@@ -264,444 +250,23 @@ impl FavoritesPanelState {
             .unwrap_or(1)
             .saturating_sub(1);
         self.sub_row = self.sub_row.min(max_sub_row);
+        self.sync_list_selection();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_counts_for_test(&self) -> &[usize] {
+        &self.row_counts
     }
 }
 
-fn object_phases_for_item(
-    object_fields: &HashMap<u64, Vec<FieldInfo>>,
-    object_static_fields: &HashMap<u64, Vec<FieldInfo>>,
-    collection_chunks: &HashMap<u64, CollectionChunks>,
-) -> HashMap<u64, ExpansionPhase> {
-    object_fields
-        .keys()
-        .chain(object_static_fields.keys())
-        .chain(collection_chunks.keys())
-        .map(|&id| (id, ExpansionPhase::Expanded))
-        .collect()
-}
-
-struct MetadataCollector<'a> {
-    object_fields: &'a HashMap<u64, Vec<FieldInfo>>,
-    object_static_fields: &'a HashMap<u64, Vec<FieldInfo>>,
-    collection_chunks: &'a HashMap<u64, CollectionChunks>,
-    local_collapsed: &'a HashSet<NavigationPath>,
-    hidden_fields: &'a HashSet<HideKey>,
-    show_hidden: bool,
-    row_count: usize,
-    kind_map: RowKindMap,
-    sentinel_map: ChunkSentinelMap,
-    field_row_map: FieldRowMap,
-    path_map: PathMap,
-}
-
-impl<'a> MetadataCollector<'a> {
-    fn new(
-        object_fields: &'a HashMap<u64, Vec<FieldInfo>>,
-        object_static_fields: &'a HashMap<u64, Vec<FieldInfo>>,
-        collection_chunks: &'a HashMap<u64, CollectionChunks>,
-        local_collapsed: &'a HashSet<NavigationPath>,
-        row_count: usize,
-        hidden_fields: &'a HashSet<HideKey>,
-        show_hidden: bool,
-    ) -> Self {
-        Self {
-            object_fields,
-            object_static_fields,
-            collection_chunks,
-            local_collapsed,
-            hidden_fields,
-            show_hidden,
-            row_count,
-            kind_map: HashMap::new(),
-            sentinel_map: HashMap::new(),
-            field_row_map: HashMap::new(),
-            path_map: Vec::new(),
-        }
-    }
-
-    fn into_parts(self) -> RowMetadata {
-        (
-            self.row_count,
-            self.kind_map,
-            self.sentinel_map,
-            self.field_row_map,
-            self.path_map,
-        )
-    }
-
-    fn push_row(&mut self, path: Option<NavigationPath>) -> usize {
-        let row = self.row_count;
-        self.row_count += 1;
-        self.path_map.push(path);
-        row
-    }
-
-    fn phase_for_path(&self, object_id: u64, path: &NavigationPath) -> ExpansionPhase {
-        if self.local_collapsed.contains(path) {
-            return ExpansionPhase::Collapsed;
-        }
-        if self.has_data(object_id) {
-            ExpansionPhase::Expanded
-        } else {
-            ExpansionPhase::Collapsed
-        }
-    }
-
-    fn has_data(&self, object_id: u64) -> bool {
-        self.object_fields.contains_key(&object_id)
-            || self.object_static_fields.contains_key(&object_id)
-            || self.collection_chunks.contains_key(&object_id)
-    }
-
-    fn collect_static_rows(
-        &mut self,
-        _object_id: u64,
-        _parent_path: &NavigationPath,
-        _depth: usize,
-    ) {
-        // Static fields are not shown in snapshots — skip entirely.
-    }
-
-    fn collect_frame_rows(&mut self, vars: &[VariableInfo], frame_id: u64) {
-        if vars.is_empty() {
-            self.push_row(None); // (no locals)
-            return;
-        }
-        for (var_idx, var) in vars.iter().enumerate() {
-            let key = HideKey::Var(var_idx);
-            let is_hidden = self.hidden_fields.contains(&key);
-            if is_hidden {
-                if self.show_hidden {
-                    let row = self.push_row(None);
-                    self.field_row_map.insert(row, (key, true));
-                }
-                continue;
-            }
-            let var_row = self.row_count;
-            self.field_row_map.insert(var_row, (key, false));
-            let path = NavigationPathBuilder::new(FrameId(frame_id), VarIdx(var_idx)).build();
-            self.collect_var_row(var, path);
-        }
-    }
-
-    fn collect_var_row(&mut self, var: &VariableInfo, path: NavigationPath) {
-        let VariableValue::ObjectRef {
-            id, entry_count, ..
-        } = var.value
-        else {
-            self.push_row(None);
-            return;
-        };
-
-        let (phase, toggleable, is_collection) = self.resolve_at_path(id, entry_count, &path);
-
-        let row = self.push_row(if toggleable { Some(path.clone()) } else { None });
-        if toggleable {
-            self.kind_map
-                .insert(row, (id, matches!(phase, ExpansionPhase::Collapsed)));
-        }
-
-        if is_collection {
-            if matches!(phase, ExpansionPhase::Expanded)
-                && let Some(cc) = self.collection_chunks.get(&id)
-            {
-                self.collect_collection_rows(id, cc, &path);
-            }
-            return;
-        }
-
-        if !toggleable {
-            return;
-        }
-
-        let mut visited = HashSet::new();
-        self.collect_object_children_rows(id, &path, &mut visited, 0);
-    }
-
-    fn collect_object_children_rows(
-        &mut self,
-        object_id: u64,
-        path: &NavigationPath,
-        visited: &mut HashSet<u64>,
-        depth: usize,
-    ) {
-        if depth >= 16 {
-            return;
-        }
-        match self.phase_for_path(object_id, path) {
-            ExpansionPhase::Collapsed | ExpansionPhase::Failed => {}
-            ExpansionPhase::Loading => unreachable!("frozen snapshot"),
-            ExpansionPhase::Expanded => {
-                visited.insert(object_id);
-                let field_list = self
-                    .object_fields
-                    .get(&object_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if field_list.is_empty() {
-                    self.push_row(None);
-                } else {
-                    for (field_idx, field) in field_list.iter().enumerate() {
-                        let hide_key = HideKey::Field {
-                            parent_id: object_id,
-                            field_idx,
-                        };
-                        let is_hidden = self.hidden_fields.contains(&hide_key);
-                        if is_hidden {
-                            if self.show_hidden {
-                                let row = self.push_row(None);
-                                self.field_row_map.insert(row, (hide_key, true));
-                            }
-                            continue;
-                        }
-
-                        if let FieldValue::ObjectRef { id, .. } = &field.value
-                            && visited.contains(id)
-                        {
-                            self.push_row(None);
-                            continue;
-                        }
-
-                        let child_path = NavigationPathBuilder::extend(path.clone())
-                            .field(FieldIdx(field_idx))
-                            .build();
-
-                        let (child_phase, toggleable, is_collection) =
-                            if let FieldValue::ObjectRef {
-                                id, entry_count, ..
-                            } = field.value
-                            {
-                                self.resolve_at_path(id, entry_count, &child_path)
-                            } else {
-                                (ExpansionPhase::Collapsed, false, false)
-                            };
-
-                        let row = self.push_row(if toggleable {
-                            Some(child_path.clone())
-                        } else {
-                            None
-                        });
-                        self.field_row_map.insert(row, (hide_key, false));
-                        if toggleable && let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.kind_map.insert(
-                                row,
-                                (id, matches!(child_phase, ExpansionPhase::Collapsed)),
-                            );
-                        }
-
-                        if is_collection {
-                            if matches!(child_phase, ExpansionPhase::Expanded)
-                                && let FieldValue::ObjectRef {
-                                    id,
-                                    entry_count: Some(_),
-                                    ..
-                                } = field.value
-                                && let Some(cc) = self.collection_chunks.get(&id)
-                            {
-                                self.collect_collection_rows(id, cc, &child_path);
-                            }
-                            continue;
-                        }
-
-                        if toggleable && let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.collect_object_children_rows(id, &child_path, visited, depth + 1);
-                        }
-                    }
-                }
-                self.collect_static_rows(object_id, path, depth);
-                visited.remove(&object_id);
-            }
-        }
-    }
-
-    fn collect_collection_rows(
-        &mut self,
-        collection_id: u64,
-        cc: &CollectionChunks,
-        parent_path: &NavigationPath,
-    ) {
-        if let Some(page) = &cc.eager_page {
-            for entry in &page.entries {
-                self.collect_collection_entry_row(collection_id, entry, parent_path);
-            }
-        }
-
-        for (offset, _) in compute_chunk_ranges(cc.total_count) {
-            if let Some(ChunkState::Loaded(page)) = cc.chunk_pages.get(&offset) {
-                let _row = self.push_row(None);
-                for entry in &page.entries {
-                    self.collect_collection_entry_row(collection_id, entry, parent_path);
-                }
-            }
-        }
-    }
-
-    fn collect_collection_entry_row(
-        &mut self,
-        collection_id: u64,
-        entry: &EntryInfo,
-        parent_path: &NavigationPath,
-    ) {
-        let entry_path = NavigationPathBuilder::extend(parent_path.clone())
-            .collection_entry(CollectionId(collection_id), EntryIdx(entry.index))
-            .build();
-
-        if let FieldValue::ObjectRef {
-            id, entry_count, ..
-        } = &entry.value
-        {
-            let (phase, toggleable, is_collection) =
-                self.resolve_at_path(*id, *entry_count, &entry_path);
-
-            let row = self.push_row(if toggleable {
-                Some(entry_path.clone())
-            } else {
-                None
-            });
-            if toggleable {
-                self.kind_map
-                    .insert(row, (*id, matches!(phase, ExpansionPhase::Collapsed)));
-            }
-
-            if is_collection {
-                if matches!(phase, ExpansionPhase::Expanded)
-                    && *id != collection_id
-                    && let Some(nested) = self.collection_chunks.get(id)
-                {
-                    self.collect_collection_rows(*id, nested, &entry_path);
-                }
-                return;
-            }
-
-            if !toggleable {
-                return;
-            }
-
-            let mut visited = HashSet::new();
-            self.collect_collection_entry_obj_rows(*id, &entry_path, &mut visited, 0);
-        } else {
-            self.push_row(None);
-        }
-    }
-
-    fn collect_collection_entry_obj_rows(
-        &mut self,
-        obj_id: u64,
-        path: &NavigationPath,
-        visited: &mut HashSet<u64>,
-        depth: usize,
-    ) {
-        if depth >= 16 {
-            return;
-        }
-        match self.phase_for_path(obj_id, path) {
-            ExpansionPhase::Collapsed | ExpansionPhase::Failed => {}
-            ExpansionPhase::Loading => unreachable!("frozen snapshot"),
-            ExpansionPhase::Expanded => {
-                let field_list = self
-                    .object_fields
-                    .get(&obj_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if field_list.is_empty() {
-                    self.push_row(None);
-                } else {
-                    visited.insert(obj_id);
-                    for (fi, field) in field_list.iter().enumerate() {
-                        if let FieldValue::ObjectRef { id, .. } = &field.value
-                            && visited.contains(id)
-                        {
-                            self.push_row(None);
-                            continue;
-                        }
-
-                        let child_path = NavigationPathBuilder::extend(path.clone())
-                            .field(FieldIdx(fi))
-                            .build();
-
-                        let (child_phase, toggleable, is_collection) =
-                            if let FieldValue::ObjectRef {
-                                id, entry_count, ..
-                            } = field.value
-                            {
-                                self.resolve_at_path(id, entry_count, &child_path)
-                            } else {
-                                (ExpansionPhase::Collapsed, false, false)
-                            };
-
-                        let row = self.push_row(if toggleable {
-                            Some(child_path.clone())
-                        } else {
-                            None
-                        });
-                        if toggleable && let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.kind_map.insert(
-                                row,
-                                (id, matches!(child_phase, ExpansionPhase::Collapsed)),
-                            );
-                        }
-
-                        if is_collection {
-                            if matches!(child_phase, ExpansionPhase::Expanded)
-                                && let FieldValue::ObjectRef {
-                                    id,
-                                    entry_count: Some(_),
-                                    ..
-                                } = field.value
-                                && let Some(cc) = self.collection_chunks.get(&id)
-                            {
-                                self.collect_collection_rows(id, cc, &child_path);
-                            }
-                            continue;
-                        }
-
-                        if toggleable && let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.collect_collection_entry_obj_rows(
-                                id,
-                                &child_path,
-                                visited,
-                                depth + 1,
-                            );
-                        }
-                    }
-                    visited.remove(&obj_id);
-                }
-                self.collect_static_rows(obj_id, path, depth);
-            }
-        }
-    }
-
-    /// Resolves phase, toggleable, and is_collection for an object at a path.
-    fn resolve_at_path(
-        &self,
-        object_id: u64,
-        entry_count: Option<u64>,
-        path: &NavigationPath,
-    ) -> (ExpansionPhase, bool, bool) {
-        let is_collection =
-            entry_count.is_some() && self.collection_chunks.contains_key(&object_id);
-        if is_collection {
-            let phase = self.phase_for_path(object_id, path);
-            return (phase, true, true);
-        }
-        let has_data = self.object_fields.contains_key(&object_id)
-            || self.object_static_fields.contains_key(&object_id);
-        if has_data {
-            let phase = self.phase_for_path(object_id, path);
-            (phase, true, false)
-        } else {
-            (ExpansionPhase::Collapsed, false, false)
-        }
-    }
-}
-
-fn collect_row_metadata(item: &PinnedItem) -> RowMetadata {
-    let mut row_count = 1; // Header row.
-    let mut kind_map = HashMap::new();
-    let mut sentinel_map = HashMap::new();
-    let mut field_row_map = FieldRowMap::new();
-    let mut path_map = PathMap::new();
-
+/// Thin metadata builder over the unified [`walk_tree`] + [`MetadataVisitor`]
+/// (TUI-04/05). Reproduces the header/truncated-prefix and trailing-separator
+/// wrapping the legacy `MetadataCollector` caller applied, so its output stays
+/// byte-for-byte identical to the pre-Phase-4 `collect_row_metadata`.
+///
+/// Still `pub(crate)` so the `tree_walk::metadata_visitor` golden oracle can
+/// call it as the equality baseline.
+pub(crate) fn collect_row_metadata(item: &PinnedItem) -> RowMetadata {
     match &item.snapshot {
         PinnedSnapshot::Frame {
             variables,
@@ -709,160 +274,82 @@ fn collect_row_metadata(item: &PinnedItem) -> RowMetadata {
             object_static_fields,
             collection_chunks,
             truncated,
-        } => {
-            let start_count = row_count + usize::from(*truncated);
-            let object_phases =
-                object_phases_for_item(object_fields, object_static_fields, collection_chunks);
-            let mut collector = MetadataCollector::new(
-                object_fields,
-                object_static_fields,
-                collection_chunks,
-                &item.local_collapsed,
-                start_count,
-                &item.hidden_fields,
-                item.show_hidden,
-            );
-            collector.collect_frame_rows(variables, 0);
-            let (rc, km, sm, fm, mut pm) = collector.into_parts();
-            // Prefix path_map with None entries for header + truncated
-            // so that path_map[sub_row] aligns with kind_map[sub_row].
-            let mut aligned = vec![None; start_count];
-            aligned.append(&mut pm);
-            row_count = rc;
-            kind_map = km;
-            sentinel_map = sm;
-            field_row_map = fm;
-            path_map = aligned;
-
-            debug_assert_eq!(
-                row_count,
-                render_variable_tree(
-                    TreeRoot::Frame {
-                        vars: variables,
-                        frame_id: 0
-                    },
-                    object_fields,
-                    object_static_fields,
-                    collection_chunks,
-                    &object_phases,
-                    &HashMap::new(),
-                    RenderOptions {
-                        show_object_ids: false,
-                        snapshot_mode: true,
-                        show_hidden: item.show_hidden,
-                    },
-                    Some(&item.hidden_fields),
-                    None,
-                    Some(&item.local_collapsed),
-                    None,
-                )
-                .len()
-                    + 1
-                    + usize::from(*truncated),
-                "row count mismatch for item {}",
-                item.item_label
-            );
-        }
+        } => walked_snapshot_metadata(
+            TreeRoot::Frame {
+                vars: variables,
+                frame_id: 0,
+            },
+            object_fields,
+            object_static_fields,
+            collection_chunks,
+            item,
+            *truncated,
+        ),
         PinnedSnapshot::Subtree {
             root_id,
             object_fields,
             object_static_fields,
             collection_chunks,
             truncated,
-        } => {
-            let start_count = row_count + usize::from(*truncated);
-            let object_phases =
-                object_phases_for_item(object_fields, object_static_fields, collection_chunks);
-            // Synthetic root path for subtree snapshots.
-            let root_path = NavigationPathBuilder::new(FrameId(*root_id), VarIdx(0)).build();
-            let mut collector = MetadataCollector::new(
-                object_fields,
-                object_static_fields,
-                collection_chunks,
-                &item.local_collapsed,
-                start_count,
-                &item.hidden_fields,
-                item.show_hidden,
-            );
-            if let Some(root_chunks) = collection_chunks.get(root_id) {
-                collector.collect_collection_rows(*root_id, root_chunks, &root_path);
-            } else {
-                let mut visited = HashSet::new();
-                collector.collect_object_children_rows(*root_id, &root_path, &mut visited, 0);
-            }
-            let (rc, km, sm, fm, mut pm) = collector.into_parts();
-            let mut aligned = vec![None; start_count];
-            aligned.append(&mut pm);
-            row_count = rc;
-            kind_map = km;
-            sentinel_map = sm;
-            field_row_map = fm;
-            path_map = aligned;
-
-            debug_assert_eq!(
-                row_count,
-                render_variable_tree(
-                    TreeRoot::Subtree { root_id: *root_id },
-                    object_fields,
-                    object_static_fields,
-                    collection_chunks,
-                    &object_phases,
-                    &HashMap::new(),
-                    RenderOptions {
-                        show_object_ids: false,
-                        snapshot_mode: true,
-                        show_hidden: item.show_hidden,
-                    },
-                    Some(&item.hidden_fields),
-                    None,
-                    Some(&item.local_collapsed),
-                    None,
-                )
-                .len()
-                    + 1
-                    + usize::from(*truncated),
-                "row count mismatch for item {}",
-                item.item_label
-            );
-        }
+        } => walked_snapshot_metadata(
+            TreeRoot::Subtree { root_id: *root_id },
+            object_fields,
+            object_static_fields,
+            collection_chunks,
+            item,
+            *truncated,
+        ),
+        // Header + one content row + separator, no maps.
         PinnedSnapshot::Primitive { .. } | PinnedSnapshot::UnexpandedRef { .. } => {
-            row_count += 1;
-            path_map.push(None); // header
-            path_map.push(None); // content
+            (3, HashMap::new(), HashMap::new(), vec![None, None, None])
         }
     }
+}
 
-    row_count += 1; // Separator row.
-    path_map.push(None); // Separator has no path.
-    (row_count, kind_map, sentinel_map, field_row_map, path_map)
+/// Walks a Frame/Subtree snapshot with [`MetadataVisitor`] and re-applies the
+/// favorites-panel wrapping: a header row (plus an optional truncated-marker
+/// row) reserved ahead of the walk via `start_count`, and a trailing separator
+/// row. `path_map` is prefixed with `None` placeholders for the reserved rows
+/// so `path_map[sub_row]` aligns with `kind_map[sub_row]`.
+fn walked_snapshot_metadata(
+    root: TreeRoot<'_>,
+    object_fields: &HashMap<u64, Vec<FieldInfo>>,
+    object_static_fields: &HashMap<u64, Vec<FieldInfo>>,
+    collection_chunks: &HashMap<u64, CollectionChunks>,
+    item: &PinnedItem,
+    truncated: bool,
+) -> RowMetadata {
+    let start_count = 1 + usize::from(truncated);
+    let errors = HashMap::new();
+    let data = TreeData {
+        object_fields,
+        object_static_fields,
+        collection_chunks,
+        object_errors: &errors,
+    };
+    let mode = WalkMode::Snapshot {
+        local_collapsed: &item.local_collapsed,
+        hidden_fields: &item.hidden_fields,
+        show_hidden: item.show_hidden,
+    };
+    let mut visitor = MetadataVisitor::new(&data, start_count);
+    walk_tree(root, &data, mode, &mut visitor);
+    let (rc, km, fm, mut pm) = visitor.into_parts();
+    let mut aligned = vec![None; start_count];
+    aligned.append(&mut pm);
+    aligned.push(None); // trailing separator row
+    (rc + 1, km, fm, aligned)
 }
 
 impl StatefulWidget for FavoritesPanel<'_> {
     type State = FavoritesPanelState;
 
     fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
-        state.set_items_len(self.pinned.len());
-        let mut all_row_counts = Vec::with_capacity(self.pinned.len());
-        let mut all_row_kind_maps = Vec::with_capacity(self.pinned.len());
-        let mut all_chunk_sentinel_maps = Vec::with_capacity(self.pinned.len());
-        let mut all_field_row_maps = Vec::with_capacity(self.pinned.len());
-        let mut all_path_maps = Vec::with_capacity(self.pinned.len());
-        for item in self.pinned {
-            let (rc, km, sm, fm, pm) = collect_row_metadata(item);
-            all_row_counts.push(rc);
-            all_row_kind_maps.push(km);
-            all_chunk_sentinel_maps.push(sm);
-            all_field_row_maps.push(fm);
-            all_path_maps.push(pm);
-        }
-        state.update_row_metadata(
-            all_row_counts,
-            all_row_kind_maps,
-            all_chunk_sentinel_maps,
-            all_field_row_maps,
-            all_path_maps,
-        );
-
+        // Row metadata and the list-state selection are computed on pin
+        // MUTATION (`App::recompute_pin_metadata` + `FavoritesPanelState`'s
+        // own nav methods), never here: a render-time recompute left input
+        // handlers reading one-frame-stale `row_counts` (TUI-11). This body
+        // is now presentation-only.
         let border_style = if self.focused {
             THEME.border_focused
         } else {
@@ -905,15 +392,10 @@ impl StatefulWidget for FavoritesPanel<'_> {
                 } => {
                     if *truncated {
                         items.push(ListItem::new(Line::from(Span::styled(
-                            "  [!] snapshot partiel — trop d'objets",
+                            messages::PARTIAL_SNAPSHOT,
                             THEME.error_indicator,
                         ))));
                     }
-                    let object_phases = object_phases_for_item(
-                        object_fields,
-                        object_static_fields,
-                        collection_chunks,
-                    );
                     let tree = render_variable_tree(
                         TreeRoot::Frame {
                             vars: variables,
@@ -922,7 +404,6 @@ impl StatefulWidget for FavoritesPanel<'_> {
                         object_fields,
                         object_static_fields,
                         collection_chunks,
-                        &object_phases,
                         &HashMap::new(),
                         RenderOptions {
                             show_object_ids: self.show_object_ids,
@@ -945,21 +426,15 @@ impl StatefulWidget for FavoritesPanel<'_> {
                 } => {
                     if *truncated {
                         items.push(ListItem::new(Line::from(Span::styled(
-                            "  [!] snapshot partiel — trop d'objets",
+                            messages::PARTIAL_SNAPSHOT,
                             THEME.error_indicator,
                         ))));
                     }
-                    let object_phases = object_phases_for_item(
-                        object_fields,
-                        object_static_fields,
-                        collection_chunks,
-                    );
                     let tree = render_variable_tree(
                         TreeRoot::Subtree { root_id: *root_id },
                         object_fields,
                         object_static_fields,
                         collection_chunks,
-                        &object_phases,
                         &HashMap::new(),
                         RenderOptions {
                             show_object_ids: self.show_object_ids,
@@ -997,15 +472,9 @@ impl StatefulWidget for FavoritesPanel<'_> {
 
         if items.is_empty() {
             items.push(ListItem::new(Line::from(Span::styled(
-                "(no favorites)",
+                messages::NO_FAVORITES,
                 THEME.null_value,
             ))));
-        }
-
-        if !self.pinned.is_empty() {
-            state.list_state.select(Some(state.abs_row()));
-        } else {
-            state.list_state.select(None);
         }
 
         let list = List::new(items).highlight_style(THEME.selection_bg);

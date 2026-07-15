@@ -20,6 +20,7 @@ use super::*;
 use crate::reader::RecordReader;
 #[cfg(feature = "test-utils")]
 use crate::tags::HeapSubTag;
+use crate::warning::ParseWarning;
 #[cfg(feature = "test-utils")]
 use crate::{ClassDumpInfo, read_id};
 
@@ -58,18 +59,55 @@ fn primitive_element_size(type_byte: u8) -> usize {
     }
 }
 
-/// Returns the skip size for fixed-size GC root sub-tags, or `None` otherwise.
+/// Returns the full post-tag body size for fixed-size GC root sub-tags,
+/// or `None` otherwise. Delegates to production `gc_root_remaining_size`
+/// so tests and the parser agree on the layout (PAR-04).
+///
+/// JavaFrame/ThreadObj are special-cased because the production iterator
+/// handles them in dedicated arms (heap_reader.rs:144-163):
+/// `gc_root_remaining_size` returns `None` and `gc_root_has_object_id`
+/// is `false` for them — the generic arm cannot cover them.
+/// Residual (inherited) divergence: this helper returns `None` for
+/// `GcRootUnknown`, which production parses (object_id) — tolerated, the
+/// callers bail out via `skip_heap_object` -> `None` on unknown tags.
 #[cfg(feature = "test-utils")]
 fn gc_root_skip_size(sub_tag: crate::tags::HeapSubTag, id_size: IdSize) -> Option<usize> {
+    use crate::heap_reader::{gc_root_has_object_id, gc_root_remaining_size};
     use crate::tags::HeapSubTag;
     let id = id_size.as_usize();
     match sub_tag {
-        HeapSubTag::GcRootJniGlobal | HeapSubTag::GcRootThreadBlock => Some(id),
-        HeapSubTag::GcRootJniLocal => Some(2 * id),
-        HeapSubTag::GcRootJavaFrame | HeapSubTag::GcRootThreadObj => Some(id + 4 + 4),
-        HeapSubTag::GcRootNativeStack | HeapSubTag::GcRootInternedString => Some(id + 8),
-        HeapSubTag::GcRootStickyClass | HeapSubTag::GcRootMonitorUsed => Some(id + 4),
+        HeapSubTag::GcRootJavaFrame | HeapSubTag::GcRootThreadObj => Some(id + 8),
+        t if gc_root_has_object_id(t) => gc_root_remaining_size(t, id_size).map(|r| id + r),
         _ => None,
+    }
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn gc_root_skip_size_matches_spec_both_widths() {
+    use crate::tags::HeapSubTag::*;
+    // (sub_tag, spec body-after-tag as f(id)) per HotSpot hprof_b_spec.
+    // body = object_id(id) + remaining.
+    for id_size in [IdSize::Four, IdSize::Eight] {
+        let id = id_size.as_usize();
+        let cases: &[(crate::tags::HeapSubTag, usize)] = &[
+            (GcRootJniGlobal, id + id),
+            (GcRootJniLocal, id + 8),
+            (GcRootJavaFrame, id + 8),
+            (GcRootNativeStack, id + 4),
+            (GcRootStickyClass, id),
+            (GcRootThreadBlock, id + 4),
+            (GcRootMonitorUsed, id),
+            (GcRootThreadObj, id + 8),
+            (GcRootInternedString, id),
+        ];
+        for &(tag, expected) in cases {
+            assert_eq!(
+                gc_root_skip_size(tag, id_size),
+                Some(expected),
+                "tag {tag:?} at id_size {id}"
+            );
+        }
     }
 }
 
@@ -77,7 +115,14 @@ fn gc_root_skip_size(sub_tag: crate::tags::HeapSubTag, id_size: IdSize) -> Optio
 fn run_fp(data: &[u8], id_size: IdSize) -> IndexResult {
     let mut obs = NullProgressObserver;
     let mut notifier = ProgressNotifier::new(&mut obs);
-    run_first_pass(data, id_size, 0, &mut notifier, MemoryBudget::Unlimited)
+    run_first_pass(
+        data,
+        id_size,
+        0,
+        &mut notifier,
+        MemoryBudget::Unlimited,
+        &crate::ThreadFieldSpec::default(),
+    )
 }
 
 #[cfg(feature = "test-utils")]
@@ -88,7 +133,14 @@ fn run_fp_with_test_observer(
     let mut obs = hprof_api::TestObserver::default();
     let result = {
         let mut notifier = ProgressNotifier::new(&mut obs);
-        run_first_pass(data, id_size, 0, &mut notifier, MemoryBudget::Unlimited)
+        run_first_pass(
+            data,
+            id_size,
+            0,
+            &mut notifier,
+            MemoryBudget::Unlimited,
+            &crate::ThreadFieldSpec::default(),
+        )
     };
     (result, obs)
 }
@@ -407,6 +459,27 @@ fn make_instance_sub(obj_id: u64, class_id: u64) -> Vec<u8> {
     p
 }
 
+/// Appends an object ID to `buf` at the width of `id_size`.
+fn push_id(buf: &mut Vec<u8>, id: u64, id_size: IdSize) {
+    if id_size == IdSize::Eight {
+        buf.write_u64::<BigEndian>(id).unwrap();
+    } else {
+        buf.write_u32::<BigEndian>(id as u32).unwrap();
+    }
+}
+
+/// Builds an `INSTANCE_DUMP` sub-record with empty field data,
+/// encoding IDs at the width of `id_size`.
+fn make_instance_sub_at(obj_id: u64, class_id: u64, id_size: IdSize) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.write_u8(0x21).unwrap();
+    push_id(&mut p, obj_id, id_size);
+    p.write_u32::<BigEndian>(0).unwrap();
+    push_id(&mut p, class_id, id_size);
+    p.write_u32::<BigEndian>(0).unwrap();
+    p
+}
+
 // --- Progress observer tests ---
 
 /// Collects `BytesScanned` positions from a
@@ -447,6 +520,7 @@ mod progress_tests {
             0,
             &mut notifier,
             MemoryBudget::Unlimited,
+            &crate::ThreadFieldSpec::default(),
         );
     }
 
@@ -463,6 +537,7 @@ mod progress_tests {
             0,
             &mut notifier,
             MemoryBudget::Unlimited,
+            &crate::ThreadFieldSpec::default(),
         );
         let calls = bytes_scanned_positions(&obs);
         assert!(!calls.is_empty(), "observer must be called at least once");
@@ -491,6 +566,7 @@ mod progress_tests {
             0,
             &mut notifier,
             MemoryBudget::Unlimited,
+            &crate::ThreadFieldSpec::default(),
         );
         let values = bytes_scanned_positions(&obs);
         assert!(
@@ -519,6 +595,7 @@ mod progress_tests {
             0,
             &mut notifier,
             MemoryBudget::Unlimited,
+            &crate::ThreadFieldSpec::default(),
         );
         let calls = bytes_scanned_positions(&obs);
         let reported = *calls.last().expect("observer must be called at least once");
@@ -583,6 +660,44 @@ mod heap_parsing_tests {
     }
 
     #[test]
+    fn first_pass_indexes_instance_after_ff_root_both_widths() {
+        for id_size in [IdSize::Four, IdSize::Eight] {
+            // GC_ROOT_UNKNOWN canonical byte 0xFF + object_id,
+            // then a sentinel INSTANCE_DUMP (id 0x99, class 0x50).
+            let mut payload = vec![0xFF];
+            push_id(&mut payload, 42, id_size);
+            payload.extend(make_instance_sub_at(0x99, 0x50, id_size));
+            let data = make_record(0x1C, &payload);
+            let result = run_fp(&data, id_size);
+
+            assert!(
+                !result.has_heap_parse_anomalies,
+                "0xFF root must not be an anomaly (id_size {id_size:?})"
+            );
+            assert!(
+                result.segment_filters.iter().any(|f| f.contains(0x99)),
+                "sentinel instance must be indexed past the 0xFF root"
+            );
+        }
+    }
+
+    #[test]
+    fn first_pass_persists_entry_points() {
+        let id_size = IdSize::Eight;
+        let mut payload = Vec::new();
+        payload.extend(make_instance_sub_at(0x99, 0x50, id_size));
+        let data = make_record(0x1C, &payload);
+        let result = run_fp(&data, id_size);
+
+        assert_eq!(
+            result.entry_points.len(),
+            1,
+            "the single segment-0 entry point must reach IndexResult"
+        );
+        assert_eq!(result.entry_points[0].segment_index, 0);
+    }
+
+    #[test]
     fn truncated_gc_root_java_frame_stops_silently() {
         let mut payload = Vec::new();
         payload.write_u8(0x03).unwrap();
@@ -594,12 +709,11 @@ mod heap_parsing_tests {
         // Iterator stops on truncation without
         // producing a per-field warning.
         assert!(
-            !result
-                .warnings
-                .iter()
-                .any(|w| { w.contains("GC_ROOT_JAVA_FRAME") }),
-            "expected no GC_ROOT_JAVA_FRAME warning, \
-             got {:?}",
+            !result.warnings.iter().any(|w| matches!(
+                w,
+                ParseWarning::HeapSegmentTruncated { .. } | ParseWarning::RecordParseFailed { .. }
+            )),
+            "expected no per-record parse warning, got {:?}",
             result.warnings
         );
     }
@@ -624,6 +738,37 @@ mod heap_parsing_tests {
         let result = run_fp(&data, IdSize::Eight);
         assert_eq!(result.segment_filters.len(), 1);
         assert!(result.segment_filters[0].contains(obj_id));
+    }
+
+    #[test]
+    fn partial_class_dump_stops_segment_and_drops_trailing_instance() {
+        for id_size in [IdSize::Four, IdSize::Eight] {
+            let mut payload = Vec::new();
+            payload.write_u8(0x20).unwrap(); // CLASS_DUMP
+            push_id(&mut payload, 0x100, id_size); // class_object_id
+            payload.write_u32::<BigEndian>(0).unwrap(); // stack_trace_serial
+            push_id(&mut payload, 0, id_size); // super_class_id
+            for _ in 0..5 {
+                push_id(&mut payload, 0, id_size); // 5 reserved refs
+            }
+            payload.write_u32::<BigEndian>(0).unwrap(); // instance_size
+            payload.write_u16::<BigEndian>(0).unwrap(); // cp_count
+            payload.write_u16::<BigEndian>(1).unwrap(); // static_fields_count
+            push_id(&mut payload, 0x200, id_size); // static name_string_id
+            payload.write_u8(0x03).unwrap(); // unknown static type -> partial
+            payload.extend(make_instance_sub_at(0x99, 0x50, id_size)); // must be dropped
+            let data = make_record(0x1C, &payload);
+            let result = run_fp(&data, id_size);
+
+            assert!(
+                result.has_heap_parse_anomalies,
+                "partial class dump must raise a heap parse anomaly (id_size {id_size:?})"
+            );
+            assert!(
+                !result.segment_filters.iter().any(|f| f.contains(0x99)),
+                "trailing instance after a partial class dump must not be indexed"
+            );
+        }
     }
 }
 
@@ -816,13 +961,41 @@ mod record_parsing_tests {
     }
 
     #[test]
-    fn load_class_with_unknown_string_id_inserts_empty_name() {
+    fn load_class_with_absent_string_id_yields_empty_name_and_warns() {
+        // STRING id 99 is never emitted -> name unresolved.
         let payload = make_load_class_payload(1, 42, 0, 99, IdSize::Eight);
         let data = make_record(0x02, &payload);
         let result = run_fp(&data, IdSize::Eight);
         assert_eq!(
             result.index.class_names_by_id.get(&42),
             Some(&String::new())
+        );
+        assert!(
+            result.warnings.iter().any(|w| matches!(
+                w,
+                ParseWarning::MissingClassNameString { class_object_id, name_string_id }
+                    if *class_object_id == 42 && *name_string_id == 99
+            )),
+            "absent class-name string must warn, got {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn class_name_resolves_when_string_follows_load_class() {
+        // LOAD_CLASS first, then its STRING - order the spec allows.
+        let lc = make_record(0x02, &make_load_class_payload(1, 42, 0, 99, IdSize::Eight));
+        let st = make_record(
+            0x01,
+            &make_string_payload(99, "com/example/Foo", IdSize::Eight),
+        );
+        let mut data = lc;
+        data.extend(st);
+        let result = run_fp(&data, IdSize::Eight);
+        assert_eq!(
+            result.index.class_names_by_id.get(&42),
+            Some(&"com.example.Foo".to_string()),
+            "a STRING after its LOAD_CLASS must still resolve the name (PAR-16)"
         );
     }
 
@@ -978,7 +1151,10 @@ mod thread_resolution_tests {
 
         let result = run_fp(&data, IdSize::Four);
         assert!(
-            result.warnings.iter().any(|w| w.contains("at offset")),
+            result
+                .warnings
+                .iter()
+                .any(|w| matches!(w, ParseWarning::RecordParseFailed { .. })),
             "expected parse-failure warning, got: {:?}",
             result.warnings
         );
@@ -1010,7 +1186,7 @@ mod thread_resolution_tests {
             result
                 .warnings
                 .iter()
-                .any(|w| w.contains("extra bytes ignored")),
+                .any(|w| matches!(w, ParseWarning::RecordExtraBytes { .. })),
             "expected partial-consumption warning, got: {:?}",
             result.warnings
         );
@@ -2044,8 +2220,7 @@ mod chunked_extraction_tests {
             raw_frame_roots: Vec::new(),
             raw_thread_objects: Vec::new(),
             class_dumps: Vec::new(),
-            warnings: Vec::new(),
-            suppressed_warnings: 0,
+            warnings: crate::warning::WarningSink::default(),
             has_heap_parse_anomalies: false,
         }
     }
@@ -2159,7 +2334,7 @@ mod chunked_extraction_tests {
     }
 
     /// 5.5: full plumbing through `run_first_pass`
-    /// with MemoryBudget::Bytes(512)
+    /// with MemoryBudget::from_bytes(512)
     #[test]
     fn run_first_pass_with_budget_bytes() {
         use crate::test_utils::HprofTestBuilder;
@@ -2180,7 +2355,8 @@ mod chunked_extraction_tests {
             IdSize::Eight,
             start as u64,
             &mut notifier,
-            MemoryBudget::Bytes(512),
+            MemoryBudget::from_bytes(512),
+            &crate::ThreadFieldSpec::default(),
         );
 
         // Without budget
@@ -2192,6 +2368,7 @@ mod chunked_extraction_tests {
             start as u64,
             &mut notifier2,
             MemoryBudget::Unlimited,
+            &crate::ThreadFieldSpec::default(),
         );
 
         // Same segment filters and records indexed
@@ -2471,7 +2648,14 @@ mod budget_batching_tests {
         let mut obs = hprof_api::TestObserver::default();
         let result = {
             let mut notifier = ProgressNotifier::new(&mut obs);
-            run_first_pass(data, id_size, 0, &mut notifier, budget)
+            run_first_pass(
+                data,
+                id_size,
+                0,
+                &mut notifier,
+                budget,
+                &crate::ThreadFieldSpec::default(),
+            )
         };
         (result, obs)
     }
@@ -2490,7 +2674,8 @@ mod budget_batching_tests {
         let bytes = builder.build();
         let start = crate::test_utils::advance_past_header(&bytes);
 
-        let (_, obs) = run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Bytes(64));
+        let (_, obs) =
+            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::from_bytes(64));
 
         let byte_events: Vec<(u64, u64)> = obs
             .events
@@ -2533,8 +2718,11 @@ mod budget_batching_tests {
         let bytes = builder.build();
         let start = crate::test_utils::advance_past_header(&bytes);
 
-        let (result_budget, _) =
-            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Bytes(128));
+        let (result_budget, _) = run_fp_with_budget(
+            &bytes[start..],
+            IdSize::Eight,
+            MemoryBudget::from_bytes(128),
+        );
         let (result_none, _) =
             run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Unlimited);
 
@@ -2594,7 +2782,7 @@ mod budget_batching_tests {
 
         // Budget smaller than segment payload
         let (result, _) =
-            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Bytes(16));
+            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::from_bytes(16));
         assert_eq!(
             result.segment_filters.len(),
             1,
@@ -2616,27 +2804,6 @@ mod budget_batching_tests {
         let hfile = crate::HprofFile::from_path(tmp.path()).unwrap();
         assert_eq!(hfile.segment_filters.len(), 1);
         assert_eq!(hfile.heap_record_ranges.len(), 1);
-    }
-
-    /// 3.5: budget_bytes = 0 → floor kicks in,
-    /// extraction completes normally.
-    #[test]
-    fn budget_zero_floor_kicks_in() {
-        use crate::test_utils::HprofTestBuilder;
-
-        let mut builder = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8);
-        for i in 1..=3u64 {
-            builder = builder.add_instance(i, 0, 100, &[0u8; 8]);
-        }
-        let bytes = builder.build();
-        let start = crate::test_utils::advance_past_header(&bytes);
-
-        // budget = 0 → floor = 64 MB
-        let (result, _) =
-            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Bytes(0));
-        // 3 HEAP_DUMP_SEGMENT records
-        assert_eq!(result.heap_record_ranges.len(), 3);
-        assert!(result.warnings.is_empty());
     }
 
     /// 3.6: all segments exceed budget individually →
@@ -2668,7 +2835,7 @@ mod budget_batching_tests {
         let start = crate::test_utils::advance_past_header(&bytes);
 
         let (result, _) =
-            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Bytes(1));
+            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::from_bytes(1));
         // All 4 segments found despite tiny budget
         assert_eq!(result.heap_record_ranges.len(), 4);
         assert!(result.warnings.is_empty());
@@ -2692,7 +2859,8 @@ mod budget_batching_tests {
         let hfile_budget = crate::HprofFile::from_path_with_progress(
             tmp.path(),
             &mut hprof_api::NullProgressObserver,
-            MemoryBudget::Bytes(128),
+            MemoryBudget::from_bytes(128),
+            &crate::ThreadFieldSpec::default(),
         )
         .unwrap();
 
@@ -2778,7 +2946,8 @@ mod budget_batching_tests {
         let bytes = builder.build();
         let start = crate::test_utils::advance_past_header(&bytes);
 
-        let (_, obs) = run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::Bytes(64));
+        let (_, obs) =
+            run_fp_with_budget(&bytes[start..], IdSize::Eight, MemoryBudget::from_bytes(64));
 
         let byte_events: Vec<(u64, u64)> = obs
             .events
@@ -2853,6 +3022,7 @@ mod story_13_0_tests {
                     0,
                     &mut notifier,
                     MemoryBudget::Unlimited,
+                    &crate::ThreadFieldSpec::default(),
                 );
             });
         });
@@ -2889,6 +3059,7 @@ mod story_13_0_tests {
                 0,
                 &mut notifier,
                 MemoryBudget::Unlimited,
+                &crate::ThreadFieldSpec::default(),
             );
         });
 
@@ -2929,7 +3100,14 @@ mod post_extraction_tests {
     fn run_fp(data: &[u8], id_size: IdSize) -> IndexResult {
         let mut obs = NullProgressObserver;
         let mut notifier = ProgressNotifier::new(&mut obs);
-        run_first_pass(data, id_size, 0, &mut notifier, MemoryBudget::Unlimited)
+        run_first_pass(
+            data,
+            id_size,
+            0,
+            &mut notifier,
+            MemoryBudget::Unlimited,
+            &crate::ThreadFieldSpec::default(),
+        )
     }
 
     /// Parse `/proc/self/statm` to get private RSS in MB.
@@ -3631,6 +3809,7 @@ fn phase_events_ordered_on_jvisualvm_dump() {
         path,
         &mut obs,
         hprof_api::MemoryBudget::Unlimited,
+        &crate::ThreadFieldSpec::default(),
     )
     .expect("should parse jvisualvm dump");
 
@@ -3687,25 +3866,118 @@ fn phase_events_ordered_on_jvisualvm_dump() {
     }
 }
 
-#[test]
-fn push_warning_closure_not_called_beyond_cap() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "test-utils")]
+mod thread_field_spec_tests {
+    use super::*;
+    use crate::ThreadFieldSpec;
+    use crate::test_utils::HprofTestBuilder;
+    use crate::warning::ParseWarning;
 
-    let call_count = AtomicUsize::new(0);
-    let mut warnings: Vec<String> = Vec::new();
-    let mut suppressed: u64 = 0;
-
-    for i in 0..super::hprof_primitives::MAX_WARNINGS {
-        super::push_warning_capped(&mut warnings, &mut suppressed, || format!("warn {i}"));
+    /// Runs the first pass over a builder-produced dump with an
+    /// explicit spec, returning the `IndexResult`.
+    fn run_fp_spec(bytes: &[u8], spec: &ThreadFieldSpec) -> crate::indexer::IndexResult {
+        let header = crate::parse_header(bytes).unwrap();
+        let mut obs = NullProgressObserver;
+        let mut notifier = ProgressNotifier::new(&mut obs);
+        run_first_pass(
+            &bytes[header.records_start..],
+            header.id_size,
+            header.records_start as u64,
+            &mut notifier,
+            MemoryBudget::Unlimited,
+            spec,
+        )
     }
-    assert_eq!(warnings.len(), super::hprof_primitives::MAX_WARNINGS,);
 
-    super::push_warning_capped(&mut warnings, &mut suppressed, || {
-        call_count.fetch_add(1, Ordering::SeqCst);
-        "overflow".to_string()
-    });
+    /// True iff a round-1 `NoThreadFieldMatch` was emitted.
+    fn warned_round1(result: &crate::indexer::IndexResult) -> bool {
+        result.warnings.iter().any(|w| {
+            matches!(
+                w,
+                ParseWarning::NoThreadFieldMatch { round, .. } if *round == 1
+            )
+        })
+    }
 
-    assert_eq!(call_count.load(Ordering::SeqCst), 0);
-    assert_eq!(suppressed, 1);
-    assert_eq!(warnings.len(), super::hprof_primitives::MAX_WARNINGS,);
+    #[test]
+    fn custom_field_resolves_only_under_matching_spec() {
+        // Fixture field is "myName" — absent from the default
+        // vocabulary, so the outcome can ONLY be correct if the
+        // injected spec is honoured.
+        let bytes = build_thread_dump_with_field("myName");
+
+        // Custom spec names the fixture's field -> round 1 matches.
+        let custom = ThreadFieldSpec {
+            name_fields: vec!["myName".to_string()],
+            value_fields: vec!["value".to_string()],
+        };
+        assert!(
+            !warned_round1(&run_fp_spec(&bytes, &custom)),
+            "the injected custom name field must match; if this warns, the spec was ignored"
+        );
+
+        // SAME fixture, DEFAULT spec ("name"/"holder") -> "myName"
+        // matches nothing -> round 1 must warn. This is the
+        // discriminator: identical bytes, opposite outcomes prove
+        // the spec drives resolution.
+        assert!(
+            warned_round1(&run_fp_spec(&bytes, &ThreadFieldSpec::default())),
+            "the default spec must NOT match the custom field, proving the spec is used"
+        );
+    }
+
+    #[test]
+    fn default_spec_warns_when_no_field_matches() {
+        // No spec names "unexpected_field" -> round 1 harvests
+        // nothing -> NoThreadFieldMatch must be emitted.
+        let bytes = build_thread_dump_with_field("unexpected_field");
+        let result = run_fp_spec(&bytes, &ThreadFieldSpec::default());
+        assert!(
+            warned_round1(&result),
+            "a thread instance with no matching name field must warn, got {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn jdk8_style_name_field_resolves_under_default_spec() {
+        // Thread.name (JDK <19) is in the default vocabulary.
+        let bytes = build_thread_dump_with_field("name");
+        let result = run_fp_spec(&bytes, &ThreadFieldSpec::default());
+        assert!(
+            !warned_round1(&result),
+            "the name field must match under the default spec, got {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn jdk19_style_holder_field_resolves_under_default_spec() {
+        // Thread.holder (JDK 19+) is in the default vocabulary.
+        let bytes = build_thread_dump_with_field("holder");
+        let result = run_fp_spec(&bytes, &ThreadFieldSpec::default());
+        assert!(
+            !warned_round1(&result),
+            "the holder field must match under the default spec, got {:?}",
+            result.warnings
+        );
+    }
+
+    /// Builds a minimal dump: class `java/lang/Thread` (0x100)
+    /// declaring exactly ONE object-ref instance field named
+    /// `field_name` (name string id 7); thread instance 0x200
+    /// holds an 8-byte ref to referent 0x201; a `ROOT_THREAD_OBJ`
+    /// ties 0x200 to thread serial 1. Round-2 behaviour is
+    /// irrelevant to these tests (they assert only on round 1).
+    fn build_thread_dump_with_field(field_name: &str) -> Vec<u8> {
+        HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_string(6, "java/lang/Thread")
+            .add_string(7, field_name)
+            .add_class(1, 0x100, 0, 6)
+            .add_class_dump(0x100, 0, 8, &[(7u64, crate::PRIM_TYPE_OBJECT_REF)])
+            .add_instance(0x201, 0, 0x100, &[])
+            .add_instance(0x200, 0, 0x100, &0x201u64.to_be_bytes())
+            .add_root_thread_obj(0x200, 1, 0)
+            .build()
+    }
 }

@@ -4,9 +4,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hprof_engine::{EntryInfo, FieldInfo, FieldValue, FrameInfo, LineNumber};
+use hprof_api::{EntryInfo, FieldInfo, FieldValue, FrameInfo, LineNumber};
 use ratatui::style::Style;
 
+use crate::messages;
 use crate::theme::THEME;
 
 use super::types::ExpansionPhase;
@@ -82,7 +83,7 @@ pub(crate) fn format_object_ref_collapsed(
     object_id: u64,
 ) -> String {
     let display_name = if class_name.is_empty() {
-        "Object"
+        messages::UNKNOWN_CLASS
     } else {
         class_name
     };
@@ -117,7 +118,7 @@ pub(crate) fn format_field_value_display(
             let base = match phase {
                 Some(ExpansionPhase::Expanded) | Some(ExpansionPhase::Loading) => {
                     let display_name = if class_name.is_empty() {
-                        "Object"
+                        messages::UNKNOWN_CLASS
                     } else {
                         class_name
                     };
@@ -160,7 +161,7 @@ pub(crate) fn format_entry_value_text(v: &FieldValue, show_object_ids: bool) -> 
             inline_value,
         } => {
             let display_name = if class_name.is_empty() {
-                "Object"
+                messages::UNKNOWN_CLASS
             } else {
                 class_name
             };
@@ -262,7 +263,7 @@ pub(crate) fn format_frame_label(frame: &FrameInfo) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hprof_engine::FieldValue;
+    use hprof_api::FieldValue;
 
     use super::{ExpansionPhase, format_field_value_display, format_object_ref_collapsed};
 
@@ -307,7 +308,7 @@ mod tests {
 
     #[test]
     fn render_collection_entry_id_toggle() {
-        use hprof_engine::EntryInfo;
+        use hprof_api::EntryInfo;
 
         let entry = EntryInfo {
             index: 0,
@@ -355,7 +356,7 @@ mod tests {
 
     #[test]
     fn render_collection_entry_null_id_never_shows_address() {
-        use hprof_engine::EntryInfo;
+        use hprof_api::EntryInfo;
 
         let entry = EntryInfo {
             index: 0,

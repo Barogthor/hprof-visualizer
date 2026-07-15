@@ -335,6 +335,9 @@ impl<'a> RecordReader<'a> {
             let _index = self.read_u16()?;
             let cp_type = self.read_u8()?;
             let val_size = value_byte_size(cp_type, self.id_size);
+            if val_size == 0 {
+                return None;
+            }
             if !self.skip(val_size) {
                 return None;
             }
@@ -373,58 +376,6 @@ impl<'a> RecordReader<'a> {
             instance_fields,
             partial: false,
         })
-    }
-
-    /// Skips past a `CLASS_DUMP` sub-record body
-    /// (after the sub-tag byte) without allocating.
-    ///
-    /// Returns `true` on success, `false` on truncation
-    /// or an unknown static-field type.
-    pub fn skip_class_dump_body(&mut self) -> bool {
-        // class_object_id + stack_serial + super_class_id
-        // + 5 refs + instance_size
-        let fixed = 2 * self.id_size.as_usize() + 4 + 5 * self.id_size.as_usize() + 4;
-        if !self.skip(fixed) {
-            return false;
-        }
-        // Constant pool
-        let Some(cp_count) = self.read_u16() else {
-            return false;
-        };
-        for _ in 0..cp_count {
-            if self.read_u16().is_none() {
-                return false;
-            }
-            let Some(cp_type) = self.read_u8() else {
-                return false;
-            };
-            if !self.skip(value_byte_size(cp_type, self.id_size)) {
-                return false;
-            }
-        }
-        // Static fields
-        let Some(static_count) = self.read_u16() else {
-            return false;
-        };
-        for _ in 0..static_count {
-            // name_string_id + type
-            if !self.skip(self.id_size.as_usize()) {
-                return false;
-            }
-            let Some(ft) = self.read_u8() else {
-                return false;
-            };
-            let sz = value_byte_size(ft, self.id_size);
-            if sz == 0 || !self.skip(sz) {
-                return false;
-            }
-        }
-        // Instance fields
-        let Some(field_count) = self.read_u16() else {
-            return false;
-        };
-        let per_field = self.id_size.as_usize() + 1;
-        self.skip(field_count as usize * per_field)
     }
 
     /// Parses `count` static field entries.
@@ -834,5 +785,35 @@ mod tests {
         let info = r.parse_class_dump().expect("clean class dump should parse");
         assert!(!info.partial, "clean parse must not be partial");
         assert_eq!(info.static_fields.len(), 1);
+    }
+
+    /// Builds a minimal `CLASS_DUMP` body (8-byte IDs) with `cp_count=1`
+    /// and an out-of-table constant-pool type (0x63), used by
+    /// `class_dump_unknown_constant_pool_type_is_rejected`.
+    fn class_dump_with_unknown_cp_type() -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&1u64.to_be_bytes()); // class_object_id
+        buf.extend_from_slice(&0u32.to_be_bytes()); // stack_trace_serial
+        buf.extend_from_slice(&0u64.to_be_bytes()); // super_class_id
+        buf.extend_from_slice(&[0u8; 5 * 8]); // 5 reserved refs
+        buf.extend_from_slice(&0u32.to_be_bytes()); // instance_size
+        buf.extend_from_slice(&1u16.to_be_bytes()); // cp_count = 1
+        buf.extend_from_slice(&0u16.to_be_bytes()); // cp index
+        buf.push(0x63); // unknown cp_type
+        buf.extend_from_slice(&0u16.to_be_bytes()); // static_fields_count
+        buf.extend_from_slice(&0u16.to_be_bytes()); // instance_fields_count
+        buf
+    }
+
+    #[test]
+    fn class_dump_unknown_constant_pool_type_is_rejected() {
+        let id_size = IdSize::Eight;
+        let buf = class_dump_with_unknown_cp_type();
+
+        let mut r = RecordReader::new(&buf, id_size);
+        assert!(
+            r.parse_class_dump().is_none(),
+            "unknown constant-pool type must abort, not skip(0)"
+        );
     }
 }

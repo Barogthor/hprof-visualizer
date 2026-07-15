@@ -1,22 +1,29 @@
 //! [`StackState`] — mutable state for the stack frame panel.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use hprof_engine::{FieldInfo, FieldValue, FrameInfo, VariableInfo, VariableValue};
+use hprof_api::{FieldInfo, FieldValue, FrameInfo, VariableInfo};
 use ratatui::{
     text::{Line, Span},
     widgets::{ListItem, ListState},
 };
 
+use crate::messages;
 use crate::theme::THEME;
 use crate::views::cursor::CursorState;
 
 use super::expansion::ExpansionRegistry;
-use super::format::{collect_descendants, compute_chunk_ranges, format_frame_label};
+use super::format::{collect_descendants, format_frame_label};
 use super::types::{
-    ChunkOffset, ChunkState, CollectionChunks, CollectionId, EntryIdx, ExpansionPhase, FieldIdx,
-    FrameId, NavigationPath, NavigationPathBuilder, PathSegment, RenderCursor,
-    STATIC_FIELDS_RENDER_LIMIT, StaticFieldIdx, VarIdx,
+    ChunkState, CollectionChunks, ExpansionPhase, FrameId, NavigationPath, NavigationPathBuilder,
+    PathSegment, RenderCursor,
+};
+use crate::views::tree_render::TreeRoot;
+use crate::views::tree_walk::{
+    CursorNodeInfo, CursorNodeKind, FlatCollector, NodeKind, TreeData, TreeNode, TreeVisitor,
+    WalkMode, walk_tree,
 };
 
 /// Target for batch expansion via `c`.
@@ -39,6 +46,47 @@ pub struct StackState {
     pub(super) nav: CursorState<RenderCursor>,
     // === Expansion (delegated) ===
     pub(crate) expansion: ExpansionRegistry,
+    /// Bumped by frame-level mutations (`vars`/`expanded`) that change
+    /// `flat_items` but do not touch [`ExpansionRegistry`]. Combined with
+    /// `expansion.generation()` to key the `flat_items` memo.
+    frame_epoch: u64,
+    /// Memoized `flat_items` output plus the aligned [`CursorNodeInfo`] vector,
+    /// keyed on `(expansion.generation(), frame_epoch)`. `RefCell` because
+    /// `flat_items(&self)` must stay `&self`.
+    flat_cache: RefCell<Option<FlatCache>>,
+    /// Counts how many times the flat list was actually recomputed (cache
+    /// misses). Used only by the memoization tests.
+    #[cfg(test)]
+    walk_count: std::cell::Cell<u64>,
+    /// Memoized `build_items` output, keyed on
+    /// `(expansion.generation(), frame_epoch, show_object_ids)` — the same
+    /// generation key as `flat_cache`, plus the one render option the items
+    /// depend on. The cursor is NOT in the key: `build_items` never reads it
+    /// (it is applied through `ListState`), which is what lets a held Down key
+    /// redraw at 60 fps without re-walking the tree.
+    items_cache: RefCell<Option<ItemsCache>>,
+    /// Counts real `build_items` recomputations (cache misses). Test-only.
+    #[cfg(test)]
+    build_count: std::cell::Cell<u64>,
+}
+
+/// Cached flat list generation-keyed for staleness safety.
+struct FlatCache {
+    /// `(expansion.generation(), frame_epoch)` at the time of computation.
+    key: (u64, u64),
+    /// The memoized cursor list returned by `flat_items`, shared by `Rc` so
+    /// repeat calls hand out a refcount bump instead of a deep clone (TUI-06).
+    cursors: Rc<[RenderCursor]>,
+    /// The aligned per-row node info (same length as `cursors`).
+    infos: Vec<CursorNodeInfo>,
+}
+
+/// Cached `build_items` output, generation-keyed for staleness safety.
+struct ItemsCache {
+    /// `(expansion.generation(), frame_epoch, show_object_ids)` at computation.
+    key: (u64, u64, bool),
+    /// The memoized list items returned by `build_items_with_object_ids`.
+    items: Vec<ListItem<'static>>,
 }
 
 impl StackState {
@@ -57,6 +105,13 @@ impl StackState {
             expanded: HashSet::new(),
             nav: CursorState::new(cursor),
             expansion: ExpansionRegistry::new(),
+            frame_epoch: 0,
+            flat_cache: RefCell::new(None),
+            #[cfg(test)]
+            walk_count: std::cell::Cell::new(0),
+            items_cache: RefCell::new(None),
+            #[cfg(test)]
+            build_count: std::cell::Cell::new(0),
         };
         let flat = out.flat_items();
         out.nav.sync(&flat);
@@ -96,17 +151,17 @@ impl StackState {
 
     /// Returns the decoded object fields map.
     pub(crate) fn object_fields(&self) -> &HashMap<u64, Vec<FieldInfo>> {
-        &self.expansion.object_fields
+        self.expansion.object_fields.as_map()
     }
 
     /// Returns the decoded static fields map keyed by object id.
     pub(crate) fn object_static_fields(&self) -> &HashMap<u64, Vec<FieldInfo>> {
-        &self.expansion.object_static_fields
+        self.expansion.object_static_fields.as_map()
     }
 
     /// Returns the collection chunks map.
     pub(crate) fn collection_chunks_map(&self) -> &HashMap<u64, CollectionChunks> {
-        &self.expansion.collection_chunks
+        self.expansion.collection_chunks.as_map()
     }
 
     /// Sets the cursor to `new_cursor` and syncs the ratatui list state.
@@ -139,677 +194,158 @@ impl StackState {
             | RenderCursor::FailedNode(p)
             | RenderCursor::CyclicNode(p)
             | RenderCursor::SectionHeader(p)
-            | RenderCursor::OverflowRow(p) => Some(p),
+            | RenderCursor::OverflowRow(p)
+            | RenderCursor::InfoRow(p) => Some(p),
             RenderCursor::ChunkSection(p, _) => Some(p),
         }
     }
 
-    /// Resolves the root object_id for a Var segment.
-    fn var_object_id(&self, frame_id: u64, var_idx: usize) -> Option<u64> {
-        let vars = self.vars.get(&frame_id)?;
-        let var = vars.get(var_idx)?;
-        if let VariableValue::ObjectRef { id, .. } = var.value {
-            Some(id)
-        } else {
-            None
-        }
-    }
+    // === node_at_cursor: single-resolution reads of the memoized walk,
+    // no per-event re-walk (TUI-12) ===
 
-    /// Resolves the `object_id` at the end of `field_segs` starting from `root_id`.
+    /// The resolved [`CursorNodeInfo`] for the row the cursor currently sits on,
+    /// or `None` when the cursor matches no walked row.
     ///
-    /// Walks field indices through `object_fields`.
-    fn resolve_field_chain(&self, root_id: u64, field_segs: &[PathSegment]) -> Option<u64> {
-        let mut current = root_id;
-        for seg in field_segs {
-            match seg {
-                PathSegment::Field(fi) => {
-                    let fields = self.expansion.object_fields.get(&current)?;
-                    let field = fields.get(fi.0)?;
-                    if let FieldValue::ObjectRef { id, .. } = field.value {
-                        current = id;
-                    } else {
-                        return None;
-                    }
-                }
-                PathSegment::CollectionEntry(cid, ei) => {
-                    let cc = self.expansion.collection_chunks.get(&cid.0)?;
-                    let entry = cc.find_entry(ei.0)?;
-                    if let FieldValue::ObjectRef { id, .. } = &entry.value {
-                        current = *id;
-                    } else {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
-        }
-        Some(current)
+    /// Indexes the [`CursorNodeInfo`] vector built alongside `flat_items` by the
+    /// single memoized walk: it rebuilds the memo only when stale (via
+    /// [`ensure_flat_cache`](Self::ensure_flat_cache)) and, when the memo is
+    /// warm, performs no walk — just a lookup of the current cursor's row.
+    /// Returns an owned clone because the info lives behind the cache `RefCell`;
+    /// [`CursorNodeInfo`] is small.
+    fn node_at_cursor(&self) -> Option<CursorNodeInfo> {
+        self.ensure_flat_cache();
+        let cache = self.flat_cache.borrow();
+        let cache = cache
+            .as_ref()
+            .expect("cache populated by ensure_flat_cache");
+        let idx = cache.cursors.iter().position(|c| c == self.nav.cursor())?;
+        cache.infos.get(idx).cloned()
     }
 
-    /// Given an `At(path)` cursor, resolves the object context:
-    /// `(frame_id, root_object_id, segments_after_var)` where segments_after_var
-    /// are all segments after the first two (Frame, Var).
-    fn resolve_at_path_context<'a>(
-        &self,
-        path: &'a NavigationPath,
-    ) -> Option<(u64, u64, &'a [PathSegment])> {
-        let segs = path.segments();
-        let frame_id = match segs.first()? {
-            PathSegment::Frame(fid) => fid.0,
-            _ => return None,
-        };
-        if segs.len() < 2 {
-            return None;
+    /// Extracts an expandable `ObjectRef` id from resolved node info, excluding
+    /// empty collections (`entry_count == Some(0)`). Shared by the field and
+    /// static-field ref-id selectors.
+    fn ref_id_of(info: &CursorNodeInfo) -> Option<u64> {
+        match (info.object_id, info.entry_count) {
+            (Some(_), Some(0)) => None,
+            (Some(id), _) => Some(id),
+            _ => None,
         }
-        let var_idx = match &segs[1] {
-            PathSegment::Var(vi) => vi.0,
-            _ => return None,
-        };
-        let root_id = self.var_object_id(frame_id, var_idx)?;
-        Some((frame_id, root_id, &segs[2..]))
     }
 
-    // === selected_* methods (derive from RenderCursor path) ===
+    /// Extracts `(collection_id, entry_count)` for a non-empty collection ref
+    /// from resolved node info. Shared by the field and static-field
+    /// collection-info selectors.
+    fn collection_info_of(info: &CursorNodeInfo) -> Option<(u64, u64)> {
+        match (info.object_id, info.entry_count) {
+            (Some(id), Some(ec)) if ec > 0 => Some((id, ec)),
+            _ => None,
+        }
+    }
+
+    // === selected_* methods (single node_at_cursor read, no re-walk) ===
 
     /// Returns the `object_id` if the cursor is on an `ObjectRef` var.
     pub fn selected_object_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        let segs = path.segments();
-        if segs.len() != 2 {
-            return None;
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Var => info.object_id,
+            _ => None,
         }
-        let (frame_id, root_id, _) = self.resolve_at_path_context(path)?;
-        let _ = frame_id;
-        Some(root_id)
     }
 
     /// Returns `Some(entry_count)` if the currently selected variable is a collection.
     pub fn selected_var_entry_count(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        let segs = path.segments();
-        if segs.len() != 2 {
-            return None;
-        }
-        let frame_id = match segs[0] {
-            PathSegment::Frame(fid) => fid.0,
-            _ => return None,
-        };
-        let var_idx = match segs[1] {
-            PathSegment::Var(vi) => vi.0,
-            _ => return None,
-        };
-        let vars = self.vars.get(&frame_id)?;
-        let var = vars.get(var_idx)?;
-        if let VariableValue::ObjectRef { entry_count, .. } = &var.value {
-            *entry_count
-        } else {
-            None
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Var => info.entry_count,
+            _ => None,
         }
     }
 
-    /// Returns the object_id if the cursor is on a loading/failed/empty pseudo-node.
+    /// Returns the object_id if the cursor is on a loading pseudo-node.
+    ///
+    /// A [`RenderCursor::LoadingNode`] row is emitted by the walk carrying the
+    /// loading object's id, so this is a single node read. (`FailedNode` is
+    /// never a walked row — a failed object emits no child rows — so it resolves
+    /// to `None` here, matching production reachability.)
     pub fn selected_loading_object_id(&self) -> Option<u64> {
-        let path = match self.nav.cursor() {
-            RenderCursor::LoadingNode(p) => p,
-            RenderCursor::FailedNode(p) => p,
-            _ => return None,
-        };
-        self.object_id_from_last_segment(path)
-    }
-
-    /// Resolves the object_id associated with the deepest object-reference segment.
-    fn object_id_from_last_segment(&self, path: &NavigationPath) -> Option<u64> {
-        let segs = path.segments();
-        let frame_id = match segs.first()? {
-            PathSegment::Frame(fid) => fid.0,
-            _ => return None,
-        };
-        if segs.len() < 2 {
-            return None;
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Loading => info.object_id,
+            _ => None,
         }
-        let var_idx = match &segs[1] {
-            PathSegment::Var(vi) => vi.0,
-            _ => return None,
-        };
-        let root_id = self.var_object_id(frame_id, var_idx)?;
-        if segs.len() == 2 {
-            return Some(root_id);
-        }
-        // Walk up to the parent of the last segment to find the owning object.
-        let parent_segs = &segs[2..segs.len().saturating_sub(1)];
-        self.resolve_field_chain(root_id, parent_segs)
     }
 
     /// Returns `(object_id, entry_count)` if cursor is on an `ObjectRef` field
     /// pointing to a collection.
+    ///
+    /// A navigable cyclic field (`CursorNodeKind::Cyclic`) carries the same
+    /// `object_id`/`entry_count` as a plain field, so both kinds resolve here.
     pub fn selected_field_collection_info(&self) -> Option<(u64, u64)> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        let segs = path.segments();
-        let last = segs.last()?;
-        let PathSegment::Field(fi) = last else {
-            return None;
-        };
-        let (_, root_id, depth_segs) = self.resolve_at_path_context(path)?;
-        let parent_segs = &depth_segs[..depth_segs.len().saturating_sub(1)];
-        let parent_id = self
-            .resolve_field_chain(root_id, parent_segs)
-            .unwrap_or(root_id);
-        let fields = self.expansion.object_fields.get(&parent_id)?;
-        let field = fields.get(fi.0)?;
-        if let FieldValue::ObjectRef {
-            id,
-            entry_count: Some(ec),
-            ..
-        } = field.value
-            && ec > 0
-        {
-            Some((id, ec))
-        } else {
-            None
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Field | CursorNodeKind::Cyclic => Self::collection_info_of(&info),
+            _ => None,
         }
     }
 
     /// Returns the `ObjectRef` id for the field under cursor if it is an
     /// expandable `ObjectRef` (excludes empty collections).
     pub fn selected_field_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        let segs = path.segments();
-        let last = segs.last()?;
-        let PathSegment::Field(fi) = last else {
-            return None;
-        };
-        let (_, root_id, depth_segs) = self.resolve_at_path_context(path)?;
-        let parent_segs = &depth_segs[..depth_segs.len().saturating_sub(1)];
-        let parent_id = self
-            .resolve_field_chain(root_id, parent_segs)
-            .unwrap_or(root_id);
-        let fields = self.expansion.object_fields.get(&parent_id)?;
-        let field = fields.get(fi.0)?;
-        match field.value {
-            FieldValue::ObjectRef {
-                entry_count: Some(0),
-                ..
-            } => None,
-            FieldValue::ObjectRef { id, .. } => Some(id),
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Field | CursorNodeKind::Cyclic => Self::ref_id_of(&info),
             _ => None,
         }
     }
 
     /// Returns `(object_id, entry_count)` when on a static field pointing to collection.
     pub fn selected_static_field_collection_info(&self) -> Option<(u64, u64)> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.static_field_value_info(path, |f| {
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(ec),
-                ..
-            } = f.value
-                && ec > 0
-            {
-                Some((id, ec))
-            } else {
-                None
-            }
-        })
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Static => Self::collection_info_of(&info),
+            _ => None,
+        }
     }
 
     /// Returns the `ObjectRef` id when cursor is on a static field
     /// pointing to an expandable object (excludes empty collections).
     pub fn selected_static_field_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.static_field_value_info(path, |f| match f.value {
-            FieldValue::ObjectRef {
-                entry_count: Some(0),
-                ..
-            } => None,
-            FieldValue::ObjectRef { id, .. } => Some(id),
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Static => Self::ref_id_of(&info),
             _ => None,
-        })
-    }
-
-    /// Resolves a static field value for an `At(path)` where the last seg is `StaticField`.
-    fn static_field_value_info<T>(
-        &self,
-        path: &NavigationPath,
-        extract: impl Fn(&FieldInfo) -> Option<T>,
-    ) -> Option<T> {
-        let segs = path.segments();
-        let last = segs.last()?;
-        let PathSegment::StaticField(si) = last else {
-            return None;
-        };
-        // Owner is the object at the parent path.
-        let (_, root_id, depth_segs) = self.resolve_at_path_context(path)?;
-        let parent_depth_segs = &depth_segs[..depth_segs.len().saturating_sub(1)];
-        let owner_id = self
-            .resolve_field_chain(root_id, parent_depth_segs)
-            .unwrap_or(root_id);
-        let static_fields = self.expansion.object_static_fields.get(&owner_id)?;
-        let field = static_fields.get(si.0)?;
-        extract(field)
-    }
-
-    /// Returns `(object_id, entry_count)` when on a static object sub-field.
-    pub fn selected_static_obj_field_collection_info(&self) -> Option<(u64, u64)> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.static_obj_field_info(path, |f| {
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(ec),
-                ..
-            } = f.value
-                && id != 0
-                && ec > 0
-            {
-                Some((id, ec))
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Returns the `ObjectRef` id when on a static object sub-field.
-    pub fn selected_static_obj_field_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.static_obj_field_info(path, |f| {
-            if let FieldValue::ObjectRef { id, .. } = f.value {
-                Some(id)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Resolves the field info for `At(path)` in the static object subtree.
-    ///
-    /// Path layout: `[Frame, Var, ...fields..., StaticField(si), ...obj_fields...]`
-    fn static_obj_field_info<T>(
-        &self,
-        path: &NavigationPath,
-        extract: impl Fn(&FieldInfo) -> Option<T>,
-    ) -> Option<T> {
-        let segs = path.segments();
-        // Find the StaticField segment and the last Field segment after it.
-        let static_pos = segs
-            .iter()
-            .rposition(|s| matches!(s, PathSegment::StaticField(_)))?;
-        let PathSegment::StaticField(si) = &segs[static_pos] else {
-            return None;
-        };
-
-        // Object that owns the static field is at segs[..static_pos].
-        let (_, root_id, depth_segs) = self.resolve_at_path_context(path)?;
-        let pre_static = if static_pos >= 2 {
-            &depth_segs[..static_pos - 2]
-        } else {
-            &[][..]
-        };
-        let static_owner_id = self
-            .resolve_field_chain(root_id, pre_static)
-            .unwrap_or(root_id);
-        let static_fields = self.expansion.object_static_fields.get(&static_owner_id)?;
-        let static_field = static_fields.get(si.0)?;
-        let FieldValue::ObjectRef {
-            id: static_root_id, ..
-        } = static_field.value
-        else {
-            return None;
-        };
-
-        // Remaining path after the static field index.
-        let obj_segs = &segs[static_pos + 1..];
-        if obj_segs.is_empty() {
-            return None;
         }
-        let parent_segs = &obj_segs[..obj_segs.len().saturating_sub(1)];
-        let parent_id = self
-            .resolve_field_chain(static_root_id, parent_segs)
-            .unwrap_or(static_root_id);
-        let last = obj_segs.last()?;
-        let PathSegment::Field(fi) = last else {
-            return None;
-        };
-        let fields = self.expansion.object_fields.get(&parent_id)?;
-        let field = fields.get(fi.0)?;
-        extract(field)
     }
 
     /// Returns `Some(entry_count)` if cursor is on a collection entry that is
     /// itself a collection.
     pub fn selected_collection_entry_count(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        let last = path.segments().last()?;
-        let PathSegment::CollectionEntry(cid, ei) = last else {
-            return None;
-        };
-        let cc = self.expansion.collection_chunks.get(&cid.0)?;
-        let entry = cc.find_entry(ei.0)?;
-        if let FieldValue::ObjectRef { entry_count, .. } = &entry.value {
-            *entry_count
-        } else {
-            None
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Entry => info.entry_count,
+            _ => None,
         }
     }
 
     /// Returns `(collection_id, chunk_offset, chunk_limit)` if cursor is on a chunk section.
+    ///
+    /// The chunk triple is precomputed on the `ChunkHeader` row (same
+    /// `compute_chunk_ranges` the walk uses), so this is a single node read.
     pub fn selected_chunk_info(&self) -> Option<(u64, usize, usize)> {
-        let RenderCursor::ChunkSection(path, offset) = self.nav.cursor() else {
-            return None;
-        };
-        let last = path.segments().last()?;
-        let PathSegment::CollectionEntry(cid, _) = last else {
-            return None;
-        };
-        let cc = self.expansion.collection_chunks.get(&cid.0)?;
-        let ranges = compute_chunk_ranges(cc.total_count);
-        let limit = ranges
-            .iter()
-            .find(|(o, _)| *o == offset.0)
-            .map(|(_, l)| *l)?;
-        Some((cid.0, offset.0, limit))
+        self.node_at_cursor()?.chunk
     }
 
     /// Returns the `ObjectRef` id when cursor is on a
     /// `CollectionEntry` with an expandable `ObjectRef`
     /// (excludes empty collections).
     pub fn selected_collection_entry_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        let last = path.segments().last()?;
-        let PathSegment::CollectionEntry(cid, ei) = last else {
-            return None;
-        };
-        let cc = self.expansion.collection_chunks.get(&cid.0)?;
-        let entry = cc.find_entry(ei.0)?;
-        match &entry.value {
-            FieldValue::ObjectRef {
-                entry_count: Some(0),
-                ..
-            } => None,
-            FieldValue::ObjectRef { id, .. } => Some(*id),
+        let info = self.node_at_cursor()?;
+        match info.kind {
+            CursorNodeKind::Entry => Self::ref_id_of(&info),
             _ => None,
         }
-    }
-
-    /// Returns `(object_id, entry_count)` when on a collection-entry object field
-    /// pointing to a collection.
-    pub fn selected_collection_entry_obj_field_collection_info(&self) -> Option<(u64, u64)> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.coll_entry_obj_field_info(path, |f| {
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(ec),
-                ..
-            } = f.value
-                && id != 0
-                && ec > 0
-            {
-                Some((id, ec))
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Returns the `ObjectRef` id when on a collection-entry object field.
-    pub fn selected_collection_entry_obj_field_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.coll_entry_obj_field_info(path, |f| {
-            if let FieldValue::ObjectRef { id, .. } = f.value {
-                // Detect cycle: field points to an ancestor object in this path.
-                if self.coll_entry_path_contains_object(path, id) {
-                    None
-                } else {
-                    Some(id)
-                }
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Returns true if `object_id` appears in any `CollectionEntry` or root Var
-    /// ancestor of `path`, indicating a cycle.
-    fn coll_entry_path_contains_object(&self, path: &NavigationPath, object_id: u64) -> bool {
-        let segs = path.segments();
-        // Check each CollectionEntry's entry object in the path.
-        for seg in segs.iter() {
-            if let PathSegment::CollectionEntry(cid, ei) = seg
-                && let Some(cc) = self.expansion.collection_chunks.get(&cid.0)
-                && let Some(entry) = cc.find_entry(ei.0)
-                && let FieldValue::ObjectRef { id: eid, .. } = entry.value
-                && eid == object_id
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Resolves field info for `At(path)` where the path goes through a
-    /// `CollectionEntry` and then `Field` segments.
-    ///
-    /// Path layout: `[Frame, Var, ...fields..., CollectionEntry(cid, ei), ...obj_fields...]`
-    fn coll_entry_obj_field_info<T>(
-        &self,
-        path: &NavigationPath,
-        extract: impl Fn(&FieldInfo) -> Option<T>,
-    ) -> Option<T> {
-        let segs = path.segments();
-        let entry_pos = segs
-            .iter()
-            .rposition(|s| matches!(s, PathSegment::CollectionEntry(_, _)))?;
-        let PathSegment::CollectionEntry(cid, ei) = &segs[entry_pos] else {
-            return None;
-        };
-        let cc = self.expansion.collection_chunks.get(&cid.0)?;
-        let entry = cc.find_entry(ei.0)?;
-        let FieldValue::ObjectRef { id: entry_root, .. } = &entry.value else {
-            return None;
-        };
-
-        let obj_segs = &segs[entry_pos + 1..];
-        if obj_segs.is_empty() {
-            return None;
-        }
-        let parent_segs = &obj_segs[..obj_segs.len().saturating_sub(1)];
-        let parent_id = self
-            .resolve_field_chain(*entry_root, parent_segs)
-            .unwrap_or(*entry_root);
-        let last = obj_segs.last()?;
-        let PathSegment::Field(fi) = last else {
-            return None;
-        };
-        let fields = self.expansion.object_fields.get(&parent_id)?;
-        let field = fields.get(fi.0)?;
-        extract(field)
-    }
-
-    /// Returns `(object_id, entry_count)` when on a collection-entry static field.
-    pub fn selected_collection_entry_static_field_collection_info(&self) -> Option<(u64, u64)> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.coll_entry_static_field_info(path, |f| {
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(ec),
-                ..
-            } = f.value
-                && id != 0
-                && ec > 0
-            {
-                Some((id, ec))
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Returns the `ObjectRef` id when on a collection-entry static field.
-    pub fn selected_collection_entry_static_field_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.coll_entry_static_field_info(path, |f| {
-            if let FieldValue::ObjectRef { id, .. } = f.value {
-                Some(id)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Resolves static field info for a path that goes through CollectionEntry + StaticField.
-    fn coll_entry_static_field_info<T>(
-        &self,
-        path: &NavigationPath,
-        extract: impl Fn(&FieldInfo) -> Option<T>,
-    ) -> Option<T> {
-        let segs = path.segments();
-        let static_pos = segs
-            .iter()
-            .rposition(|s| matches!(s, PathSegment::StaticField(_)))?;
-        let PathSegment::StaticField(si) = &segs[static_pos] else {
-            return None;
-        };
-
-        // Find the CollectionEntry that precedes the StaticField.
-        let entry_pos = segs[..static_pos]
-            .iter()
-            .rposition(|s| matches!(s, PathSegment::CollectionEntry(_, _)))?;
-        let PathSegment::CollectionEntry(cid, ei) = &segs[entry_pos] else {
-            return None;
-        };
-        let cc = self.expansion.collection_chunks.get(&cid.0)?;
-        let entry = cc.find_entry(ei.0)?;
-        let FieldValue::ObjectRef { id: entry_root, .. } = &entry.value else {
-            return None;
-        };
-
-        // Walk from entry_root through obj_segs (Field segs between entry and static).
-        let obj_segs = &segs[entry_pos + 1..static_pos];
-        let owner_id = self
-            .resolve_field_chain(*entry_root, obj_segs)
-            .unwrap_or(*entry_root);
-        let static_fields = self.expansion.object_static_fields.get(&owner_id)?;
-        let field = static_fields.get(si.0)?;
-        extract(field)
-    }
-
-    /// Returns `(object_id, entry_count)` when on a collection-entry static object sub-field.
-    pub fn selected_collection_entry_static_obj_field_collection_info(&self) -> Option<(u64, u64)> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.coll_entry_static_obj_field_info(path, |f| {
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(ec),
-                ..
-            } = f.value
-                && id != 0
-                && ec > 0
-            {
-                Some((id, ec))
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Returns the `ObjectRef` id when on a collection-entry static object sub-field.
-    pub fn selected_collection_entry_static_obj_field_ref_id(&self) -> Option<u64> {
-        let RenderCursor::At(path) = self.nav.cursor() else {
-            return None;
-        };
-        self.coll_entry_static_obj_field_info(path, |f| {
-            if let FieldValue::ObjectRef { id, .. } = f.value {
-                Some(id)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Resolves field info for a path through CollectionEntry + StaticField + Field.
-    fn coll_entry_static_obj_field_info<T>(
-        &self,
-        path: &NavigationPath,
-        extract: impl Fn(&FieldInfo) -> Option<T>,
-    ) -> Option<T> {
-        let segs = path.segments();
-        let static_pos = segs
-            .iter()
-            .rposition(|s| matches!(s, PathSegment::StaticField(_)))?;
-        let PathSegment::StaticField(si) = &segs[static_pos] else {
-            return None;
-        };
-
-        // Find CollectionEntry before StaticField.
-        let entry_pos = segs[..static_pos]
-            .iter()
-            .rposition(|s| matches!(s, PathSegment::CollectionEntry(_, _)))?;
-        let PathSegment::CollectionEntry(cid, ei) = &segs[entry_pos] else {
-            return None;
-        };
-        let cc = self.expansion.collection_chunks.get(&cid.0)?;
-        let entry = cc.find_entry(ei.0)?;
-        let FieldValue::ObjectRef { id: entry_root, .. } = &entry.value else {
-            return None;
-        };
-
-        let obj_segs = &segs[entry_pos + 1..static_pos];
-        let owner_id = self
-            .resolve_field_chain(*entry_root, obj_segs)
-            .unwrap_or(*entry_root);
-        let static_fields = self.expansion.object_static_fields.get(&owner_id)?;
-        let static_field = static_fields.get(si.0)?;
-        let FieldValue::ObjectRef {
-            id: static_root, ..
-        } = static_field.value
-        else {
-            return None;
-        };
-
-        let static_obj_segs = &segs[static_pos + 1..];
-        if static_obj_segs.is_empty() {
-            return None;
-        }
-        let parent_segs = &static_obj_segs[..static_obj_segs.len().saturating_sub(1)];
-        let parent_id = self
-            .resolve_field_chain(static_root, parent_segs)
-            .unwrap_or(static_root);
-        let last = static_obj_segs.last()?;
-        let PathSegment::Field(fi) = last else {
-            return None;
-        };
-        let fields = self.expansion.object_fields.get(&parent_id)?;
-        let field = fields.get(fi.0)?;
-        extract(field)
     }
 
     /// Returns the [`ChunkState`] for a specific chunk.
@@ -1001,6 +537,10 @@ impl StackState {
 
     /// Loads vars for `frame_id` into internal cache and toggles expand/collapse.
     pub fn toggle_expand(&mut self, frame_id: u64, vars: Vec<VariableInfo>) {
+        // Both branches mutate `expanded`/`vars`, which feed `flat_items` but
+        // live outside `ExpansionRegistry`; bump the frame epoch so the memo is
+        // invalidated even when the registry generation is unchanged.
+        self.frame_epoch += 1;
         if self.expanded.contains(&frame_id) {
             self.expanded.remove(&frame_id);
             // Recursively collapse any expanded objects in this frame's
@@ -1009,7 +549,7 @@ impl StackState {
                 let object_ids: Vec<u64> = cached_vars
                     .iter()
                     .filter_map(|v| {
-                        if let VariableValue::ObjectRef { id, .. } = v.value {
+                        if let FieldValue::ObjectRef { id, .. } = v.value {
                             Some(id)
                         } else {
                             None
@@ -1105,7 +645,7 @@ impl StackState {
         };
         let vars = self.vars.get(&fid.0)?;
         let var = vars.get(vidx.0)?;
-        let VariableValue::ObjectRef {
+        let FieldValue::ObjectRef {
             id, entry_count, ..
         } = var.value
         else {
@@ -1192,7 +732,7 @@ impl StackState {
         let anchor_len = anchor_segs.len();
         let flat = self.flat_items();
         let mut result = Vec::new();
-        for cursor in &flat {
+        for cursor in flat.iter() {
             let RenderCursor::At(path) = cursor else {
                 continue;
             };
@@ -1229,6 +769,8 @@ impl StackState {
 
     /// Re-expands a previously collapsed frame using cached vars.
     pub fn re_expand_frame(&mut self, frame_id: u64) {
+        // Mutates `expanded` (outside the registry); bump the frame epoch.
+        self.frame_epoch += 1;
         self.expanded.insert(frame_id);
         self.nav.sync(&self.flat_items());
     }
@@ -1472,471 +1014,108 @@ impl StackState {
         *self.nav.list_state_mut().offset_mut() = offset;
     }
 
-    // === flat_items() and emit_* ===
+    // === flat_items() ===
 
     /// Flattened ordered list of cursors matching the rendered list items.
-    pub(crate) fn flat_items(&self) -> Vec<RenderCursor> {
-        let mut out = Vec::new();
+    ///
+    /// Memoized behind `(expansion.generation(), frame_epoch)`: the underlying
+    /// [`walk_tree`] runs at most once per distinct state, so the 2–3 walks a
+    /// single event used to trigger collapse to one. The returned handle is a
+    /// shared `Rc` clone (refcount bump) of the cached list, not a per-row deep
+    /// clone of every `NavigationPath` (TUI-06).
+    pub(crate) fn flat_items(&self) -> Rc<[RenderCursor]> {
+        self.ensure_flat_cache();
+        Rc::clone(
+            &self
+                .flat_cache
+                .borrow()
+                .as_ref()
+                .expect("cache populated by ensure_flat_cache")
+                .cursors,
+        )
+    }
+
+    /// The per-row [`CursorNodeInfo`] vector, index-aligned with [`flat_items`].
+    ///
+    /// Shares the single memoized walk with [`flat_items`]; Task 5.2 indexes it
+    /// to resolve `selected_*` without re-walking. Test-only accessor.
+    #[cfg(test)]
+    pub(crate) fn flat_node_infos(&self) -> Vec<CursorNodeInfo> {
+        self.ensure_flat_cache();
+        self.flat_cache
+            .borrow()
+            .as_ref()
+            .expect("cache populated by ensure_flat_cache")
+            .infos
+            .clone()
+    }
+
+    /// The current memo key: the summed registry generation and the frame epoch.
+    fn flat_cache_key(&self) -> (u64, u64) {
+        (self.expansion.generation(), self.frame_epoch)
+    }
+
+    /// Recomputes the memoized flat list + node-info vector when the generation
+    /// key has changed since the last computation; otherwise a no-op.
+    fn ensure_flat_cache(&self) {
+        let key = self.flat_cache_key();
+        if self.flat_cache.borrow().as_ref().map(|c| c.key) == Some(key) {
+            return;
+        }
+        let (cursors, infos) = self.compute_flat();
+        #[cfg(test)]
+        self.walk_count.set(self.walk_count.get() + 1);
+        *self.flat_cache.borrow_mut() = Some(FlatCache {
+            key,
+            cursors: cursors.into(),
+            infos,
+        });
+    }
+
+    /// Runs the unified [`walk_tree`] over each expanded frame ONCE, mapping
+    /// every visited node to both a [`RenderCursor`] and an aligned
+    /// [`CursorNodeInfo`] via [`FlatCollector`]. Collapsed frames carry no
+    /// subtree, so the bare `Frame` row is emitted by visiting a collapsed frame
+    /// node directly.
+    fn compute_flat(&self) -> (Vec<RenderCursor>, Vec<CursorNodeInfo>) {
+        let data = TreeData {
+            object_fields: self.expansion.object_fields.as_map(),
+            object_static_fields: self.expansion.object_static_fields.as_map(),
+            collection_chunks: self.expansion.collection_chunks.as_map(),
+            object_errors: self.expansion.object_errors.as_map(),
+        };
+        let mut collector = FlatCollector::new();
         for frame in &self.frames {
-            let fid = FrameId(frame.frame_id);
-            let frame_path = NavigationPathBuilder::frame_only(fid);
-            out.push(RenderCursor::At(frame_path.clone()));
             if self.expanded.contains(&frame.frame_id) {
                 let empty = vec![];
                 let vars = self.vars.get(&frame.frame_id).unwrap_or(&empty);
-                if vars.is_empty() {
-                    let var_path = NavigationPathBuilder::new(fid, VarIdx(0)).build();
-                    out.push(RenderCursor::At(var_path));
-                } else {
-                    for (vi, var) in vars.iter().enumerate() {
-                        let var_path = NavigationPathBuilder::new(fid, VarIdx(vi)).build();
-                        out.push(RenderCursor::At(var_path.clone()));
-                        if let VariableValue::ObjectRef {
-                            id: object_id,
-                            entry_count,
-                            ..
-                        } = &var.value
-                        {
-                            if entry_count.is_some() {
-                                // Gate on expansion_phases AND collection_chunks.
-                                let phase = self
-                                    .expansion
-                                    .expansion_phases
-                                    .get(&var_path)
-                                    .cloned()
-                                    .unwrap_or(ExpansionPhase::Collapsed);
-                                if phase == ExpansionPhase::Expanded
-                                    && let Some(cc) =
-                                        self.expansion.collection_chunks.get(object_id)
-                                {
-                                    let mut vis = HashSet::new();
-                                    self.emit_collection_children_inner(
-                                        &var_path,
-                                        CollectionId(*object_id),
-                                        cc,
-                                        &mut out,
-                                        &mut vis,
-                                    );
-                                }
-                                continue;
-                            }
-                            let mut visited = HashSet::new();
-                            self.emit_object_children(*object_id, var_path, &mut visited, &mut out);
-                        }
-                    }
-                }
+                let mode = WalkMode::Live {
+                    expansion_phases: self.expansion.expansion_phases.as_map(),
+                    static_section_expanded: self.expansion.static_section_expanded.as_set(),
+                };
+                let root = TreeRoot::Frame {
+                    vars,
+                    frame_id: frame.frame_id,
+                };
+                walk_tree(root, &data, mode, &mut collector);
+            } else {
+                collector.visit(&collapsed_frame_node(frame.frame_id));
             }
         }
-        if out.is_empty() {
-            out.push(RenderCursor::NoFrames);
+        let (mut cursors, mut infos) = collector.into_parts();
+        if cursors.is_empty() {
+            cursors.push(RenderCursor::NoFrames);
+            infos.push(CursorNodeInfo::no_frames());
         }
-        out
+        (cursors, infos)
     }
 
-    /// Emits cursor nodes for the children of `object_id`.
-    fn emit_object_children(
-        &self,
-        object_id: u64,
-        parent_path: NavigationPath,
-        visited: &mut HashSet<u64>,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        if parent_path.segments().len() >= 18 {
-            return;
-        }
-        match self.expansion_state_for_path(&parent_path) {
-            ExpansionPhase::Collapsed => {}
-            ExpansionPhase::Loading => {
-                out.push(RenderCursor::LoadingNode(parent_path));
-            }
-            ExpansionPhase::Expanded => {
-                visited.insert(object_id);
-                let fields = self.expansion.object_fields.get(&object_id);
-                let field_count = fields.map(|f| f.len()).unwrap_or(0);
-                if field_count == 0 {
-                    // Object is Expanded but has no fields —
-                    // skip emitting any child cursor.  The
-                    // renderer shows "(no fields)" inline.
-                } else {
-                    let field_list = fields.unwrap();
-                    for (idx, field) in field_list.iter().enumerate() {
-                        let child_path = NavigationPathBuilder::extend(parent_path.clone())
-                            .field(FieldIdx(idx))
-                            .build();
-                        if let FieldValue::ObjectRef { id, .. } = field.value
-                            && visited.contains(&id)
-                        {
-                            out.push(RenderCursor::CyclicNode(child_path));
-                            continue;
-                        }
-                        out.push(RenderCursor::At(child_path.clone()));
-                        if let FieldValue::ObjectRef {
-                            id,
-                            entry_count: Some(_),
-                            ..
-                        } = field.value
-                        {
-                            self.emit_collection_children(&child_path, CollectionId(id), out);
-                            continue;
-                        }
-                        if let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.emit_object_children(id, child_path, visited, out);
-                        }
-                    }
-                }
-                self.emit_static_rows(&parent_path, object_id, out);
-                visited.remove(&object_id);
-            }
-            ExpansionPhase::Failed => {}
-        }
-    }
-
-    fn emit_static_rows(
-        &self,
-        parent_path: &NavigationPath,
-        object_id: u64,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        let Some(static_fields) = self.expansion.object_static_fields.get(&object_id) else {
-            return;
-        };
-        if static_fields.is_empty() {
-            return;
-        }
-        out.push(RenderCursor::SectionHeader(parent_path.clone()));
-        if !self.expansion.is_static_section_expanded(parent_path) {
-            return;
-        }
-        let shown = static_fields.len().min(STATIC_FIELDS_RENDER_LIMIT);
-        for (si, field) in static_fields.iter().take(shown).enumerate() {
-            let static_path = NavigationPathBuilder::extend(parent_path.clone())
-                .static_field(StaticFieldIdx(si))
-                .build();
-            out.push(RenderCursor::At(static_path.clone()));
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(_),
-                ..
-            } = field.value
-            {
-                self.emit_collection_children(&static_path, CollectionId(id), out);
-                continue;
-            }
-            if let FieldValue::ObjectRef { id, .. } = field.value {
-                let mut visited = HashSet::new();
-                self.emit_static_object_children(&static_path, id, &mut visited, out);
-            }
-        }
-        if static_fields.len() > STATIC_FIELDS_RENDER_LIMIT {
-            out.push(RenderCursor::OverflowRow(parent_path.clone()));
-        }
-    }
-
-    fn emit_static_object_children(
-        &self,
-        static_field_path: &NavigationPath,
-        obj_id: u64,
-        visited: &mut HashSet<u64>,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        if static_field_path.segments().len() >= 18 {
-            return;
-        }
-        match self.expansion_state_for_path(static_field_path) {
-            ExpansionPhase::Collapsed => {}
-            ExpansionPhase::Loading => {
-                out.push(RenderCursor::LoadingNode(static_field_path.clone()));
-            }
-            ExpansionPhase::Failed => {}
-            ExpansionPhase::Expanded => match self.expansion.object_fields.get(&obj_id) {
-                None => {
-                    out.push(RenderCursor::LoadingNode(static_field_path.clone()));
-                }
-                Some(field_list) if field_list.is_empty() => {}
-                Some(field_list) => {
-                    visited.insert(obj_id);
-                    for (idx, field) in field_list.iter().enumerate() {
-                        let child_path = NavigationPathBuilder::extend(static_field_path.clone())
-                            .field(FieldIdx(idx))
-                            .build();
-                        if let FieldValue::ObjectRef { id, .. } = field.value
-                            && visited.contains(&id)
-                        {
-                            out.push(RenderCursor::CyclicNode(child_path));
-                            continue;
-                        }
-                        out.push(RenderCursor::At(child_path.clone()));
-                        if let FieldValue::ObjectRef {
-                            id,
-                            entry_count: Some(_),
-                            ..
-                        } = field.value
-                        {
-                            self.emit_collection_children(&child_path, CollectionId(id), out);
-                            continue;
-                        }
-                        if let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.emit_static_object_children(&child_path, id, visited, out);
-                        }
-                    }
-                    visited.remove(&obj_id);
-                }
-            },
-        }
-    }
-
-    /// Emits cursors for collection entries and chunk sections.
-    ///
-    /// Gates on `expansion_phases` for `parent_path` AND `collection_chunks`.
-    ///
-    /// `parent_path` is the row that owns the collection (a Var or Field row).
-    /// Only emits if `expansion_phases[parent_path] == Expanded` AND chunks are loaded.
-    fn emit_collection_children(
-        &self,
-        parent_path: &NavigationPath,
-        collection_id: CollectionId,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        let phase = self
-            .expansion
-            .expansion_phases
-            .get(parent_path)
-            .cloned()
-            .unwrap_or(ExpansionPhase::Collapsed);
-        if phase != ExpansionPhase::Expanded {
-            return;
-        }
-        let Some(cc) = self.expansion.collection_chunks.get(&collection_id.0) else {
-            return;
-        };
-        let mut vis = HashSet::new();
-        self.emit_collection_children_inner(parent_path, collection_id, cc, out, &mut vis);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_collection_children_inner(
-        &self,
-        parent_path: &NavigationPath,
-        collection_id: CollectionId,
-        cc: &CollectionChunks,
-        out: &mut Vec<RenderCursor>,
-        visited_collections: &mut HashSet<u64>,
-    ) {
-        if !visited_collections.insert(collection_id.0) {
-            return;
-        }
-        if let Some(page) = &cc.eager_page {
-            for entry in &page.entries {
-                self.emit_collection_entry_cursor(parent_path, collection_id, entry, out);
-            }
-        }
-        let ranges = compute_chunk_ranges(cc.total_count);
-        for (offset, _) in &ranges {
-            let chunk_path = NavigationPathBuilder::extend(parent_path.clone())
-                .collection_entry(collection_id, EntryIdx(*offset))
-                .build();
-            out.push(RenderCursor::ChunkSection(chunk_path, ChunkOffset(*offset)));
-            if let Some(ChunkState::Loaded(page)) = cc.chunk_pages.get(offset) {
-                for entry in &page.entries {
-                    self.emit_collection_entry_cursor(parent_path, collection_id, entry, out);
-                }
-            }
-        }
-        visited_collections.remove(&collection_id.0);
-    }
-
-    fn emit_collection_entry_cursor(
-        &self,
-        parent_path: &NavigationPath,
-        collection_id: CollectionId,
-        entry: &hprof_engine::EntryInfo,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        let entry_path = NavigationPathBuilder::extend(parent_path.clone())
-            .collection_entry(collection_id, EntryIdx(entry.index))
-            .build();
-        out.push(RenderCursor::At(entry_path.clone()));
-
-        if let FieldValue::ObjectRef {
-            id,
-            entry_count: Some(_),
-            ..
-        } = &entry.value
-            && *id != collection_id.0
-        {
-            self.emit_collection_children(&entry_path, CollectionId(*id), out);
-            return;
-        }
-
-        if let FieldValue::ObjectRef { id, .. } = &entry.value {
-            let mut visited = HashSet::new();
-            self.emit_collection_entry_obj_children(&entry_path, *id, &mut visited, out);
-        }
-    }
-
-    fn emit_collection_entry_obj_children(
-        &self,
-        entry_path: &NavigationPath,
-        obj_id: u64,
-        visited: &mut HashSet<u64>,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        if entry_path.segments().len() >= 18 {
-            return;
-        }
-        match self.expansion_state_for_path(entry_path) {
-            ExpansionPhase::Collapsed => {}
-            ExpansionPhase::Loading => {
-                out.push(RenderCursor::LoadingNode(entry_path.clone()));
-            }
-            ExpansionPhase::Failed => {}
-            ExpansionPhase::Expanded => {
-                match self.expansion.object_fields.get(&obj_id) {
-                    None => {
-                        out.push(RenderCursor::LoadingNode(entry_path.clone()));
-                    }
-                    Some(field_list) if field_list.is_empty() => {}
-                    Some(field_list) => {
-                        visited.insert(obj_id);
-                        for (idx, field) in field_list.iter().enumerate() {
-                            let child_path = NavigationPathBuilder::extend(entry_path.clone())
-                                .field(FieldIdx(idx))
-                                .build();
-                            // Cyclic refs emitted as At (non-recursive)
-                            // so they remain navigable; cycle detection
-                            // is in the accessor.
-                            let is_cyclic = matches!(
-                                field.value,
-                                FieldValue::ObjectRef { id, .. }
-                                if visited.contains(&id)
-                            );
-                            out.push(RenderCursor::At(child_path.clone()));
-                            if is_cyclic {
-                                continue;
-                            }
-                            if let FieldValue::ObjectRef {
-                                id,
-                                entry_count: Some(_),
-                                ..
-                            } = field.value
-                            {
-                                self.emit_collection_children(&child_path, CollectionId(id), out);
-                                continue;
-                            }
-                            if let FieldValue::ObjectRef { id, .. } = field.value {
-                                self.emit_collection_entry_obj_children(
-                                    &child_path,
-                                    id,
-                                    visited,
-                                    out,
-                                );
-                            }
-                        }
-                        visited.remove(&obj_id);
-                    }
-                }
-                self.emit_collection_entry_static_rows(entry_path, obj_id, out);
-            }
-        }
-    }
-
-    fn emit_collection_entry_static_rows(
-        &self,
-        entry_path: &NavigationPath,
-        object_id: u64,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        let Some(static_fields) = self.expansion.object_static_fields.get(&object_id) else {
-            return;
-        };
-        if static_fields.is_empty() {
-            return;
-        }
-        out.push(RenderCursor::SectionHeader(entry_path.clone()));
-        if !self.expansion.is_static_section_expanded(entry_path) {
-            return;
-        }
-        let shown = static_fields.len().min(STATIC_FIELDS_RENDER_LIMIT);
-        for (si, field) in static_fields.iter().take(shown).enumerate() {
-            let static_path = NavigationPathBuilder::extend(entry_path.clone())
-                .static_field(StaticFieldIdx(si))
-                .build();
-            out.push(RenderCursor::At(static_path.clone()));
-            if let FieldValue::ObjectRef {
-                id,
-                entry_count: Some(_),
-                ..
-            } = field.value
-            {
-                self.emit_collection_children(&static_path, CollectionId(id), out);
-                continue;
-            }
-            if let FieldValue::ObjectRef { id, .. } = field.value {
-                let mut visited = HashSet::new();
-                self.emit_coll_entry_static_object_children(&static_path, id, &mut visited, out);
-            }
-        }
-        if static_fields.len() > STATIC_FIELDS_RENDER_LIMIT {
-            out.push(RenderCursor::OverflowRow(entry_path.clone()));
-        }
-    }
-
-    fn emit_coll_entry_static_object_children(
-        &self,
-        static_path: &NavigationPath,
-        obj_id: u64,
-        visited: &mut HashSet<u64>,
-        out: &mut Vec<RenderCursor>,
-    ) {
-        if static_path.segments().len() >= 18 {
-            return;
-        }
-        match self.expansion_state_for_path(static_path) {
-            ExpansionPhase::Collapsed => {}
-            ExpansionPhase::Loading => {
-                out.push(RenderCursor::LoadingNode(static_path.clone()));
-            }
-            ExpansionPhase::Failed => {}
-            ExpansionPhase::Expanded => match self.expansion.object_fields.get(&obj_id) {
-                None => {
-                    out.push(RenderCursor::LoadingNode(static_path.clone()));
-                }
-                Some(field_list) if field_list.is_empty() => {}
-                Some(field_list) => {
-                    visited.insert(obj_id);
-                    for (idx, field) in field_list.iter().enumerate() {
-                        let child_path = NavigationPathBuilder::extend(static_path.clone())
-                            .field(FieldIdx(idx))
-                            .build();
-                        if let FieldValue::ObjectRef { id, .. } = field.value
-                            && visited.contains(&id)
-                        {
-                            out.push(RenderCursor::CyclicNode(child_path));
-                            continue;
-                        }
-                        out.push(RenderCursor::At(child_path.clone()));
-                        if let FieldValue::ObjectRef {
-                            id,
-                            entry_count: Some(_),
-                            ..
-                        } = field.value
-                        {
-                            self.emit_collection_children(&child_path, CollectionId(id), out);
-                            continue;
-                        }
-                        if let FieldValue::ObjectRef { id, .. } = field.value {
-                            self.emit_coll_entry_static_object_children(
-                                &child_path,
-                                id,
-                                visited,
-                                out,
-                            );
-                        }
-                    }
-                    visited.remove(&obj_id);
-                }
-            },
-        }
+    /// Number of real flat-list recomputations (cache misses). Test-only oracle
+    /// for the memoization: two `flat_items` calls with no intervening mutation
+    /// must increment it by exactly one.
+    #[cfg(test)]
+    pub(crate) fn debug_walk_count(&self) -> u64 {
+        self.walk_count.get()
     }
 
     // === Rendering ===
@@ -1946,8 +1125,38 @@ impl StackState {
         self.build_items_with_object_ids(false)
     }
 
-    /// Builds list items with optional object ID display.
+    /// Builds list items with optional object ID display. Memoized: the walk
+    /// runs at most once per `(tree state, show_object_ids)`.
     pub fn build_items_with_object_ids(&self, show_object_ids: bool) -> Vec<ListItem<'static>> {
+        let key = (
+            self.expansion.generation(),
+            self.frame_epoch,
+            show_object_ids,
+        );
+        if self.items_cache.borrow().as_ref().map(|c| c.key) != Some(key) {
+            let items = self.compute_items(show_object_ids);
+            #[cfg(test)]
+            self.build_count.set(self.build_count.get() + 1);
+            *self.items_cache.borrow_mut() = Some(ItemsCache { key, items });
+        }
+        self.items_cache
+            .borrow()
+            .as_ref()
+            .expect("cache populated above")
+            .items
+            .clone()
+    }
+
+    /// Number of real `build_items` recomputations (cache misses). Test-only
+    /// oracle for the memoization.
+    #[cfg(test)]
+    pub(crate) fn debug_build_count(&self) -> u64 {
+        self.build_count.get()
+    }
+
+    /// Walks the frame/variable tree and renders it into list items. The
+    /// actual (uncached) work behind [`build_items_with_object_ids`].
+    fn compute_items(&self, show_object_ids: bool) -> Vec<ListItem<'static>> {
         use super::super::tree_render::{RenderOptions, TreeRoot, render_variable_tree};
         let mut items = Vec::new();
         for frame in &self.frames {
@@ -1966,36 +1175,174 @@ impl StackState {
             if is_expanded {
                 let empty = vec![];
                 let vars = self.vars.get(&frame.frame_id).unwrap_or(&empty);
-                let derived_phases = self.expansion.derive_object_phases();
                 let tree_items = render_variable_tree(
                     TreeRoot::Frame {
                         vars,
                         frame_id: frame.frame_id,
                     },
-                    &self.expansion.object_fields,
-                    &self.expansion.object_static_fields,
-                    &self.expansion.collection_chunks,
-                    &derived_phases,
-                    &self.expansion.object_errors,
+                    self.expansion.object_fields.as_map(),
+                    self.expansion.object_static_fields.as_map(),
+                    self.expansion.collection_chunks.as_map(),
+                    self.expansion.object_errors.as_map(),
                     RenderOptions {
                         show_object_ids,
                         snapshot_mode: false,
                         show_hidden: false,
                     },
                     None,
-                    Some(&self.expansion.expansion_phases),
+                    Some(self.expansion.expansion_phases.as_map()),
                     None,
-                    Some(&self.expansion.static_section_expanded),
+                    Some(self.expansion.static_section_expanded.as_set()),
                 );
                 items.extend(tree_items);
             }
         }
         if items.is_empty() {
             items.push(ListItem::new(Line::from(Span::styled(
-                "(no frames)",
+                messages::NO_FRAMES,
                 THEME.null_value,
             ))));
         }
         items
+    }
+}
+
+/// The bare `Frame` node emitted for a collapsed frame, which carries no
+/// subtree. Mapped by [`CursorCollector`] to `RenderCursor::At(frame_path)`.
+fn collapsed_frame_node<'a>(frame_id: u64) -> TreeNode<'a> {
+    TreeNode {
+        path: NavigationPathBuilder::frame_only(FrameId(frame_id)),
+        depth: 1,
+        kind: NodeKind::Frame {
+            frame_id,
+            expanded: false,
+        },
+        phase: ExpansionPhase::Collapsed,
+        object_id: None,
+        hidden: false,
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use super::*;
+    use crate::views::stack_view::VarIdx;
+    use hprof_api::{FrameInfo, LineNumber, VariableInfo};
+
+    fn a_frame(frame_id: u64) -> FrameInfo {
+        FrameInfo {
+            frame_id,
+            method_name: format!("m{frame_id}"),
+            class_name: format!("C{frame_id}"),
+            source_file: format!("C{frame_id}.java"),
+            line: LineNumber::Line(1),
+            has_variables: true,
+        }
+    }
+
+    fn an_object_var(index: usize, object_id: u64) -> VariableInfo {
+        VariableInfo {
+            index,
+            value: FieldValue::ObjectRef {
+                id: object_id,
+                class_name: "Object".to_string(),
+                entry_count: None,
+                inline_value: None,
+            },
+        }
+    }
+
+    /// An expanded frame with one object-ref var — a non-trivial walk.
+    fn expanded_state() -> StackState {
+        let mut state = StackState::new(vec![a_frame(1)]);
+        state.toggle_expand(1, vec![an_object_var(0, 100)]);
+        state
+    }
+
+    #[test]
+    fn flat_items_walks_once_without_mutation() {
+        let mut state = expanded_state();
+        // Invalidate the cache warmed during setup so the pair below starts
+        // cold; the first call must walk, the second must hit the memo.
+        state.set_expansion_loading(&NavigationPathBuilder::new(FrameId(1), VarIdx(0)).build());
+        let n0 = state.debug_walk_count();
+        let _ = state.flat_items();
+        let _ = state.flat_items();
+        assert_eq!(
+            state.debug_walk_count() - n0,
+            1,
+            "memoized: exactly one walk across two mutation-free calls"
+        );
+    }
+
+    #[test]
+    fn cursor_move_does_not_rewalk() {
+        let mut state = expanded_state();
+        let _ = state.flat_items();
+        let after_first = state.debug_walk_count();
+        state.move_down();
+        state.move_up();
+        let _ = state.flat_items();
+        assert_eq!(
+            state.debug_walk_count(),
+            after_first,
+            "cursor-only moves must not bump the generation nor rewalk"
+        );
+    }
+
+    #[test]
+    fn registry_mutation_invalidates_memo() {
+        let mut state = expanded_state();
+        let _ = state.flat_items();
+        let before = state.debug_walk_count();
+        state.set_expansion_done_at_path(
+            &NavigationPathBuilder::new(FrameId(1), VarIdx(0)).build(),
+            100,
+            Vec::new(),
+        );
+        let _ = state.flat_items();
+        assert!(
+            state.debug_walk_count() > before,
+            "a registry mutation must invalidate the memo (fresh walk)"
+        );
+    }
+
+    #[test]
+    fn node_infos_align_with_flat_items() {
+        let state = expanded_state();
+        let cursors = state.flat_items();
+        let infos = state.flat_node_infos();
+        assert_eq!(
+            cursors.len(),
+            infos.len(),
+            "flat_items and node infos must be index-aligned (same length)"
+        );
+        assert!(!infos.is_empty());
+    }
+
+    #[test]
+    fn node_at_cursor_does_not_walk_when_memo_warm() {
+        let state = expanded_state();
+        // Warm the memo, then confirm two node reads add no walks.
+        let _ = state.flat_items();
+        let before = state.debug_walk_count();
+        let _ = state.node_at_cursor();
+        let _ = state.node_at_cursor();
+        assert_eq!(
+            state.debug_walk_count(),
+            before,
+            "node_at_cursor must index the warm memo without re-walking"
+        );
+    }
+
+    #[test]
+    fn node_at_cursor_indexes_the_current_row() {
+        let mut state = expanded_state();
+        let frame = state.node_at_cursor().expect("frame row");
+        assert_eq!(frame.kind, CursorNodeKind::Frame);
+        state.move_down();
+        let var = state.node_at_cursor().expect("var row");
+        assert_eq!(var.kind, CursorNodeKind::Var);
+        assert_eq!(var.object_id, Some(100));
     }
 }

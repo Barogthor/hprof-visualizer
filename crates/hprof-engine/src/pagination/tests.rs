@@ -1,6 +1,6 @@
 //! Tests for pagination dispatch and extractors.
 use super::*;
-use crate::engine::FieldValue;
+use hprof_api::FieldValue;
 use hprof_parser::{HprofFile, HprofTestBuilder};
 use std::io::Write;
 
@@ -70,6 +70,241 @@ fn build_linked_list_fixture() -> Vec<u8> {
         .add_instance(0x200, 0, 2000, &n1_data)
         .add_instance(0x300, 0, 2000, &n2_data)
         .build()
+}
+
+/// Builds a LinkedList hprof fixture whose `size` field declares `declared`
+/// entries while the real `first` → `next` chain holds `node_count` nodes.
+///
+/// Classes: LinkedList(id=1000), Node(id=2000). Instance 0x100 is the list;
+/// node `i` lives at `0x200 + i * 0x100` and carries `item = 0x10 + i`.
+fn build_linked_list_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> {
+    let id_size: u32 = 8;
+    let (str_size, str_first, str_last) = (10u64, 11u64, 12u64);
+    let (str_item, str_next, str_prev) = (13u64, 14u64, 15u64);
+    let (str_cn, str_node_cn) = (16u64, 17u64);
+    let node_id = |i: usize| 0x200u64 + (i as u64) * 0x100;
+
+    let head = if node_count == 0 { 0 } else { node_id(0) };
+    let tail = if node_count == 0 {
+        0
+    } else {
+        node_id(node_count - 1)
+    };
+    let mut ll_data = Vec::new();
+    ll_data.extend_from_slice(&declared.to_be_bytes());
+    ll_data.extend_from_slice(&head.to_be_bytes());
+    ll_data.extend_from_slice(&tail.to_be_bytes());
+
+    let mut builder = HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+        .add_string(str_size, "size")
+        .add_string(str_first, "first")
+        .add_string(str_last, "last")
+        .add_string(str_item, "item")
+        .add_string(str_next, "next")
+        .add_string(str_prev, "prev")
+        .add_string(str_cn, "java/util/LinkedList")
+        .add_string(str_node_cn, "java/util/LinkedList$Node")
+        .add_class(1, 1000, 0, str_cn)
+        .add_class(2, 2000, 0, str_node_cn)
+        .add_class_dump(
+            1000,
+            0,
+            4 + id_size * 2,
+            &[(str_size, 10), (str_first, 2), (str_last, 2)],
+        )
+        .add_class_dump(
+            2000,
+            0,
+            id_size * 3,
+            &[(str_item, 2), (str_next, 2), (str_prev, 2)],
+        )
+        .add_instance(0x100, 0, 1000, &ll_data);
+
+    for i in 0..node_count {
+        let next = if i + 1 < node_count {
+            node_id(i + 1)
+        } else {
+            0
+        };
+        let prev = if i == 0 { 0 } else { node_id(i - 1) };
+        let mut n_data = Vec::new();
+        n_data.extend_from_slice(&(0x10u64 + i as u64).to_be_bytes());
+        n_data.extend_from_slice(&next.to_be_bytes());
+        n_data.extend_from_slice(&prev.to_be_bytes());
+        builder = builder.add_instance(node_id(i), 0, 2000, &n_data);
+    }
+    builder.build()
+}
+
+/// Builds a HashMap hprof fixture declaring `declared` entries while its table
+/// holds `node_count` single-node buckets.
+///
+/// Classes: HashMap(id=3000), Node(id=4000). Instance 0x100 is the map, its
+/// `table` is the Object[] 0x900; bucket `i` lives at `0x400 + i * 0x100`.
+fn build_hash_map_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> {
+    build_hash_map_fixture_sized_named(declared, node_count, "java/util/HashMap")
+}
+
+/// Like [`build_hash_map_fixture_sized`], but the map's class name is
+/// configurable — used to test dispatch against homonymous non-JDK classes.
+fn build_hash_map_fixture_sized_named(
+    declared: i32,
+    node_count: usize,
+    class_name: &str,
+) -> Vec<u8> {
+    let id_size: u32 = 8;
+    let (str_size, str_table) = (20u64, 21u64);
+    let (str_key, str_value, str_next) = (22u64, 23u64, 24u64);
+    let (str_cn, str_node_cn) = (25u64, 26u64);
+    let node_id = |i: usize| 0x400u64 + (i as u64) * 0x100;
+
+    let mut map_data = Vec::new();
+    map_data.extend_from_slice(&declared.to_be_bytes());
+    map_data.extend_from_slice(&0x900u64.to_be_bytes());
+
+    let table: Vec<u64> = (0..node_count).map(node_id).collect();
+    let node_cn = format!("{class_name}$Node");
+
+    let mut builder = HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+        .add_string(str_size, "size")
+        .add_string(str_table, "table")
+        .add_string(str_key, "key")
+        .add_string(str_value, "value")
+        .add_string(str_next, "next")
+        .add_string(str_cn, class_name)
+        .add_string(str_node_cn, &node_cn)
+        .add_class(1, 3000, 0, str_cn)
+        .add_class(2, 4000, 0, str_node_cn)
+        .add_class_dump(3000, 0, 4 + id_size, &[(str_size, 10), (str_table, 2)])
+        .add_class_dump(
+            4000,
+            0,
+            id_size * 3,
+            &[(str_key, 2), (str_value, 2), (str_next, 2)],
+        )
+        .add_instance(0x100, 0, 3000, &map_data)
+        .add_object_array(0x900, 0, 100, &table);
+
+    for i in 0..node_count {
+        let mut n_data = Vec::new();
+        n_data.extend_from_slice(&(0x10u64 + i as u64).to_be_bytes());
+        n_data.extend_from_slice(&(0x50u64 + i as u64).to_be_bytes());
+        n_data.extend_from_slice(&0u64.to_be_bytes());
+        builder = builder.add_instance(node_id(i), 0, 4000, &n_data);
+    }
+    builder.build()
+}
+
+/// Builds a HashMap whose single bucket chains two real nodes A → B, with B's
+/// `next` set to `tail_next`. `declared` is the map's `size` field.
+///
+/// Point `tail_next` at a dangling id (no such instance) to model a bucket
+/// truncated by an unreadable node, or at node A's id (`0x400`) to model a
+/// cyclic bucket. Classes: HashMap(id=3000), Node(id=4000); the `table` is the
+/// Object[] `0x900` with the single bucket head `0x400`.
+fn build_hash_map_two_node_bucket(declared: i32, tail_next: u64) -> Vec<u8> {
+    let id_size: u32 = 8;
+    let (str_size, str_table) = (20u64, 21u64);
+    let (str_key, str_value, str_next) = (22u64, 23u64, 24u64);
+    let (str_cn, str_node_cn) = (25u64, 26u64);
+    let (node_a, node_b) = (0x400u64, 0x500u64);
+
+    let mut map_data = Vec::new();
+    map_data.extend_from_slice(&declared.to_be_bytes());
+    map_data.extend_from_slice(&0x900u64.to_be_bytes());
+
+    let table: Vec<u64> = vec![node_a];
+
+    let mut a_data = Vec::new();
+    a_data.extend_from_slice(&0x10u64.to_be_bytes());
+    a_data.extend_from_slice(&0x50u64.to_be_bytes());
+    a_data.extend_from_slice(&node_b.to_be_bytes());
+
+    let mut b_data = Vec::new();
+    b_data.extend_from_slice(&0x11u64.to_be_bytes());
+    b_data.extend_from_slice(&0x51u64.to_be_bytes());
+    b_data.extend_from_slice(&tail_next.to_be_bytes());
+
+    HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+        .add_string(str_size, "size")
+        .add_string(str_table, "table")
+        .add_string(str_key, "key")
+        .add_string(str_value, "value")
+        .add_string(str_next, "next")
+        .add_string(str_cn, "java/util/HashMap")
+        .add_string(str_node_cn, "java/util/HashMap$Node")
+        .add_class(1, 3000, 0, str_cn)
+        .add_class(2, 4000, 0, str_node_cn)
+        .add_class_dump(3000, 0, 4 + id_size, &[(str_size, 10), (str_table, 2)])
+        .add_class_dump(
+            4000,
+            0,
+            id_size * 3,
+            &[(str_key, 2), (str_value, 2), (str_next, 2)],
+        )
+        .add_instance(0x100, 0, 3000, &map_data)
+        .add_object_array(0x900, 0, 100, &table)
+        .add_instance(node_a, 0, 4000, &a_data)
+        .add_instance(node_b, 0, 4000, &b_data)
+        .build()
+}
+
+/// Builds a HashSet hprof fixture backed by a HashMap whose `size` declares
+/// `declared` entries while its table holds only `node_count` single-node
+/// buckets.
+///
+/// Classes: HashSet(id=2500), HashMap(id=3000), Node(id=4000). Instance 0x100 is
+/// the set (`map` = 0x300); the backing map's table is the Object[] 0x900 and
+/// bucket `i` lives at `0x400 + i * 0x100`.
+fn build_hash_set_fixture_sized(declared: i32, node_count: usize) -> Vec<u8> {
+    let id_size: u32 = 8;
+    let (str_map, str_size, str_table) = (19u64, 20u64, 21u64);
+    let (str_key, str_value, str_next) = (22u64, 23u64, 24u64);
+    let (str_set_cn, str_cn, str_node_cn) = (27u64, 25u64, 26u64);
+    let node_id = |i: usize| 0x400u64 + (i as u64) * 0x100;
+
+    let mut set_data = Vec::new();
+    set_data.extend_from_slice(&0x300u64.to_be_bytes());
+
+    let mut map_data = Vec::new();
+    map_data.extend_from_slice(&declared.to_be_bytes());
+    map_data.extend_from_slice(&0x900u64.to_be_bytes());
+
+    let table: Vec<u64> = (0..node_count).map(node_id).collect();
+
+    let mut builder = HprofTestBuilder::new("JAVA PROFILE 1.0.2", id_size)
+        .add_string(str_map, "map")
+        .add_string(str_size, "size")
+        .add_string(str_table, "table")
+        .add_string(str_key, "key")
+        .add_string(str_value, "value")
+        .add_string(str_next, "next")
+        .add_string(str_set_cn, "java/util/HashSet")
+        .add_string(str_cn, "java/util/HashMap")
+        .add_string(str_node_cn, "java/util/HashMap$Node")
+        .add_class(1, 2500, 0, str_set_cn)
+        .add_class(2, 3000, 0, str_cn)
+        .add_class(3, 4000, 0, str_node_cn)
+        .add_class_dump(2500, 0, id_size, &[(str_map, 2)])
+        .add_class_dump(3000, 0, 4 + id_size, &[(str_size, 10), (str_table, 2)])
+        .add_class_dump(
+            4000,
+            0,
+            id_size * 3,
+            &[(str_key, 2), (str_value, 2), (str_next, 2)],
+        )
+        .add_instance(0x100, 0, 2500, &set_data)
+        .add_instance(0x300, 0, 3000, &map_data)
+        .add_object_array(0x900, 0, 100, &table);
+
+    for i in 0..node_count {
+        let mut n_data = Vec::new();
+        n_data.extend_from_slice(&(0x10u64 + i as u64).to_be_bytes());
+        n_data.extend_from_slice(&(0x50u64 + i as u64).to_be_bytes());
+        n_data.extend_from_slice(&0u64.to_be_bytes());
+        builder = builder.add_instance(node_id(i), 0, 4000, &n_data);
+    }
+    builder.build()
 }
 
 /// Pagination over `ObjectArrayDump` and `PrimArrayDump`, including edge cases
@@ -183,6 +418,114 @@ mod array_pagination {
         assert!(page.has_more);
         assert_eq!(page.entries[0].value, FieldValue::Int(2));
         assert_eq!(page.entries[2].value, FieldValue::Int(4));
+    }
+
+    /// Stub [`HprofAccessor`] that reports any ID as a primitive array
+    /// with an unassigned element type (`3`; valid hprof primitive
+    /// types are `4..=11`).
+    ///
+    /// A real on-disk fixture cannot exercise the `prim_elem_size`
+    /// guard in [`array::try_prim_array`]: `heap_reader.rs` already
+    /// drops `PrimArrayDump` records with an unknown element size
+    /// during first-pass indexing, so `HprofFile::find_prim_array`
+    /// never returns an unknown-type record. This stub bypasses the
+    /// parser to reach that branch directly.
+    struct UnknownElemTypeAccessor;
+
+    impl HprofAccessor for UnknownElemTypeAccessor {
+        fn class_name(&self, _: u64) -> Option<&str> {
+            None
+        }
+        fn field_name(&self, _: u64) -> Option<&str> {
+            None
+        }
+        fn class_dump(&self, _: u64) -> Option<&hprof_parser::ClassDumpInfo> {
+            None
+        }
+        fn class_by_serial(&self, _: u32) -> Option<&hprof_parser::ClassDef> {
+            None
+        }
+        fn read_instance(&self, _: u64) -> Option<RawInstance> {
+            None
+        }
+        fn find_object_array(&self, _: u64) -> Option<(u64, Vec<u64>)> {
+            None
+        }
+        fn find_object_array_meta(&self, _: u64) -> Option<hprof_parser::ObjectArrayMeta> {
+            None
+        }
+        fn read_object_array_element(
+            &self,
+            _meta: &hprof_parser::ObjectArrayMeta,
+            _index: u32,
+        ) -> Option<u64> {
+            None
+        }
+        fn find_prim_array(&self, _id: u64) -> Option<(u8, Vec<u8>)> {
+            Some((3, vec![0u8; 4]))
+        }
+        fn batch_find_instances(&self, _: &[u64]) -> hprof_parser::BatchResult {
+            hprof_parser::BatchResult {
+                instances: rustc_hash::FxHashMap::default(),
+                offsets: rustc_hash::FxHashMap::default(),
+            }
+        }
+        fn contains_offset(&self, _: &u64) -> bool {
+            false
+        }
+        fn insert_offset_batch(&self, _: &rustc_hash::FxHashMap<u64, u64>) {}
+        fn offset_capacity(&self) -> usize {
+            0
+        }
+        fn id_size(&self) -> hprof_parser::IdSize {
+            unimplemented!("not needed by this test")
+        }
+        fn thread_count(&self) -> usize {
+            0
+        }
+        fn threads_iter(
+            &self,
+        ) -> Box<dyn Iterator<Item = (&u32, &hprof_parser::HprofThread)> + '_> {
+            Box::new(std::iter::empty())
+        }
+        fn thread_by_serial(&self, _: u32) -> Option<&hprof_parser::HprofThread> {
+            None
+        }
+        fn thread_object_id(&self, _: u32) -> Option<u64> {
+            None
+        }
+        fn stack_trace_frame_ids(&self, _: u32) -> Option<&[u64]> {
+            None
+        }
+        fn stack_frame(&self, _: u64) -> Option<&hprof_parser::StackFrame> {
+            None
+        }
+        fn has_java_frame_roots(&self, _: u64) -> bool {
+            false
+        }
+        fn java_frame_roots(&self, _: u64) -> Option<&[u64]> {
+            None
+        }
+        fn resolve_hprof_string(&self, _: u64) -> Option<String> {
+            None
+        }
+        fn index_memory_size(&self) -> usize {
+            0
+        }
+    }
+
+    /// `try_prim_array` must return `None`, not an empty [`CollectionPage`],
+    /// when `prim_elem_size` cannot classify the element type.
+    ///
+    /// A file-driven fixture cannot prove this: `heap_reader.rs` drops
+    /// `PrimArrayDump` records with an unknown element size before they
+    /// ever reach `find_prim_array`, so `try_prim_array`'s own guard is
+    /// unreachable through `HprofFile`. The stub above hands `get_page`
+    /// an unknown-type record directly to reach that branch.
+    #[test]
+    fn prim_array_with_unknown_element_type_is_not_a_page() {
+        let accessor = UnknownElemTypeAccessor;
+        assert!(get_page(&accessor, 0xB, PaginationContext::new(0, 10, None)).is_none());
     }
 
     #[test]
@@ -303,6 +646,16 @@ mod dispatch {
             .add_instance(0x100, 0, 1000, &[])
             .build();
 
+        let hfile = hfile_from_bytes(&bytes);
+        assert!(get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).is_none());
+    }
+
+    /// A user class named `HashMap` outside `java.util` must not be mistaken
+    /// for `java.util.HashMap` (ENG-18): dispatch matches the fully
+    /// package-qualified name, not the short name.
+    #[test]
+    fn homonymous_class_outside_java_util_is_not_paginated() {
+        let bytes = build_hash_map_fixture_sized_named(1, 1, "com/acme/HashMap");
         let hfile = hfile_from_bytes(&bytes);
         assert!(get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).is_none());
     }
@@ -800,7 +1153,7 @@ mod object_array_pagination {
 
 /// Story 11.5: Skip-index integration tests for
 /// variable-size collection pagination.
-mod skip_index_integration {
+pub(crate) mod skip_index_integration {
     use super::*;
     use crate::pagination::skip_index::SkipIndex;
 
@@ -808,7 +1161,7 @@ mod skip_index_integration {
     ///
     /// Node IDs: 0x200, 0x201, …, 0x200 + (n-1).
     /// Item IDs: 0x10, 0x11, …
-    pub(super) fn build_linked_list_n(n: usize) -> Vec<u8> {
+    pub(crate) fn build_linked_list_n(n: usize) -> Vec<u8> {
         let id_size: u32 = 8;
         let str_size = 10u64;
         let str_first = 11u64;
@@ -878,7 +1231,7 @@ mod skip_index_integration {
     /// Builds a HashMap with `n` entries, each in its own
     /// slot (no chaining). `pct_empty` controls the
     /// percentage of empty slots (0.0 = none, 0.5 = 50%).
-    pub(super) fn build_hashmap_n(n: usize, pct_empty: f64) -> Vec<u8> {
+    pub(crate) fn build_hashmap_n(n: usize, pct_empty: f64) -> Vec<u8> {
         let id_size: u32 = 8;
         let str_size = 10u64;
         let str_table = 11u64;
@@ -1135,7 +1488,11 @@ mod skip_index_integration {
 
     /// Builds a LinkedList with `n` nodes where node at
     /// `cycle_from` links back to node at `cycle_to`.
-    fn build_linked_list_with_cycle(n: usize, cycle_from: usize, cycle_to: usize) -> Vec<u8> {
+    pub(super) fn build_linked_list_with_cycle(
+        n: usize,
+        cycle_from: usize,
+        cycle_to: usize,
+    ) -> Vec<u8> {
         let id_size: u32 = 8;
         let str_size = 10u64;
         let str_first = 11u64;
@@ -1209,28 +1566,29 @@ mod skip_index_integration {
     }
 
     #[test]
-    fn linked_list_cycle_resumed_walk_max_iter_guard() {
-        // 15 nodes, cycle: node 12 → node 5
+    fn linked_list_cycle_resumed_walk_degrades_to_correct_slice() {
+        use crate::runtime_warning::DegradedRegistry;
         let hfile = hfile_from_bytes(&build_linked_list_with_cycle(15, 12, 5));
         let mut si = SkipIndex::new(10);
+        let degraded = DegradedRegistry::default();
 
-        // First walk: offset=0, limit=10 → records
-        // checkpoints at 0, 10
-        let p0 = get_page(&hfile, 0x100, PaginationContext::new(0, 10, Some(&mut si))).unwrap();
-        assert_eq!(p0.entries.len(), 10);
-
-        // Resumed walk from checkpoint 10:
-        // max_iter = 15 - 10 = 5
-        // Walk: node 10 → 11 → 12 → 5(cycle) → 6 → …
-        // max_iter guard breaks after 5 iterations
-        let p1 = get_page(&hfile, 0x100, PaginationContext::new(10, 10, Some(&mut si))).unwrap();
-        // Should get at most 5 entries (max_iter guard)
-        assert!(
-            p1.entries.len() <= 5,
-            "expected ≤ 5 entries due to max_iter guard, \
-             got {}",
-            p1.entries.len()
+        let _ = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(0, 11, Some(&mut si)).with_degraded(&degraded),
         );
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 100, None)).unwrap();
+        let p1 = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(10, 5, Some(&mut si)).with_degraded(&degraded),
+        )
+        .unwrap();
+
+        for (i, e) in p1.entries.iter().enumerate() {
+            assert_eq!(e.value, full.entries[10 + i].value);
+        }
+        assert!(degraded.contains(0x100));
     }
 
     // -- Test 6.5: Skip-index activation smoke test --
@@ -1248,6 +1606,118 @@ mod skip_index_integration {
         assert!(result.is_some(), "skip-index should have a checkpoint ≤ 20");
         let (idx, _) = result.unwrap();
         assert_eq!(idx, 20, "nearest checkpoint before 20 should be 20");
+    }
+}
+
+mod degraded_collection {
+    use super::skip_index_integration::build_linked_list_with_cycle;
+    use super::*;
+    use crate::runtime_warning::{DegradedRegistry, RuntimeWarningLog};
+    use hprof_api::RuntimeWarning;
+
+    /// A resumed LinkedList walk that hits a cycle degrades gracefully: it
+    /// re-walks from the head, returns the correct from-head slice, marks the
+    /// collection degraded, and warns exactly once.
+    #[test]
+    fn linked_list_resume_cycle_degrades_and_rewalks() {
+        // 15 nodes, node 12 → node 5. Checkpoint at 10 lands inside the cycle's
+        // reach; resuming from 10 re-enters node 5 and detects the cycle.
+        let hfile = hfile_from_bytes(&build_linked_list_with_cycle(15, 12, 5));
+        let mut si = SkipIndex::new(10);
+        let log = RuntimeWarningLog::default();
+        let degraded = DegradedRegistry::default();
+
+        // Prime checkpoints 0 and 10.
+        let _ = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(0, 11, Some(&mut si))
+                .with_warnings(&log)
+                .with_degraded(&degraded),
+        );
+
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 100, None)).unwrap();
+
+        let resumed = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(10, 5, Some(&mut si))
+                .with_warnings(&log)
+                .with_degraded(&degraded),
+        )
+        .unwrap();
+
+        // From-head re-walk yields the ground-truth slice, no duplicates.
+        for (i, e) in resumed.entries.iter().enumerate() {
+            assert_eq!(e.value, full.entries[10 + i].value, "value at {}", 10 + i);
+        }
+        assert!(degraded.contains(0x100));
+        assert_eq!(
+            log.snapshot(),
+            vec![RuntimeWarning::DegradedCollection {
+                collection_id: 0x100
+            }]
+        );
+    }
+
+    #[test]
+    fn degraded_registry_marks_once_and_caps() {
+        let reg = DegradedRegistry::default();
+        assert!(reg.mark(7));
+        assert!(!reg.mark(7), "second mark of same id is not the first");
+        assert!(reg.contains(7));
+    }
+
+    /// L2 final review Critical: a HEALTHY HashMap (declared == real node count)
+    /// resumed to its true last entry must NOT be flagged degraded.
+    /// `MapPageSink::on_node` used to break unconditionally on `seen >=
+    /// max_entries`, setting `reached_bound = true` even when the current node is
+    /// the map's natural last entry (`next == 0`) — tripping the D3 resume-degrade
+    /// guard (`checkpoint_index > 0 && reached_bound`) on a perfectly intact map.
+    /// The fix mirrors `ListPageSink`'s peek: a bound/window hit on a
+    /// bucket-ending node (`next == 0`) lets `walk_chain` report `Ended` so
+    /// `walk_slots` can tell a true map-end from a corrupt-metadata overrun.
+    #[test]
+    fn hash_map_healthy_resume_to_end_does_not_degrade() {
+        let bytes = build_hash_map_fixture_sized(30, 30);
+        let hfile = hfile_from_bytes(&bytes);
+        let mut si = SkipIndex::new(10);
+        let log = RuntimeWarningLog::default();
+        let degraded = DegradedRegistry::default();
+
+        // Prime checkpoints 0, 10, 20.
+        let _ = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(0, 25, Some(&mut si))
+                .with_warnings(&log)
+                .with_degraded(&degraded),
+        );
+
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 30, None)).unwrap();
+
+        let resumed = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(20, 10, Some(&mut si))
+                .with_warnings(&log)
+                .with_degraded(&degraded),
+        )
+        .unwrap();
+
+        assert_eq!(resumed.entries.len(), 10);
+        for (i, e) in resumed.entries.iter().enumerate() {
+            assert_eq!(e.value, full.entries[20 + i].value, "value at {}", 20 + i);
+            assert_eq!(e.key, full.entries[20 + i].key, "key at {}", 20 + i);
+        }
+        assert!(
+            !degraded.contains(0x100),
+            "a healthy resume-to-end must not be flagged degraded"
+        );
+        assert!(
+            log.snapshot().is_empty(),
+            "a healthy resume-to-end must not warn"
+        );
     }
 }
 
@@ -1458,5 +1928,643 @@ fn collection_extractors_are_registered_collections() {
             crate::collection_registry::is_collection(name),
             "Extractor {name} missing from collection_registry"
         );
+    }
+}
+
+/// `has_more` must follow the chain actually walked, not the declared `size`.
+mod truthful_pagination {
+    use super::*;
+    use crate::runtime_warning::RuntimeWarningLog;
+    use hprof_api::RuntimeWarning;
+
+    #[test]
+    fn linked_list_shorter_than_size_terminates_and_caps_total() {
+        let bytes = build_linked_list_fixture_sized(10, 6);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let page = get_page(&hfile, 0x100, PaginationContext::new(5, 5, None)).unwrap();
+
+        assert_eq!(page.entries.len(), 1, "only node 6 remains past offset 5");
+        assert_eq!(
+            page.total_count, 6,
+            "declared 10 must be capped to the 6 observed"
+        );
+        assert!(
+            !page.has_more,
+            "the chain ended: a `while has_more` loop must terminate"
+        );
+    }
+
+    #[test]
+    fn linked_list_shorter_than_size_emits_one_warning() {
+        let bytes = build_linked_list_fixture_sized(10, 6);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        for offset in [0usize, 5] {
+            let ctx = PaginationContext::new(offset, 5, None).with_warnings(&log);
+            get_page(&hfile, 0x100, ctx).unwrap();
+        }
+
+        assert_eq!(
+            log.snapshot(),
+            vec![RuntimeWarning::ChainShorterThanSize {
+                collection_id: 0x100,
+                declared: 10,
+                observed: 6,
+            }],
+            "one warning per collection, not per page"
+        );
+    }
+
+    #[test]
+    fn linked_list_page_filled_early_keeps_has_more() {
+        let bytes = build_linked_list_fixture_sized(10, 10);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 4, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 4);
+        assert_eq!(page.total_count, 10);
+        assert!(page.has_more, "stopping on a full page is not exhaustion");
+        assert!(
+            log.snapshot().is_empty(),
+            "an intact chain warns about nothing"
+        );
+    }
+
+    /// ENG-07: a deep page keeps only the window, but the entries it shows are
+    /// still exactly the ground-truth slice — discarding pre-window items must
+    /// not shift indices.
+    #[test]
+    fn linked_list_deep_page_matches_ground_truth_slice() {
+        let bytes = build_linked_list_fixture_sized(50, 50);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 50, None)).unwrap();
+        let deep = get_page(&hfile, 0x100, PaginationContext::new(40, 5, None)).unwrap();
+
+        assert_eq!(deep.entries.len(), 5);
+        assert_eq!(deep.offset, 40);
+        for (i, e) in deep.entries.iter().enumerate() {
+            assert_eq!(e.index, 40 + i);
+            assert_eq!(e.value, full.entries[40 + i].value, "value at {}", 40 + i);
+        }
+    }
+
+    /// Offset past the real end: empty window, `offset` clamped to the observed
+    /// count, `has_more` false, total capped, one warning.
+    #[test]
+    fn linked_list_offset_past_end_is_empty_and_exhausted() {
+        let bytes = build_linked_list_fixture_sized(10, 6);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(20, 5, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert!(page.entries.is_empty());
+        assert_eq!(page.offset, 6, "offset clamps to observed");
+        assert_eq!(page.total_count, 6);
+        assert!(!page.has_more);
+        assert_eq!(log.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn engine_get_page_routes_warnings_to_metrics() {
+        use crate::{Engine, EngineConfig};
+        use hprof_api::{CollectionBrowser, EngineMetrics};
+
+        let bytes = build_linked_list_fixture_sized(10, 6);
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        let engine = Engine::from_file(tmp.path(), &EngineConfig::default()).unwrap();
+
+        let page = engine.get_page(0x100, 0, 100).unwrap();
+
+        assert!(!page.has_more);
+        assert_eq!(engine.runtime_warning_seq(), 1);
+        assert_eq!(
+            engine.runtime_warnings(),
+            vec![RuntimeWarning::ChainShorterThanSize {
+                collection_id: 0x100,
+                declared: 10,
+                observed: 6,
+            }]
+        );
+    }
+
+    #[test]
+    fn hash_map_shorter_than_size_terminates_and_caps_total() {
+        let bytes = build_hash_map_fixture_sized(10, 6);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(5, 5, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.total_count, 6);
+        assert!(!page.has_more);
+        assert_eq!(
+            log.snapshot(),
+            vec![RuntimeWarning::ChainShorterThanSize {
+                collection_id: 0x100,
+                declared: 10,
+                observed: 6,
+            }]
+        );
+    }
+
+    /// A HashSet backed by a short map must warn under the *set's* object id,
+    /// not the backing map's, and propagate the capped total and `has_more`.
+    #[test]
+    fn hash_set_shorter_than_size_warns_with_set_id() {
+        let bytes = build_hash_set_fixture_sized(10, 6);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 100, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 6);
+        assert_eq!(page.total_count, 6, "declared 10 capped to the 6 observed");
+        assert!(!page.has_more);
+        assert_eq!(
+            log.snapshot(),
+            vec![RuntimeWarning::ChainShorterThanSize {
+                collection_id: 0x100,
+                declared: 10,
+                observed: 6,
+            }],
+            "the warning must carry the set's id, not the backing map's 0x300"
+        );
+    }
+
+    /// L2 final review Important twin of the resume-degrade Critical: from-head,
+    /// a HashMap whose real chain is shorter than declared, paginated so the
+    /// window fills exactly at the true end, must cap `total_count`, clear
+    /// `has_more`, and warn `ChainShorterThanSize` — mirroring
+    /// `linked_list_shorter_than_size_terminates_and_caps_total`. Before the
+    /// `MapPageSink` peek fix the unconditional break at the bound reported
+    /// `Halted` (not exhausted) even at the true last node, leaving
+    /// `total_count` uncapped, `has_more` true, and no warning.
+    #[test]
+    fn hash_map_exact_fit_page_caps_total_and_warns() {
+        let bytes = build_hash_map_fixture_sized(10, 8);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 8, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 8);
+        assert_eq!(
+            page.total_count, 8,
+            "declared 10 must be capped to the 8 observed"
+        );
+        assert!(!page.has_more, "the map ended: pagination must terminate");
+        assert_eq!(
+            log.snapshot(),
+            vec![RuntimeWarning::ChainShorterThanSize {
+                collection_id: 0x100,
+                declared: 10,
+                observed: 8,
+            }]
+        );
+    }
+
+    #[test]
+    fn hash_map_page_filled_early_keeps_has_more() {
+        let bytes = build_hash_map_fixture_sized(10, 10);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 4, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 4);
+        assert_eq!(page.total_count, 10);
+        assert!(page.has_more);
+        assert!(log.snapshot().is_empty());
+    }
+
+    /// ENG-07 for HashMap: a deep page keeps only the window and reports the
+    /// correct indices/values.
+    #[test]
+    fn hash_map_deep_page_matches_ground_truth_slice() {
+        let bytes = build_hash_map_fixture_sized(50, 50);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let full = get_page(&hfile, 0x100, PaginationContext::new(0, 50, None)).unwrap();
+        let deep = get_page(&hfile, 0x100, PaginationContext::new(40, 5, None)).unwrap();
+
+        assert_eq!(deep.entries.len(), 5);
+        assert_eq!(deep.offset, 40);
+        for (i, e) in deep.entries.iter().enumerate() {
+            assert_eq!(e.index, 40 + i);
+            assert_eq!(e.value, full.entries[40 + i].value, "value at {}", 40 + i);
+            assert_eq!(e.key, full.entries[40 + i].key, "key at {}", 40 + i);
+        }
+    }
+
+    #[test]
+    fn hash_map_offset_past_end_is_empty_and_exhausted() {
+        let bytes = build_hash_map_fixture_sized(10, 6);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(20, 5, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert!(page.entries.is_empty());
+        assert_eq!(page.offset, 6);
+        assert_eq!(page.total_count, 6);
+        assert!(!page.has_more);
+        assert_eq!(log.snapshot().len(), 1);
+    }
+
+    /// D6: `limit == 0` is a valid request. It yields no entries, and `has_more`
+    /// answers the only question left: is anything at or past `offset`?
+    #[test]
+    fn limit_zero_yields_empty_page_with_offset_based_has_more() {
+        let total = 5usize;
+        let elements: Vec<u64> = (1..=total as u64).collect();
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_object_array(0xA, 0, 100, &elements)
+            .build();
+        let hfile = hfile_from_bytes(&bytes);
+
+        for offset in [0, 1, total - 1, total, total + 1] {
+            let page = get_page(&hfile, 0xA, PaginationContext::new(offset, 0, None)).unwrap();
+            assert!(page.entries.is_empty(), "offset {offset}");
+            assert_eq!(page.has_more, offset < total, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn offset_limit_matrix_never_reports_more_than_exists() {
+        let total = 5usize;
+        let elements: Vec<u64> = (1..=total as u64).collect();
+        let bytes = HprofTestBuilder::new("JAVA PROFILE 1.0.2", 8)
+            .add_object_array(0xA, 0, 100, &elements)
+            .build();
+        let hfile = hfile_from_bytes(&bytes);
+
+        for offset in [0, 1, total - 1, total, total + 1] {
+            for limit in [0, 1, total] {
+                let ctx = PaginationContext::new(offset, limit, None);
+                let page = get_page(&hfile, 0xA, ctx).unwrap();
+                let shown = offset.min(total) + page.entries.len();
+                assert_eq!(
+                    page.entries.len(),
+                    limit.min(total.saturating_sub(offset)),
+                    "({offset}, {limit})"
+                );
+                assert_eq!(page.has_more, shown < total, "({offset}, {limit})");
+            }
+        }
+    }
+
+    #[test]
+    fn linked_list_limit_zero_matches_offset_predicate() {
+        let bytes = build_linked_list_fixture_sized(4, 4);
+        let hfile = hfile_from_bytes(&bytes);
+
+        for offset in [0usize, 1, 3, 4, 5] {
+            let page = get_page(&hfile, 0x100, PaginationContext::new(offset, 0, None)).unwrap();
+            assert!(page.entries.is_empty(), "offset {offset}");
+            assert_eq!(page.has_more, offset < 4, "offset {offset}");
+        }
+    }
+
+    /// Corrupt metadata: declared `size` 0 but the chain physically has nodes.
+    /// The declared bound must cap the page to 0 entries so it stays consistent
+    /// (`entries.len() <= total_count`), rather than leaking one node past the bound.
+    #[test]
+    fn linked_list_declared_zero_but_nonempty_yields_consistent_empty_page() {
+        let bytes = build_linked_list_fixture_sized(0, 3);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).unwrap();
+
+        assert!(
+            page.entries.is_empty(),
+            "declared 0 bounds the page to 0 entries"
+        );
+        assert_eq!(page.total_count, 0);
+        assert!(!page.has_more);
+    }
+
+    /// HashMap counterpart of the LinkedList corruption case: declared `size` 0
+    /// but the table holds nodes. The `max_entries` push-guard must bound the page
+    /// to 0 entries so `entries.len() <= total_count` holds.
+    #[test]
+    fn hash_map_declared_zero_but_nonempty_yields_consistent_empty_page() {
+        let bytes = build_hash_map_fixture_sized(0, 3);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 10, None)).unwrap();
+
+        assert!(
+            page.entries.is_empty(),
+            "declared 0 bounds the page to 0 entries"
+        );
+        assert_eq!(page.total_count, 0);
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn hash_map_limit_zero_matches_offset_predicate() {
+        let bytes = build_hash_map_fixture_sized(4, 4);
+        let hfile = hfile_from_bytes(&bytes);
+
+        for offset in [0usize, 1, 3, 4, 5] {
+            let page = get_page(&hfile, 0x100, PaginationContext::new(offset, 0, None)).unwrap();
+            assert!(page.entries.is_empty(), "offset {offset}");
+            assert_eq!(page.has_more, offset < 4, "offset {offset}");
+        }
+    }
+
+    /// MAJ-9: exactly one reachable entry, `limit == 0`, `offset == 0`. The lone
+    /// node's natural end makes the walk `exhausted`, but nothing was delivered
+    /// and `offset 0 < total 1` — `has_more` must stay `true` (D6). The
+    /// `total == 1` matrix cell that the 4-node fixtures never exercised.
+    #[test]
+    fn linked_list_total_one_limit_zero_reports_more() {
+        let bytes = build_linked_list_fixture_sized(1, 1);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 0, None)).unwrap();
+
+        assert!(page.entries.is_empty());
+        assert_eq!(page.total_count, 1);
+        assert!(
+            page.has_more,
+            "offset 0 < total 1: an entry remains to fetch"
+        );
+    }
+
+    /// MAJ-9, HashMap twin: single-node table, `limit == 0`, `offset == 0`.
+    #[test]
+    fn hash_map_total_one_limit_zero_reports_more() {
+        let bytes = build_hash_map_fixture_sized(1, 1);
+        let hfile = hfile_from_bytes(&bytes);
+
+        let page = get_page(&hfile, 0x100, PaginationContext::new(0, 0, None)).unwrap();
+
+        assert!(page.entries.is_empty());
+        assert_eq!(page.total_count, 1);
+        assert!(
+            page.has_more,
+            "offset 0 < total 1: an entry remains to fetch"
+        );
+    }
+
+    /// A page that fills before the walk runs out is *not* exhaustion. Declared
+    /// 10 with 20 real nodes and `limit = 5`: the page fills at 5 (before the
+    /// `max_iterations` cap of 10), so `has_more` stays true and nothing warns.
+    /// This is the mutation sentinel for the `exhausted` derivation: wiring
+    /// `exhausted` to `items.len() < max_iter` (5 < 10) flips it to `true`,
+    /// which caps the total to 5 and emits a spurious warning — failing here.
+    #[test]
+    fn linked_list_page_fill_on_overlong_chain_keeps_has_more() {
+        let bytes = build_linked_list_fixture_sized(10, 20);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 5, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 5);
+        assert_eq!(page.total_count, 10);
+        assert!(page.has_more, "5 of 10 declared entries shown");
+        assert!(
+            log.snapshot().is_empty(),
+            "the chain is longer, not shorter"
+        );
+    }
+
+    /// R6: a walk genuinely stopped by the `max_iterations` cap has *not*
+    /// exhausted the chain. Declared 10 with 20 real nodes and `limit = 15`:
+    /// `target_count = 15` but `max_iter = declared = 10`, so the walk halts on
+    /// the iteration cap with `node_id != 0`. All ten declared entries show, so
+    /// `has_more` is false, and — critically — the log stays empty: a cap stop
+    /// must never be mistaken for exhaustion and emit `ChainShorterThanSize`.
+    ///
+    /// L2 Task 2 (ENG-05/07) deliberately removes the `declared`-size
+    /// `max_iterations` cap from `extract_linked_list`: `walk_chain`'s `visited`
+    /// set is now the sole guard, so a chain physically longer than its declared
+    /// `size` is walked in full rather than truncated at `declared`. This
+    /// invalidates the premise of this test (there is no cap stop to not-confuse
+    /// with exhaustion here) and exposes an existing gap in
+    /// `resolve_total_count`, which only caps `total_count` down to `observed`
+    /// when exhausted — it never raises `total_count` up to `observed` when a
+    /// non-exhausted walk legitimately sees more than `declared`. Ignored rather
+    /// than deleted or silently reworked pending an explicit decision.
+    #[test]
+    fn max_iterations_stop_is_not_exhaustion() {
+        let bytes = build_linked_list_fixture_sized(10, 20);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 15, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 10, "capped at the 10 declared entries");
+        assert_eq!(page.total_count, 10);
+        assert!(!page.has_more, "all ten declared entries are shown");
+        assert!(
+            log.snapshot().is_empty(),
+            "a max_iterations stop must not be mistaken for exhaustion"
+        );
+    }
+
+    /// A HashMap bucket truncated by an unreadable (dangling) `next` node must
+    /// still terminate: unlike a single LinkedList chain, the slot loop visits
+    /// every other bucket, so completing it means everything reachable was
+    /// seen. The declared count caps to the reachable entries, one
+    /// `ChainShorterThanSize` fires, and a far-offset page also stops — the
+    /// non-termination regression guard for this branch's core bug.
+    #[test]
+    fn hash_map_dangling_node_terminates_and_caps_total() {
+        let bytes = build_hash_map_two_node_bucket(10, 0xDEAD);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 100, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert!(
+            !page.has_more,
+            "the bucket truncated: a `while has_more` loop must terminate"
+        );
+        assert_eq!(
+            page.entries.len(),
+            2,
+            "two nodes are reachable before 0xDEAD"
+        );
+        assert_eq!(page.total_count, 2, "declared 10 capped to the 2 reachable");
+        assert_eq!(
+            log.snapshot(),
+            vec![RuntimeWarning::ChainShorterThanSize {
+                collection_id: 0x100,
+                declared: 10,
+                observed: 2,
+            }]
+        );
+
+        let far = get_page(&hfile, 0x100, PaginationContext::new(100, 100, None)).unwrap();
+        assert!(!far.has_more, "a far-offset page must not re-open the loop");
+    }
+
+    /// MAJ-2: a cyclic bucket (`next` looping back to an earlier node) is corrupt
+    /// metadata. `declared` is untrustworthy, so the observable acyclic prefix is
+    /// capped as the total and `has_more` reaches `false` — a `while has_more`
+    /// client loop must terminate, not spin forever on empty pages. The from-head
+    /// cycle caps silently; only a resume that re-enters it degrades and warns.
+    #[test]
+    fn hash_map_cyclic_bucket_caps_total_and_terminates() {
+        let bytes = build_hash_map_two_node_bucket(10, 0x400);
+        let hfile = hfile_from_bytes(&bytes);
+        let log = RuntimeWarningLog::default();
+
+        let ctx = PaginationContext::new(0, 100, None).with_warnings(&log);
+        let page = get_page(&hfile, 0x100, ctx).unwrap();
+
+        assert_eq!(page.entries.len(), 2, "two nodes precede the cycle");
+        assert_eq!(
+            page.total_count, 2,
+            "cyclic metadata caps total to observed"
+        );
+        assert!(
+            !page.has_more,
+            "a cycle must not keep a `while has_more` loop alive"
+        );
+        assert!(
+            log.snapshot().is_empty(),
+            "a from-head cycle caps silently; degrade warns on resume"
+        );
+
+        let far = get_page(&hfile, 0x100, PaginationContext::new(100, 100, None)).unwrap();
+        assert!(!far.has_more, "a far-offset page must not re-open the loop");
+    }
+
+    /// MAJ-2: a LinkedList whose chain cycles back on itself, walked from the
+    /// head (no checkpoint). The from-head cycle does not degrade the collection,
+    /// but the total must still cap to the observed acyclic prefix so `has_more`
+    /// terminates the client loop. 15 declared nodes, node 12 → node 5: 13
+    /// distinct nodes are observable (0..=12).
+    #[test]
+    fn linked_list_from_head_cycle_caps_total_and_terminates() {
+        use super::skip_index_integration::build_linked_list_with_cycle;
+        let hfile = hfile_from_bytes(&build_linked_list_with_cycle(15, 12, 5));
+        let log = RuntimeWarningLog::default();
+
+        let page = get_page(
+            &hfile,
+            0x100,
+            PaginationContext::new(0, 100, None).with_warnings(&log),
+        )
+        .unwrap();
+
+        assert_eq!(
+            page.entries.len(),
+            13,
+            "13 distinct nodes precede the cycle"
+        );
+        assert_eq!(page.total_count, 13, "cap declared 15 to the 13 observed");
+        assert!(
+            !page.has_more,
+            "a cycle must terminate a `while has_more` loop"
+        );
+        assert!(
+            log.snapshot().is_empty(),
+            "a from-head cycle caps silently; degrade warns on resume"
+        );
+
+        let far = get_page(&hfile, 0x100, PaginationContext::new(100, 100, None)).unwrap();
+        assert!(!far.has_more, "a far-offset page must not re-open the loop");
+    }
+}
+
+/// Direct coverage of the shared `walk_chain` primitive: it must classify a
+/// self-terminating chain, a cycle, and a dangling `next` distinctly, and stop
+/// early when the sink says so.
+mod walk_chain_primitive {
+    use std::collections::HashSet;
+    use std::ops::ControlFlow;
+
+    use super::skip_index_integration::{build_linked_list_n, build_linked_list_with_cycle};
+    use super::*;
+    use crate::pagination::chain_walker::{ChainSink, ChainStop, walk_chain};
+    use hprof_api::FieldInfo;
+
+    /// Records visited node ids; optionally breaks after `stop_after` nodes.
+    struct CollectSink {
+        seen: Vec<u64>,
+        stop_after: Option<usize>,
+    }
+
+    impl ChainSink for CollectSink {
+        fn on_node(&mut self, node_id: u64, _fields: &[FieldInfo]) -> ControlFlow<()> {
+            self.seen.push(node_id);
+            match self.stop_after {
+                Some(n) if self.seen.len() >= n => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    #[test]
+    fn ended_when_next_is_zero() {
+        // 4-node LinkedList: 0x200..0x203, last next == 0.
+        let hfile = hfile_from_bytes(&build_linked_list_n(4));
+        let first = 0x200u64;
+        let mut visited = HashSet::new();
+        let mut sink = CollectSink {
+            seen: Vec::new(),
+            stop_after: None,
+        };
+
+        let stop = walk_chain(&hfile, first, &mut visited, &mut sink);
+
+        assert!(matches!(stop, ChainStop::Ended));
+        assert_eq!(sink.seen.len(), 4);
+    }
+
+    #[test]
+    fn cycle_detected_and_each_node_seen_once() {
+        // 15 nodes, node 12 links back to node 5.
+        let hfile = hfile_from_bytes(&build_linked_list_with_cycle(15, 12, 5));
+        let mut visited = HashSet::new();
+        let mut sink = CollectSink {
+            seen: Vec::new(),
+            stop_after: None,
+        };
+
+        let stop = walk_chain(&hfile, 0x200, &mut visited, &mut sink);
+
+        assert!(matches!(stop, ChainStop::CycleDetected));
+        let unique: HashSet<u64> = sink.seen.iter().copied().collect();
+        assert_eq!(unique.len(), sink.seen.len(), "no node visited twice");
+    }
+
+    #[test]
+    fn halted_when_sink_breaks() {
+        let hfile = hfile_from_bytes(&build_linked_list_n(10));
+        let mut visited = HashSet::new();
+        let mut sink = CollectSink {
+            seen: Vec::new(),
+            stop_after: Some(3),
+        };
+
+        let stop = walk_chain(&hfile, 0x200, &mut visited, &mut sink);
+
+        assert!(matches!(stop, ChainStop::Halted));
+        assert_eq!(sink.seen.len(), 3);
     }
 }
